@@ -1,0 +1,122 @@
+@* sigintr — a signal ends a read that waits.
+
+The |signal-interrupts-read| smoke's program. It installs a handler, makes a
+pipe and forks. The child ignores signals, sleeps a few ticks, sends
+|SIG_USR| to its group, which is the parent's, sleeps again, writes one byte
+into the pipe and exits. The parent, the first process, has pid 0, which
+|kill| reads as the caller's group; so the group is how the child reaches it.
+The parent reads the empty pipe and waits, and checks, in this order:
+
+\item{1.} The signal ends the wait: the read answers |ERR_INTR|.
+\item{2.} The handler ran before the read answered.
+\item{3.} A second read waits again and takes the child's byte, so the pipe
+still counts its waiting readers right after one left by a signal.
+\item{4.} The child is reaped.
+
+The parent prints a line naming the first check that failed, or saying that
+all of them held.
+
+@<Program@>=
+@<Declare sigintr constants@>
+data $DataBase:
+  @<Reserve sigintr static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, IR_SIM_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-proc.plw";
+@<Define sigintr procedures@>
+
+@ @<Declare sigintr constants@>=
+const IR_SIM_HALT = 0;
+const IR_SIG_USR  = 10;
+const IR_SLEEP    = 3;
+
+@<Reserve sigintr static data@>=
+octa IrRfd 0;
+octa IrWfd 0;
+octa IrBuf 0;
+octa IrHandled 0;
+byte IrByte "x", 0;
+byte IrOk "intr ok", 10, 0;
+byte IrBad "intr ?", 10, 0;
+
+@ The handler counts its runs and resumes the program.
+
+@<Define sigintr procedures@>=
+def IrHandler():
+  register $tmp;
+  $tmp = [&IrHandled].o;
+  $tmp = $tmp + 1;
+  [&IrHandled].o = $tmp;
+  call StdlibProc_SigReturn();
+  return;
+end
+
+@ @<Define sigintr procedures@>=
+def ProgramMain():
+  register $pid, $rfd, $wfd, $tmp;
+
+  $tmp = call StdlibProc_Signal(&IrHandler);
+  call StdlibFile_Pipe(&IrRfd);
+  $rfd = [&IrRfd].o;
+  $pid = call StdlibProc_Fork();
+  goto Child if $pid is zero;
+  call IrParent($rfd);
+  return;
+
+  Child:
+  $tmp = call StdlibProc_Signal(SIG_IGN);
+  call StdlibProc_Sleep(IR_SLEEP);
+  $tmp = call StdlibProc_Kill(0, IR_SIG_USR);
+  call StdlibProc_Sleep(IR_SLEEP);
+  $wfd = [&IrWfd].o;
+  call StdlibFile_Write($wfd, &IrByte, 1);
+  call StdlibCore_Exit(0);
+  return;
+end
+
+@ The parent counts the checks in |$step|, so that a failure names the first
+check that did not hold.
+
+@<Define sigintr procedures@>=
+def IrParent($rfd):
+  register $step, $n, $tmp;
+
+  $step = 1;
+  $n = call StdlibFile_Read($rfd, &IrBuf, 1);
+  $n = $n + ERR_INTR;
+  goto Bad if $n is nonzero;
+
+  $step = 2;
+  $tmp = [&IrHandled].o;
+  $tmp = $tmp cmp 1;
+  goto Bad if $tmp is nonzero;
+
+  $step = 3;
+  $n = call StdlibFile_Read($rfd, &IrBuf, 1);
+  $tmp = $n cmp 1;
+  goto Bad if $tmp is nonzero;
+  $tmp = [&IrBuf].bu;
+  $tmp = $tmp cmp 'x';
+  goto Bad if $tmp is nonzero;
+
+  $step = 4;
+  $n = call StdlibProc_Wait();
+  goto Bad if $n is neg;
+
+  call StdlibCore_Puts(&IrOk, len IrOk);
+  call StdlibCore_Exit(0);
+  return;
+
+  Bad:
+  $step = $step + '0';
+  $tmp = &IrBad;
+  [$tmp + 5].bu = $step;
+  call StdlibCore_Puts(&IrBad, len IrBad);
+  call StdlibCore_Exit(1);
+  return;
+end

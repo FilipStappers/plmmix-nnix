@@ -1,0 +1,317 @@
+@* Appendix: the kernel address map and machine configuration.
+
+Each chapter places its cells and tables at fixed addresses, and boot gives
+the special registers fixed values. This appendix gathers both in one place,
+for the reader of a dump as much as for the reader of the code. The kernel
+owns the negative address window. A process uses segment~0 for its image, heap
+and mappings, and segment~1 for its register stack. The simulator backs only
+the pages a run touches, so a large fixed region need not occupy much physical
+memory.
+
+@ The kernel's data begins at |KDataBase|, 256 megabytes above the start of
+its code. Every fixed address in that data has a name here, and the chapters
+place their cells and tables by these names alone. The table lists them in
+address order; each address is |#FFFFFFFF| followed by the eight hex digits
+shown. Small cells and tables share the first half megabyte. Each large
+table has a region of its own above it, where it cannot grow into its
+neighbours. A size left blank is a handful of octabytes, described in the
+chapter that uses them.
+\medskip
+\halign{\quad#\hfil&\quad\tt#\hfil&\quad\hfil#&\quad#\hfil\cr
+name&\rm address&size&what lives there\cr
+\noalign{\smallskip}
+|TickCountAddr|&90000000&8&the clock, at |KDataBase|\cr
+|TrapCauseAddr|&90000008&8&the cause of the dynamic trap\cr
+|TtyProbeOkAddr|&90000010&8&whether boot found the terminal\cr
+|BootMsgAddr|&90000018&32&the boot banner\cr
+|UserEntryCellsAddr|&90000050&&the user entry point and resume mask\cr
+|CurrentPidAddr|&90000078&&the running pid\cr
+|TtyCountersAddr|&900000C0&&the tty ring's head, tail, line length\cr
+|SleeperCellsAddr|&90000120&&the sleeper and alarm counts\cr
+|TtyCellsAddr|&90000200&&the tty's waiters, mode and session\cr
+|TtyInputRingAddr|&90002000&4 KB&the tty's input ring\cr
+|BufCacheCellsAddr|&90015100&&the buffer cache's clock hand\cr
+|BufCacheHintAddr|&90015400&2 KB&the buffer cache's hint table\cr
+|NnfsVolumeCellsAddr|&90016000&&the mounted volume's layout\cr
+|NnfsJournalCellsAddr|&90016028&16&the journal's start and the volume's size\cr
+|NnfsDefaultSuperblockAddr|&90016038&104&the superblock of the default volume\cr
+|NnfsJournalStuckAddr|&900160A0&&whether the journal is stuck\cr
+|NnfsTxnCellsAddr|&90016140&&the open transaction\cr
+|SyscallNumberAddr|&90017CA0&8&the number of the call in progress\cr
+|TtyConsoleActiveAddr|&90018D10&8&whether the console is the terminal\cr
+|ZeroFillCountAddr|&90018F00&8&the count of zero-fill ranges\cr
+|ExecArgPagePhysAddr|&90019000&8&the frame of exec's argument page\cr
+|ExecBssCellsAddr|&90019008&16&exec's BSS descriptor\cr
+|NnixmoHeaderBufAddr|&90019018&96&the header of the image exec loads\cr
+|BootInitPathAddr|&90019078&8&the path \.{/init}\cr
+|SyscallTargetsAddr|&90020A00&712&the system-call dispatch tables\cr
+|SyscallGatesAddr|&90020D00&356&the system-call gate tables\cr
+|SchedWeightTableAddr|&90021000&320&the nice-to-weight table\cr
+|SchedHeapAddr|&90022000&8 KB&the scheduler's heap\cr
+|ForkFieldListsAddr|&90025000&208&the fields a fork copies and clears\cr
+|FsKindsAddr|&90025100&520&the descriptor kinds' procedures\cr
+|DtRsScratchAddr|&9002FF60&104&the register-stack repair's scratch\cr
+|SwitchCellsAddr|&9002FFC8&16&the running context's kind and window\cr
+|SleeperIdlingAddr|&9002FFD8&8&whether the kernel idles for sleepers\cr
+|SyscallReturnCellsAddr|&9002FFE0&16&the mask and rXX of a call's return\cr
+|ExecRsPageCellAddr|&9002FFF0&8&the register-stack page exec fills\cr
+|ExecReturnPendingAddr|&9002FFF8&8&an exec's return is pending\cr
+|HaltCellsAddr|&90030000&24&the fail-loud checks' reason and detail\cr
+|NnfsJournalScratchAddr|&90031000&4 KB&a commit record\cr
+|NnfsJournalReplayBufAddr|&90032000&4 KB&a journal slot being replayed\cr
+|NnfsTxnBlockListAddr|&90033000&512&the logged-block list\cr
+|FsSplitCellsAddr|&90033200&24&a split path's parent and leaf\cr
+|FsDirFoundBlockAddr|&90033218&8&the block of the last entry found\cr
+|VfsResolveCellsAddr|&90034000&32&the answer of a mount resolution\cr
+|FsClimbNameCellAddr|&90034020&8&the name a climb passed\cr
+|VfsMountTableAddr|&90034100&1176&the mount table\cr
+|BufCacheSinkAddr|&90035000&4 KB&the buffer cache's sink\cr
+|NnfsTxnOrderedListAddr|&90036000&4 KB&the ordered-block list\cr
+|NnfsDiskBitmapAddr|&90037000&4 KB&a block of the disk's bitmap\cr
+|FrameAllocCursorAddr|&90041000&8&the frame allocator's cursor\cr
+|InputRingAddr|&90042000&4 KB&the input device's event ring\cr
+|InputRingCellsAddr|&90044000&24&its head, tail and waiters\cr
+|DebugTraceLogAddr|&90070000&4 KB&the trace log\cr
+|DebugTraceCountAddr|&90071000&8&its count\cr
+|DebugConsoleLogAddr|&90072000&32 KB&the console log\cr
+|DebugConsoleCountAddr|&9007A000&8&its count\cr
+|DebugGuardTableAddr|&9007A100&&the table of guard bands\cr
+|KernelRStackBaseAddr|&90200000&4 MB&the kernel's register stack\cr
+|ExecFrameAddr|&90600000&4 KB&exec's register frame\cr
+|FreePcbFrameAddr|&90601000&4 KB&a free PCB's frame\cr
+|FrameBitmapAddr|&91000000&16 KB&the frame bitmap\cr
+|FrameRefcountAddr|&91100000&256 KB&the frame reference counts\cr
+|ZeroFillRangesAddr|&91200000&4 KB&the zero-fill ranges\cr
+|PipePoolAddr|&92000000&64 MB&the pipe pool\cr
+|SocketPoolAddr|&96010000&80 KB&the socket pool\cr
+|PortTableAddr|&96024000&8 KB&the port table\cr
+|BufCacheSlotsAddr|&96100000&16 MB&the buffer cache's slots\cr
+|PcbTableAddr|&98000000&512 KB&the process table\cr
+|RamfsArenaAddr|&98200000&65 KB&the RAMFS files\cr
+|FsFdTableAddr|&99000000&10 MB&the descriptor tables\cr
+|UnveilTableAddr|&99A00000&976 KB&the unveil tables\cr
+|FsOpenTableAddr|&99B00000&48 KB&the open-file descriptions\cr}
+\medskip
+\noindent
+The sizes of the large tables follow from the constants of their chapters;
+the process table, for instance, is |PCB_SIZE| times |MAX_PROCS| bytes, 512
+bytes for each of 1024 processes. The register-stack regions are described
+just below.
+
+@<Constants@>=
+const KDataBase              = #FFFFFFFF90000000;
+const TickCountAddr          = #FFFFFFFF90000000;
+const TrapCauseAddr          = #FFFFFFFF90000008;
+const TtyProbeOkAddr         = #FFFFFFFF90000010;
+const BootMsgAddr            = #FFFFFFFF90000018;
+const UserEntryCellsAddr     = #FFFFFFFF90000050;
+const CurrentPidAddr         = #FFFFFFFF90000078;
+const TtyCountersAddr        = #FFFFFFFF900000C0;
+const SleeperCellsAddr       = #FFFFFFFF90000120;
+const TtyCellsAddr           = #FFFFFFFF90000200;
+const TtyInputRingAddr       = #FFFFFFFF90002000;
+const BufCacheCellsAddr      = #FFFFFFFF90015100;
+const BufCacheHintAddr       = #FFFFFFFF90015400;
+const NnfsVolumeCellsAddr    = #FFFFFFFF90016000;
+const NnfsJournalCellsAddr   = #FFFFFFFF90016028;
+const NnfsDefaultSuperblockAddr = #FFFFFFFF90016038;
+const NnfsJournalStuckAddr   = #FFFFFFFF900160A0;
+const NnfsTxnCellsAddr       = #FFFFFFFF90016140;
+const SyscallNumberAddr     = #FFFFFFFF90017CA0;
+const TtyConsoleActiveAddr   = #FFFFFFFF90018D10;
+const ZeroFillCountAddr      = #FFFFFFFF90018F00;
+const ExecArgPagePhysAddr    = #FFFFFFFF90019000;
+const ExecBssCellsAddr       = #FFFFFFFF90019008;
+const NnixmoHeaderBufAddr    = #FFFFFFFF90019018;
+const BootInitPathAddr       = #FFFFFFFF90019078;
+const SyscallTargetsAddr     = #FFFFFFFF90020A00;
+const SyscallGatesAddr       = #FFFFFFFF90020D00;
+const SchedWeightTableAddr   = #FFFFFFFF90021000;
+const SchedHeapAddr          = #FFFFFFFF90022000;
+const ForkFieldListsAddr     = #FFFFFFFF90025000;
+const FsKindsAddr            = #FFFFFFFF90025100;
+const DtRsScratchAddr        = #FFFFFFFF9002FF60;
+const SwitchCellsAddr        = #FFFFFFFF9002FFC8;
+const SleeperIdlingAddr      = #FFFFFFFF9002FFD8;
+const SyscallReturnCellsAddr = #FFFFFFFF9002FFE0;
+const ExecRsPageCellAddr     = #FFFFFFFF9002FFF0;
+const ExecReturnPendingAddr  = #FFFFFFFF9002FFF8;
+const HaltCellsAddr          = #FFFFFFFF90030000;
+const NnfsJournalScratchAddr = #FFFFFFFF90031000;
+const NnfsJournalReplayBufAddr = #FFFFFFFF90032000;
+const NnfsTxnBlockListAddr   = #FFFFFFFF90033000;
+const FsSplitCellsAddr       = #FFFFFFFF90033200;
+const FsDirFoundBlockAddr    = #FFFFFFFF90033218;
+const VfsResolveCellsAddr    = #FFFFFFFF90034000;
+const FsClimbNameCellAddr    = #FFFFFFFF90034020;
+const VfsMountTableAddr      = #FFFFFFFF90034100;
+const BufCacheSinkAddr       = #FFFFFFFF90035000;
+const NnfsTxnOrderedListAddr = #FFFFFFFF90036000;
+const NnfsDiskBitmapAddr     = #FFFFFFFF90037000;
+const FrameAllocCursorAddr   = #FFFFFFFF90041000;
+const InputRingAddr          = #FFFFFFFF90042000;
+const InputRingCellsAddr     = #FFFFFFFF90044000;
+const DebugTraceLogAddr     = #FFFFFFFF90070000;
+const DebugTraceCountAddr    = #FFFFFFFF90071000;
+const DebugConsoleLogAddr   = #FFFFFFFF90072000;
+const DebugConsoleCountAddr  = #FFFFFFFF9007A000;
+const FrameBitmapAddr        = #FFFFFFFF91000000;
+const FrameRefcountAddr      = #FFFFFFFF91100000;
+const ZeroFillRangesAddr     = #FFFFFFFF91200000;
+const PipePoolAddr           = #FFFFFFFF92000000;
+const SocketPoolAddr         = #FFFFFFFF96010000;
+const PortTableAddr          = #FFFFFFFF96024000;
+const BufCacheSlotsAddr      = #FFFFFFFF96100000;
+const PcbTableAddr           = #FFFFFFFF98000000;
+const RamfsArenaAddr         = #FFFFFFFF98200000;
+const FsFdTableAddr          = #FFFFFFFF99000000;
+const UnveilTableAddr        = #FFFFFFFF99A00000;
+const FsOpenTableAddr        = #FFFFFFFF99B00000;
+
+@ The kernel's register stack runs from |KernelRStackBaseAddr| up to
+|ExecFrameAddr|. Its bootstrap frame sits at |KernelBootstrapRsAddr|, and
+above it go the frames of the kernel's own |SAVE|s: a switch to a wide
+process saves the kernel's frame here before it unsaves the process's window.
+Such a frame can hold all 256 registers, and it is saved at whatever depth the
+kernel's calls have reached, so the region must hold the deepest call chain
+together with the largest frame. It is 4~MB, and costs little, because the
+kernel window is sparse and a run uses physical memory only for the pages it
+touches. Should the stack top ever cross the region's end,
+|ProcessReturnDispatchPc| halts with |HALT_RS_OVERRUN|. Two bootstrap frames
+follow, each with its unsave point |#768| bytes in: exec's register frame, and
+the frame that every free process slot points at.
+
+@<Constants@>=
+const KernelRStackBaseAddr = #FFFFFFFF90200000;
+const KernelBootstrapRsAddr = #FFFFFFFF90200080;
+const ExecFrameAddr = #FFFFFFFF90600000;
+const ExecFrameRsAddr = #FFFFFFFF90600768;
+const FreePcbFrameAddr = #FFFFFFFF90601000;
+const FreePcbFrameRsAddr = #FFFFFFFF90601768;
+
+@ A process's register stack lives alone in segment~1, which begins at
+|RS_SEG_BASE|. Within the segment it keeps the offsets it would have in
+segment~0. Its first page, |USER_RS_VADDR|, lies at offset |#4000|, and a new
+program's unsave point, |UserStartRsVaddr|, lies |#768| bytes into that page.
+For the first process that page is the fixed frame |FIRST_RS_PHYS|, whose
+kernel-window alias is |FirstRsKernelAddr|. The stack grows on demand into the
+64 pages from |USER_RS_GROW_LO| to |USER_RS_GROW_HI|, 512~KB in all, which
+form the register stack's zero-fill range.
+
+@<Constants@>=
+const RS_SEG_BASE = #2000000000000000;
+const USER_RS_VADDR = #2000000000004000;
+const FIRST_RS_PHYS = #0000000000006000;
+const FirstRsKernelAddr = #8000000000006000;
+const UserStartRsVaddr = #2000000000004768;
+const USER_RS_GROW_LO = #2000000000006000;
+const USER_RS_GROW_HI = #2000000000086000;
+
+@ While the repair of a growth fault works ({\it Growing the user register
+stack\/}), it points rC at a continuation page of its own, |RS_CATCH_PHYS|.
+That is the physical page at |#18000|, which nothing else uses.
+|RS_CATCH_TRANS| is the value rC takes: the page with read and write
+permission, in the form of a translation-cache entry. |RsCatchKernelAddr| is
+the page's kernel-window alias.
+
+@<Constants@>=
+const RS_CATCH_PHYS = #0000000000018000;
+const RS_CATCH_TRANS = #0000000000018006;
+const RsCatchKernelAddr = #8000000000018000;
+
+@ |FORK_ICACHE_SCRATCH_VADDR| is the page, 7~MB into segment~1, through which
+a fork primes the instruction cache for the child's code frames ({\it
+Fork\/}). It lies above the register stack's growth window and below 8~MB,
+so a one-level walk reaches it.
+
+@<Constants@>=
+const FORK_ICACHE_SCRATCH_VADDR = #2000000000700000;
+
+@ Segment~0 holds the rest of a process. Its image lies below 4~MB. There,
+at |USER_ARGV_BASE|, exec maps the argument page; the user library knows the
+same address as |ARGV_BASE|. The heap begins above the argument page at
+|USER_HEAP_BASE| and may grow to |USER_HEAP_MAX|, 1~GB. The whole heap window
+is one zero-fill range. It crosses 8~MB, so its upper pages are reached by
+the two-level walk and need second-level tables on demand. Anonymous |mmap|
+regions are handed out upward from |USER_MMAP_BASE|, 4~GB, well above the
+heap and well inside the 8~GB that two levels reach. Each directory slot
+covers 8~MB, so 4~GB falls in slot 512 of 1024.
+
+@<Constants@>=
+const USER_ARGV_BASE   = #0000000000400000;
+const USER_HEAP_BASE   = #0000000000500000;
+const USER_MMAP_BASE   = #0000000100000000;
+const USER_HEAP_MAX    = #0000000040000000;
+
+@ The two trap vectors are adjacent tetrabytes at the bottom of the kernel's
+code. |VmSegRootsAddr| is the kernel-window address of the static page-table
+root, the three pages that begin at physical address |VM_SEGROOTS_PHYS|.
+
+@<Constants@>=
+const VmSegRootsAddr = #8000000000010000;
+const VM_SEGROOTS_PHYS = #10000;
+
+const DYN_TRAP_VECTOR = #FFFFFFFF80000000;
+const FORCED_TRAP_VECTOR = #FFFFFFFF80000004;
+
+@ |BOOT_RV| is the value boot puts in |rV|, the translation of pid~0. Its top
+two nibbles, 2 and~3, divide the root's pages among the segments. Segment~0
+gets pages 0 and~1, its table and its directory, so that a walk of one or two
+levels is allowed there. Segment~1 gets page~2, so one level. The root field
+names |VM_SEGROOTS_PHYS|, and the ASN is 0. A process's root is therefore
+|PT_ROOT_FRAMES| adjacent frames, three of them, and segment~1's table begins
+|RS_SEG_ROOT_OFF| bytes above the root.
+
+|BOOT_RV_BASE| is |BOOT_RV| with the root field, which |RV_ROOT_MASK|
+selects, and the ASN cleared. A process's |rV| is |BOOT_RV_BASE| OR-ed with
+its root's physical address and with its ASN, pid${}\times8$; for pid~0 that
+gives |BOOT_RV| back.
+
+@<Constants@>=
+const BOOT_RV = #23000D0000010000;
+const BOOT_RV_BASE = #23000D0000000000;
+const RV_ROOT_MASK = #000000FFFFFFE000;
+const PT_ROOT_FRAMES = 3;
+const RS_SEG_ROOT_OFF = #4000;
+
+@ The kernel runs with every interrupt masked, |BOOT_MASKED|. A user process
+runs under |USER_UNMASK|: the eight program bits of rQ's upper half, and in
+the lower half the timer's |TIMER_BIT|, the console's |TTY_RX_BIT|, the
+input device's |INPUT_EVT_BIT|, and bit~7, |#80|, to which no device is
+assigned. A device whose bit is left out cannot interrupt a user process; its
+event waits in rQ until something else brings the kernel in.
+
+@<Constants@>=
+const BOOT_MASKED = 0;
+const USER_UNMASK = #000000FF000003C0;
+
+@ The page-table walk of {\it Page tables\/} uses these. |PTE_VALID| is an
+entry with all three permissions, |PAGE_BITS| the width of the offset within
+an 8~KB page, |PAGE_SIZE| the page itself, and |SEG_BITS| and |SEG_MASK| the
+61 bits of an address below the segment number. |PT_MASK| selects one of the
+1024 entries of a table page.
+
+@<Constants@>=
+const PTE_VALID = #7;
+const PAGE_BITS = 13;
+const PAGE_SIZE = 8192;
+const SEG_BITS = 61;
+const SEG_MASK = #1FFFFFFFFFFFFFFF;
+const PT_MASK = #3FF;
+
+@ The process table holds |MAX_PROCS| control blocks of |PCB_SIZE| bytes.
+That size is a power of two, so a pid becomes the offset of its block by a
+shift of |PCB_SHIFT| bits.
+
+@<Constants@>=
+const MAX_PROCS = 1024;
+const PCB_SHIFT = 9;
+const PCB_SIZE = 512;
+
+@ An exec return halts with |HALT_EXEC_RS_DEEP| when fewer than
+|EXEC_RS_MIN_HEADROOM| registers lie between the new program's |rL| and |rG|
+({\it The forced-trap handler\/} tells why).
+
+@<Constants@>=
+const EXEC_RS_MIN_HEADROOM = 64;
+const HALT_EXEC_RS_DEEP    = #DE01;

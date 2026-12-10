@@ -1,0 +1,973 @@
+@* nwm: the window server.
+
+|nwm| puts the windows of one client program on the framebuffer, and passes
+the client the keys of |/dev/input|. It listens on the loopback port
+|NWM_PORT| of {\it Loopback sockets\/}, starts the program |/nwmclient| as
+its client, and accepts that program's one connection. Whatever program
+holds the name |/nwmclient| is the client; on the interactive system's disk
+it is |nterm|, installed under that name, so the session is a terminal in a
+window. The client asks for windows, titles and pixels with the messages of
+|nwm-protocol|, and |nwm| draws each window with a one-pixel border and a
+title bar. A click raises a window and gives it the focus, shown by its
+title-bar colors. Dragging the title bar moves the window. Key presses go to
+the single client with window id 0, regardless of which window is on top.
+Ctrl-Q ends the session, as does the client closing its socket.
+
+The server is one loop over two nonblocking sources, the client's socket
+and |/dev/input|. Each pass first acts on every message the client has sent
+whole, then on every input event waiting, and then, unless the session has
+ended, waits in |poll| until either source has more. The client goes first
+because input can arrive before the client has run at all: a click handled
+before the client's first |WIN_CREATE| would land on an empty desktop, and a
+Ctrl-Q would end the session before any window existed. A message is acted on
+only once all of it has arrived; |NwmPollFrame| keeps a partial one in the
+receive record from one pass to the next, so a writer interrupted in the
+middle of a message costs only a later pass.
+
+Every change to the windows redraws the whole screen and presents it, except
+a blit into the topmost window, which is drawn alone. There is one
+connection, not one for each window, and so one client program at a time.
+
+@<Program@>=
+const SYS_HALT = 0;
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-bytes.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-mem.plw";
+include "lib/stdlib-proc.plw";
+include "lib/stdlib-socket.plw";
+include "gfx.plw";
+include "nwm-protocol.plw";
+@<Declare nwm constants@>
+data $DataBase:
+  @<Reserve nwm static data@>
+end
+@<Define nwm procedures@>
+
+@ A |WIN_BLIT| carries all its pixels in the one message, one byte to a
+pixel, so its payload is bounded: |NWM_MAX_BLIT_BYTES| holds 64 by 64
+pixels. The receive record keeps the largest payload worth keeping, a
+|WIN_BLIT|'s rectangle and its pixels.
+
+At most |NWM_MAX_WINDOWS| windows are live at once. Each owns a content
+buffer of |NWM_MAX_WIN_W| by |NWM_MAX_WIN_H| pixels, exactly the grid of
+|nterm|: 40 columns and 12 rows of cells 8 by 16 pixels. Each has a title of
+up to |NWM_TITLE_CAP| bytes. |NwmDrawWindow| does not clip the title, so a
+client must keep it within the window's width, one character to every 8
+pixels, or it is drawn past the window's edge.
+
+@<Declare nwm constants@>=
+const NWM_MAX_BLIT_BYTES = 4096;
+const NWM_EVENT_MSG_BYTES = NWM_HEADER_BYTES + NWM_EVENT_BYTES;
+const NWM_MAX_PAYLOAD = NWM_BLIT_HEAD_BYTES + NWM_MAX_BLIT_BYTES;
+const NWM_RX_BYTES = NWM_RX_OVERHEAD + NWM_MAX_PAYLOAD;
+
+const NWM_MAX_WINDOWS = 2;
+const NWM_MAX_WIN_W = 320;
+const NWM_MAX_WIN_H = 192;
+const NWM_WIN_CONTENT_BYTES = NWM_MAX_WIN_W * NWM_MAX_WIN_H;
+const NWM_TITLE_CAP = 8;
+const NWM_NO_SLOT = #FFFFFFFFFFFFFFFF;
+
+@ The static data holds the receive record and the window table: for each
+slot, whether it is in use, its position, size and title, and its content.
+|ZOrder| lists the live slots from bottom to top, and the top one has the
+focus. Then come the paths and messages that |nwm| needs to start and end a
+session.
+
+@<Reserve nwm static data@>=
+octa NwmEvBuf 0;
+greg $NwmEventMsg[NWM_EVENT_MSG_BYTES];
+greg $NwmRx[NWM_RX_BYTES];
+greg $WinInUse[NWM_MAX_WINDOWS * 8];
+greg $WinX[NWM_MAX_WINDOWS * 8];
+greg $WinY[NWM_MAX_WINDOWS * 8];
+greg $WinW[NWM_MAX_WINDOWS * 8];
+greg $WinH[NWM_MAX_WINDOWS * 8];
+greg $WinTitleLen[NWM_MAX_WINDOWS * 8];
+greg $WinTitleBuf[NWM_MAX_WINDOWS * NWM_TITLE_CAP];
+greg $WinContent[NWM_MAX_WINDOWS * NWM_WIN_CONTENT_BYTES];
+greg $ZOrder[NWM_MAX_WINDOWS * 8];
+
+byte NwmClientPath "/nwmclient", 0;
+byte NwmInputPath "/dev/input", 0;
+byte NwmStartErr "nwm: cannot start", 10, 0;
+byte NwmEndLabel "Demo finished. Return to the console.", 0;
+byte NwmReturned "nwm: back at the console", 10, 0;
+octa ZCount 0;
+
+@ Every client message passes through two small procedures. Whatever a
+header or payload says is a number from another program, signed and
+unchecked, and it reaches a buffer index only by passing here.
+
+|NwmInRange| compares signed octas, so a negative value or one near the top
+of the range fails it without any arithmetic that could wrap. |NwmWinSlot|
+turns a window id into its slot, or |NWM_NO_SLOT| for an id out of range or
+a slot not in use. The one connection created every live window, so a live
+window is by that fact one of the client's own. |NwmWinSlotAlloc| finds the
+lowest free slot.
+
+@<Define nwm procedures@>=
+def NwmInRange($val, $lo, $hi) -> $ok:
+  register $tmp;
+  $ok = 0;
+  $tmp = $val cmp $lo;
+  goto Done if $tmp is neg;
+  $tmp = $val cmp $hi;
+  goto Done if $tmp is pos;
+  $ok = 1;
+  Done:
+  return $ok;
+end
+
+def NwmWinSlot($id) -> $slot:
+  register $ok, $addr;
+  $slot = NWM_NO_SLOT;
+  $ok = call NwmInRange($id, 1, NWM_MAX_WINDOWS);
+  goto Done if $ok is zero;
+  $addr = $id - 1;
+  $addr = $addr * 8;
+  $ok = [$WinInUse + $addr].o;
+  goto Done if $ok is zero;
+  $slot = $id - 1;
+  Done:
+  return $slot;
+end
+
+def NwmWinSlotAlloc() -> $slot:
+  register $i, $addr, $tmp;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp NWM_MAX_WINDOWS;
+  goto Full if $tmp is nonneg;
+  $addr = $i * 8;
+  $tmp = [$WinInUse + $addr].o;
+  goto Found if $tmp is zero;
+  $i = $i + 1;
+  goto Loop;
+  Found:
+  $slot = $i;
+  return $slot;
+  Full:
+  $slot = NWM_NO_SLOT;
+  return $slot;
+end
+
+@ |NwmZOrderRemove| takes |$slot| out of |ZOrder|, moving every later entry
+down one place, and does nothing when the slot is not there.
+
+@<Define nwm procedures@>=
+def NwmZOrderRemove($slot):
+  register $i, $count, $addr, $val, $tmp, $j;
+
+  $count = [&ZCount].o;
+  $i = 0;
+  Scan:
+  $tmp = $i cmp $count;
+  goto ScanDone if $tmp is nonneg;
+  $addr = $i * 8;
+  $val = [$ZOrder + $addr].o;
+  $tmp = $val cmp $slot;
+  goto Shift if $tmp is zero;
+  $i = $i + 1;
+  goto Scan;
+  ScanDone:
+  return;
+
+  Shift:
+  $j = $i;
+  ShiftLoop:
+  $tmp = $j + 1;
+  $tmp = $tmp cmp $count;
+  goto ShiftDone if $tmp is nonneg;
+  $addr = $j * 8;
+  $addr = $addr + $ZOrder;
+  $val = [$addr + 8].o;
+  [$addr].o = $val;
+  $j = $j + 1;
+  goto ShiftLoop;
+  ShiftDone:
+  $count = $count - 1;
+  [&ZCount].o = $count;
+  return;
+end
+
+@ |NwmRaise| moves a slot to the top of |ZOrder|, which gives it the focus.
+A new window goes on top the same way, since removing an absent slot does
+nothing.
+
+@<Define nwm procedures@>=
+def NwmRaise($slot):
+  register $count, $addr;
+  call NwmZOrderRemove($slot);
+  $count = [&ZCount].o;
+  $addr = $count * 8;
+  [$ZOrder + $addr].o = $slot;
+  $count = $count + 1;
+  [&ZCount].o = $count;
+  return;
+end
+
+@ |NwmTopSlot| answers the slot on top of |ZOrder|, and |NwmWinRect| the
+content rectangle of a slot.
+
+@<Define nwm procedures@>=
+def NwmTopSlot() -> $slot:
+  register $addr;
+  $addr = [&ZCount].o;
+  $addr = $addr - 1;
+  $addr = $addr * 8;
+  $slot = [$ZOrder + $addr].o;
+  return $slot;
+end
+
+def NwmWinRect($slot) -> $x, $y, $w, $h:
+  register $off;
+  $off = $slot * 8;
+  $x = [$WinX + $off].o;
+  $y = [$WinY + $off].o;
+  $w = [$WinW + $off].o;
+  $h = [$WinH + $off].o;
+  return $x, $y, $w, $h;
+end
+
+@ The rectangle is half-open on both axes, which is what keeps two windows
+sharing an edge from both claiming the same click.
+
+@<Define nwm procedures@>=
+def NwmPointInRect($pointX, $pointY, $rectX, $rectY, $rectW, $rectH) -> $hit:
+  register $x1, $y1, $tmp;
+  $hit = 0;
+  $tmp = $pointX cmp $rectX;
+  goto Done if $tmp is neg;
+  $x1 = $rectX + $rectW;
+  $tmp = $pointX cmp $x1;
+  goto Done if $tmp is nonneg;
+  $tmp = $pointY cmp $rectY;
+  goto Done if $tmp is neg;
+  $y1 = $rectY + $rectH;
+  $tmp = $pointY cmp $y1;
+  goto Done if $tmp is nonneg;
+  $hit = 1;
+  Done:
+  return $hit;
+end
+
+@ |NwmHitTest| looks from the top of |ZOrder| down for the first window whose
+outer rectangle, border and title bar included, holds the point, and answers
+its slot, or |NWM_NO_SLOT|.
+
+@<Define nwm procedures@>=
+def NwmHitTest($x, $y) -> $slot:
+  register $i, $addr, $outerX, $outerY, $outerW, $outerH, $tmp, $hit;
+
+  $i = [&ZCount].o;
+  $i = $i - 1;
+  Loop:
+  goto Miss if $i is neg;
+
+  $addr = $i * 8;
+  $slot = [$ZOrder + $addr].o;
+  $outerX, $outerY, $outerW, $outerH = call NwmWinRect($slot);
+  $outerX = $outerX - 1;
+  $outerY = $outerY - 1;
+  $outerY = $outerY - NWM_TITLEBAR_H;
+  $outerW = $outerW + 2;
+  $outerH = $outerH + 2;
+  $outerH = $outerH + NWM_TITLEBAR_H;
+
+  $hit = call NwmPointInRect($x, $y, $outerX, $outerY, $outerW, $outerH);
+  goto Found if $hit is nonzero;
+
+  $i = $i - 1;
+  goto Loop;
+
+  Found:
+  return $slot;
+  Miss:
+  $slot = NWM_NO_SLOT;
+  return $slot;
+end
+
+@ A title bar is |NWM_TITLEBAR_H| pixels high, one row of characters, and lies
+above the window's content.
+
+@<Declare nwm constants@>=
+const NWM_TITLEBAR_H = 16;
+
+@ |NwmPointInTitlebar| tells whether a point lies in a window's title bar,
+where a click starts a drag as well as raising the window.
+
+@<Define nwm procedures@>=
+def NwmPointInTitlebar($slot, $x, $y) -> $hit:
+  register $winX, $winY, $winW, $winH, $tbY;
+  $winX, $winY, $winW, $winH = call NwmWinRect($slot);
+  $tbY = $winY - NWM_TITLEBAR_H;
+  $hit = call NwmPointInRect($x, $y, $winX, $tbY, $winW, NWM_TITLEBAR_H);
+  return $hit;
+end
+
+@ |NwmDrawWindow| draws one window into the back buffer of |gfx|. It fills
+the whole outer rectangle with the border color, and the one-pixel ring that
+nothing else covers is left as the frame. Then it draws the title bar, in
+inverse colors for the window on top, with the title in it, and last the
+window's content buffer.
+
+@<Define nwm procedures@>=
+def NwmDrawWindow($slot):
+  register $x, $y, $w, $h, $addr, $outerX, $outerY, $outerW, $outerH, $top, $fg, $bg, $titleLen, $titleAddr, $tbY, $contentAddr, $tmp;
+
+  $x, $y, $w, $h = call NwmWinRect($slot);
+  $outerX = $x - 1;
+  $outerY = $y - 1;
+  $outerY = $outerY - NWM_TITLEBAR_H;
+  $outerW = $w + 2;
+  $outerH = $h + 2;
+  $outerH = $outerH + NWM_TITLEBAR_H;
+  call GfxFillRect($outerX, $outerY, $outerW, $outerH, NWM_BORDER_COLOR);
+
+  $top = call NwmTopSlot();
+  $fg = NWM_TITLEBAR_FG_NORMAL;
+  $bg = NWM_TITLEBAR_BG_NORMAL;
+  $tmp = $top cmp $slot;
+  goto Unfocused if $tmp is nonzero;
+  $fg = NWM_TITLEBAR_FG_FOCUSED;
+  $bg = NWM_TITLEBAR_BG_FOCUSED;
+  Unfocused:
+
+  $tbY = $y - NWM_TITLEBAR_H;
+  call GfxFillRect($x, $tbY, $w, NWM_TITLEBAR_H, $bg);
+
+  $addr = $slot * 8;
+  $titleLen = [$WinTitleLen + $addr].o;
+  goto NoTitle if $titleLen is nonpos;
+  $tmp = $slot * NWM_TITLE_CAP;
+  $titleAddr = $WinTitleBuf + $tmp;
+  call GfxStr($x, $tbY, $titleAddr, $titleLen, $fg, $bg);
+  NoTitle:
+
+  $tmp = $slot * NWM_WIN_CONTENT_BYTES;
+  $contentAddr = $WinContent + $tmp;
+  call GfxBlitRows($x, $y, $w, $h, $contentAddr);
+  return;
+end
+
+@ @<Declare nwm constants@>=
+const NWM_BORDER_COLOR = #49;
+const NWM_TITLEBAR_FG_NORMAL = #FF;
+const NWM_TITLEBAR_BG_NORMAL = #00;
+const NWM_TITLEBAR_FG_FOCUSED = #00;
+const NWM_TITLEBAR_BG_FOCUSED = #FF;
+
+@ |NwmRecomposite| clears the desktop, draws every window from the bottom of
+|ZOrder| to the top, and presents the frame.
+
+@<Define nwm procedures@>=
+def NwmRecomposite():
+  register $i, $count, $addr, $slot, $tmp;
+  call GfxFillRect(0, 0, GFX_WIDTH, GFX_HEIGHT, NWM_DESKTOP_BG);
+  $count = [&ZCount].o;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $count;
+  goto Done if $tmp is nonneg;
+  $addr = $i * 8;
+  $slot = [$ZOrder + $addr].o;
+  call NwmDrawWindow($slot);
+  $i = $i + 1;
+  goto Loop;
+  Done:
+  call GfxPresent();
+  return;
+end
+
+@ @<Declare nwm constants@>=
+const NWM_DESKTOP_BG = #02;
+
+@ The payload of |WIN_CREATE| is the width and height of the new window, two
+octabytes. |NwmHandleCreate| takes the lowest free slot, places the window
+at its cascade origin, gives it an empty title and cleared content, raises
+it, and redraws. The content is cleared because a freed slot's buffer still
+holds the window that was in it; only the part the new window shows is
+filled with zeros. There is no reply: a window's id is its slot plus one, and
+the client can work it out, as |nwm-protocol| describes. A create is ignored
+when no slot is free or the size is outside 1 to |NWM_MAX_WIN_W| by
+|NWM_MAX_WIN_H|, the most a content buffer holds. So is every message whose
+payload is not the shape its operation calls for: there is no error reply,
+and the stream stays in step, since the next frame starts where the header's
+length says.
+
+@<Define nwm procedures@>=
+def NwmHandleCreate($len):
+  register $slot, $tmp, $off, $w, $h, $step;
+
+  $tmp = $len cmp NWM_CREATE_BYTES;
+  goto NoSlot if $tmp is nonzero;
+  $off = $NwmRx + NWM_RX_PAYLOAD_OFF;
+  $w = [$off + NWM_CREATE_W_OFF].o;
+  $h = [$off + NWM_CREATE_H_OFF].o;
+  $tmp = call NwmInRange($w, 1, NWM_MAX_WIN_W);
+  goto NoSlot if $tmp is zero;
+  $tmp = call NwmInRange($h, 1, NWM_MAX_WIN_H);
+  goto NoSlot if $tmp is zero;
+
+  $slot = call NwmWinSlotAlloc();
+  $tmp = $slot cmp NWM_NO_SLOT;
+  goto NoSlot if $tmp is zero;
+
+  $off = $slot * 8;
+  $tmp = 1;
+  [$WinInUse + $off].o = $tmp;
+  $step = $slot * NWM_CASCADE_STEP;
+  $tmp = $step + NWM_WIN_ORIGIN_X;
+  [$WinX + $off].o = $tmp;
+  $tmp = $step + NWM_WIN_ORIGIN_Y;
+  [$WinY + $off].o = $tmp;
+  [$WinW + $off].o = $w;
+  [$WinH + $off].o = $h;
+  $tmp = 0;
+  [$WinTitleLen + $off].o = $tmp;
+
+  $tmp = $slot * NWM_WIN_CONTENT_BYTES;
+  $tmp = $tmp + $WinContent;
+  $off = $w * $h;
+  call StdlibBytes_Fill($tmp, 0, $off);
+
+  call NwmRaise($slot);
+  call NwmRecomposite();
+  NoSlot:
+  return;
+end
+
+@ A new window is placed at |NWM_WIN_ORIGIN_X| and |NWM_WIN_ORIGIN_Y|, moved
+|NWM_CASCADE_STEP| pixels right and down for each slot below its own.
+
+@<Declare nwm constants@>=
+const NWM_WIN_ORIGIN_X = 40;
+const NWM_WIN_ORIGIN_Y = 40;
+const NWM_CASCADE_STEP = 90;
+
+@ The payload of |WIN_TITLE| is the title's length, an octabyte, and then its
+bytes, and the length must account for the whole payload. |NwmHandleTitle|
+keeps the first |NWM_TITLE_CAP| bytes and redraws. The rest needs no
+draining, since the frame has been read whole.
+
+@<Define nwm procedures@>=
+def NwmHandleTitle($len, $winId):
+  register $slot, $textLen, $storeLen, $tmp, $dstAddr;
+
+  $slot = call NwmWinSlot($winId);
+  $tmp = $slot cmp NWM_NO_SLOT;
+  goto Done if $tmp is zero;
+  $tmp = $len cmp NWM_TITLE_HEAD_BYTES;
+  goto Done if $tmp is neg;
+  $tmp = $NwmRx + NWM_RX_PAYLOAD_OFF;
+  $textLen = [$tmp + NWM_TITLE_LEN_OFF].o;
+  $tmp = $len - NWM_TITLE_HEAD_BYTES;
+  $tmp = $textLen cmp $tmp;
+  goto Done if $tmp is nonzero;
+
+  $storeLen = $textLen;
+  $tmp = $storeLen cmp NWM_TITLE_CAP;
+  goto NoClip if $tmp is nonpos;
+  $storeLen = NWM_TITLE_CAP;
+  NoClip:
+
+  $dstAddr = $slot * NWM_TITLE_CAP;
+  $dstAddr = $WinTitleBuf + $dstAddr;
+  $tmp = $NwmRx + NWM_RX_PAYLOAD_OFF;
+  $tmp = $tmp + NWM_TITLE_HEAD_BYTES;
+  call StdlibBytes_Copy($dstAddr, $tmp, $storeLen);
+  $tmp = $slot * 8;
+  [$WinTitleLen + $tmp].o = $storeLen;
+
+  call NwmRecomposite();
+  Done:
+  return;
+end
+
+@ The payload of |WIN_BLIT| is a rectangle |{x, y, w, h}| of the window's
+content, four octabytes, and then its pixels, row by row. |NwmHandleBlit|
+drops a frame for a window that is not live, one too long to have been kept,
+one whose length is not exactly that, and one whose rectangle is not wholly
+inside the window. It tests the size before the origin, because
+|$stride - $w| means something only once |$w| is known to be in range,
+and forms the product only after both factors are known to fit, so the
+product cannot wrap. The pixels are copied a row at a time, since the
+rows of the content buffer lie the window's width apart, not the blit's.
+
+Nothing lies over the topmost window, and the back buffer still holds the
+last composed screen. So a blit into that window is drawn straight into the
+back buffer at the window's position, and |GfxPresent| sends only the rows
+it touched. This is the common case: a terminal sends one blit for every
+character cell it changes. A blit into any other window may be partly hidden
+by the windows above it, and the whole screen is recomposed.
+
+@<Define nwm procedures@>=
+def NwmHandleBlit($len, $winId):
+  register $x, $y, $w, $h, $bytes, $slot, $stride, $winH, $row, $tmp, $contentBase, $dstRowAddr, $srcRowAddr, $pixels;
+
+  @<Validate the blit rectangle and payload@>
+  @<Copy the blit rows into the window content@>
+  @<Present the changed rows or recompose the screen@>
+end
+
+@ We first find a live window. The width and height bound both the origin
+and the pixel count, so the area is safe to form before we compare lengths.
+
+@<Validate the blit rectangle and payload@>=
+  $slot = call NwmWinSlot($winId);
+  $tmp = $slot cmp NWM_NO_SLOT;
+  goto Done if $tmp is zero;
+  $tmp = NWM_MAX_PAYLOAD;
+  $tmp = $len cmp $tmp;
+  goto Done if $tmp is pos;
+  $tmp = $len cmp NWM_BLIT_HEAD_BYTES;
+  goto Done if $tmp is neg;
+
+  $pixels = $NwmRx + NWM_RX_PAYLOAD_OFF;
+  $x = [$pixels + NWM_BLIT_X_OFF].o;
+  $y = [$pixels + NWM_BLIT_Y_OFF].o;
+  $w = [$pixels + NWM_BLIT_W_OFF].o;
+  $h = [$pixels + NWM_BLIT_H_OFF].o;
+
+  $tmp = $slot * 8;
+  $stride = [$WinW + $tmp].o;
+  $winH = [$WinH + $tmp].o;
+
+  $tmp = call NwmInRange($w, 1, $stride);
+  goto Done if $tmp is zero;
+  $tmp = call NwmInRange($h, 1, $winH);
+  goto Done if $tmp is zero;
+  $tmp = $stride - $w;
+  $tmp = call NwmInRange($x, 0, $tmp);
+  goto Done if $tmp is zero;
+  $tmp = $winH - $h;
+  $tmp = call NwmInRange($y, 0, $tmp);
+  goto Done if $tmp is zero;
+
+  $bytes = $w * $h;
+  $tmp = $len - NWM_BLIT_HEAD_BYTES;
+  $tmp = $bytes cmp $tmp;
+  goto Done if $tmp is nonzero;
+  $pixels = $pixels + NWM_BLIT_HEAD_BYTES;
+
+@ The source rows are contiguous. In the window buffer they are separated by
+the full window width, so we compute the destination for each row.
+
+@<Copy the blit rows into the window content@>=
+  $tmp = $slot * NWM_WIN_CONTENT_BYTES;
+  $contentBase = $WinContent + $tmp;
+
+  $row = 0;
+  RowLoop:
+  $tmp = $row cmp $h;
+  goto RowDone if $tmp is nonneg;
+
+  $tmp = $y + $row;
+  $tmp = $tmp * $stride;
+  $tmp = $tmp + $x;
+  $dstRowAddr = $contentBase + $tmp;
+
+  $tmp = $row * $w;
+  $srcRowAddr = $pixels + $tmp;
+
+  call StdlibBytes_Copy($dstRowAddr, $srcRowAddr, $w);
+
+  $row = $row + 1;
+  goto RowLoop;
+
+@ The top window can update the screen directly. Pixels in a lower window
+may be covered, so we recompose from the window contents in stacking order.
+
+@<Present the changed rows or recompose the screen@>=
+  RowDone:
+  $tmp = call NwmTopSlot();
+  $tmp = $tmp cmp $slot;
+  goto Covered if $tmp is nonzero;
+
+  $row = $slot * 8;
+  $tmp = [$WinX + $row].o;
+  $x = $x + $tmp;
+  $tmp = [$WinY + $row].o;
+  $y = $y + $tmp;
+  call GfxBlitRows($x, $y, $w, $h, $pixels);
+  call GfxPresent();
+  return;
+
+  Covered:
+  call NwmRecomposite();
+  Done:
+  return;
+
+@ |NwmHandleDestroy| frees a window's slot, takes it out of |ZOrder|, and
+redraws. A window being dragged can be destroyed under the pointer, and the
+drag must not go on moving a slot that is free.
+
+@<Define nwm procedures@>=
+def NwmHandleDestroy($winId):
+  register $slot, $addr, $tmp;
+  $slot = call NwmWinSlot($winId);
+  $tmp = $slot cmp NWM_NO_SLOT;
+  goto Done if $tmp is zero;
+  $tmp = [&NwmDragSlot].o;
+  $tmp = $tmp cmp $slot;
+  goto NotDragged if $tmp is nonzero;
+  $tmp = NWM_NO_SLOT;
+  [&NwmDragSlot].o = $tmp;
+  NotDragged:
+  $addr = $slot * 8;
+  $tmp = 0;
+  [$WinInUse + $addr].o = $tmp;
+  call NwmZOrderRemove($slot);
+  call NwmRecomposite();
+  Done:
+  return;
+end
+
+@ |NwmHandlePointer| acts on an event of the pointer. A button press in a
+window raises it. A press in its title bar also starts a drag, and until the
+button is released each move of the pointer moves the window by as much.
+
+@<Define nwm procedures@>=
+def NwmHandlePointer($type, $x, $y):
+  register $slot, $tmp;
+
+  $tmp = $type cmp EVT_TYPE_BUTTONDOWN;
+  goto Down if $tmp is zero;
+  $tmp = $type cmp EVT_TYPE_BUTTONUP;
+  goto Up if $tmp is zero;
+  $tmp = $type cmp EVT_TYPE_MOUSEMOVE;
+  goto Move if $tmp is zero;
+  goto Done;
+
+  Down:
+  $slot = call NwmHitTest($x, $y);
+  $tmp = $slot cmp NWM_NO_SLOT;
+  goto Done if $tmp is zero;
+  call NwmRaise($slot);
+  call NwmRecomposite();
+  $tmp = call NwmPointInTitlebar($slot, $x, $y);
+  goto Done if $tmp is zero;
+  [&NwmDragSlot].o = $slot;
+  [&NwmDragLastX].o = $x;
+  [&NwmDragLastY].o = $y;
+  return;
+
+  Up:
+  call NwmMoveDrag($x, $y);
+  $tmp = NWM_NO_SLOT;
+  [&NwmDragSlot].o = $tmp;
+  return;
+
+  Move:
+  call NwmMoveDrag($x, $y);
+  Done:
+  return;
+end
+
+@ The drag state is the slot being dragged, |NWM_NO_SLOT| when no window is,
+and the pointer's last position.
+
+@<Reserve nwm static data@>=
+octa NwmDragSlot NWM_NO_SLOT;
+octa NwmDragLastX 0;
+octa NwmDragLastY 0;
+
+@ A release carries a final position too. Applying it before dropping the
+drag keeps the last displacement even when no separate motion arrived.
+
+@<Define nwm procedures@>=
+def NwmMoveDrag($x, $y):
+  register $slot, $tmp, $dx, $dy, $addr, $x0, $y0;
+  $slot = [&NwmDragSlot].o;
+  $tmp = $slot cmp NWM_NO_SLOT;
+  goto Done if $tmp is zero;
+
+  $x0 = [&NwmDragLastX].o;
+  $y0 = [&NwmDragLastY].o;
+  $dx = $x - $x0;
+  $dy = $y - $y0;
+
+  $addr = $slot * 8;
+  $tmp = [$WinX + $addr].o;
+  $tmp = $tmp + $dx;
+  [$WinX + $addr].o = $tmp;
+  $tmp = [$WinY + $addr].o;
+  $tmp = $tmp + $dy;
+  [$WinY + $addr].o = $tmp;
+
+  [&NwmDragLastX].o = $x;
+  [&NwmDragLastY].o = $y;
+  call NwmRecomposite();
+  Done:
+  return;
+end
+
+@ |NwmForwardEvent| sends an input event to the client unchanged, as the
+payload of a |WIN_EVENT| whose window is 0: there is one client, and a key
+belongs to no window.
+
+@<Define nwm procedures@>=
+def NwmForwardEvent($fd, $ev):
+  [$NwmEventMsg + NWM_HEADER_BYTES].o = $ev;
+  call NwmSend($fd, WIN_EVENT, 0, $NwmEventMsg, NWM_EVENT_BYTES);
+  return;
+end
+
+@ |NwmDrainInput| reads |/dev/input| until a read returns something other
+than one 8-byte event. Only motion and button events go to
+|NwmHandlePointer|; key releases and unknown types are ignored. Ctrl-Q sets
+|NwmQuit|, and any other key press is forwarded to the client, unless the
+client has closed its socket.
+
+@<Define nwm procedures@>=
+def NwmDrainInput($ifd, $clientFd):
+  register $count, $ev, $type, $code, $x, $y, $tmp;
+
+  Loop:
+  $count = call StdlibFile_Read($ifd, &NwmEvBuf, 8);
+  $tmp = $count cmp 8;
+  goto Done if $tmp is nonzero;
+  $ev = [&NwmEvBuf].o;
+  $type = call GfxEvtType($ev);
+
+  $tmp = $type cmp EVT_TYPE_KEYDOWN;
+  goto Key if $tmp is zero;
+  $tmp = $type cmp EVT_TYPE_MOUSEMOVE;
+  goto Pointer if $tmp is zero;
+  $tmp = $type cmp EVT_TYPE_BUTTONDOWN;
+  goto Pointer if $tmp is zero;
+  $tmp = $type cmp EVT_TYPE_BUTTONUP;
+  goto Loop if $tmp is nonzero;
+
+  Pointer:
+  $x = call GfxEvtX($ev);
+  $y = call GfxEvtY($ev);
+  call NwmHandlePointer($type, $x, $y);
+  goto Loop;
+
+  Key:
+  $code = call GfxEvtCode($ev);
+  $tmp = $code cmp NWM_KEY_QUIT;
+  goto Quit if $tmp is zero;
+
+  $tmp = [&NwmClientClosed].o;
+  goto Loop if $tmp is nonzero;
+  call NwmForwardEvent($clientFd, $ev);
+  goto Loop;
+
+  Quit:
+  $tmp = 1;
+  [&NwmQuit].o = $tmp;
+  Done:
+  return;
+end
+
+@ Ctrl-Q is |NWM_KEY_QUIT|.
+
+@<Declare nwm constants@>=
+const NWM_KEY_QUIT = #11;
+
+@ |NwmDrainClient| acts on every message the client has sent whole, sending
+each of the four client operations to its handler and passing over any other
+message. End of input from |NwmPollFrame| sets |NwmClientClosed|. A frame not
+yet complete ends the pass, and the next pass carries on where it stopped.
+
+@<Define nwm procedures@>=
+def NwmDrainClient($fd):
+  register $got, $op, $winId, $len, $tmp;
+
+  Loop:
+  $got = call NwmPollFrame($fd, $NwmRx, NWM_MAX_PAYLOAD);
+  $tmp = $got cmp NWM_FRAME_READY;
+  goto CheckClosed if $tmp is nonzero;
+
+  $op = [$NwmRx + NWM_RX_OP_OFF].o;
+  $winId = [$NwmRx + NWM_RX_WINID_OFF].o;
+  $len = [$NwmRx + NWM_RX_LEN_OFF].o;
+
+  $tmp = $op cmp WIN_CREATE;
+  goto Create if $tmp is zero;
+  $tmp = $op cmp WIN_TITLE;
+  goto Title if $tmp is zero;
+  $tmp = $op cmp WIN_BLIT;
+  goto Blit if $tmp is zero;
+  $tmp = $op cmp WIN_DESTROY;
+  goto Destroy if $tmp is zero;
+  goto Loop;
+
+  Create:
+  call NwmHandleCreate($len);
+  goto Loop;
+
+  Title:
+  call NwmHandleTitle($len, $winId);
+  goto Loop;
+
+  Blit:
+  call NwmHandleBlit($len, $winId);
+  goto Loop;
+
+  Destroy:
+  call NwmHandleDestroy($winId);
+  goto Loop;
+
+  CheckClosed:
+  goto Done if $got is nonzero;
+  $tmp = 1;
+  [&NwmClientClosed].o = $tmp;
+  Done:
+  return;
+end
+
+@ |NwmMainLoop| is the loop of the opening: the client's messages first, then
+the input events, then the two ways out, |NwmQuit| set by Ctrl-Q and
+|NwmClientClosed| set by a closed socket.
+
+@<Define nwm procedures@>=
+def NwmMainLoop($ifd, $clientFd):
+  register $tmp;
+
+  Loop:
+  $tmp = [&NwmClientClosed].o;
+  goto SkipClient if $tmp is nonzero;
+  call NwmDrainClient($clientFd);
+  SkipClient:
+
+  call NwmDrainInput($ifd, $clientFd);
+
+  $tmp = [&NwmQuit].o;
+  goto Done if $tmp is nonzero;
+  $tmp = [&NwmClientClosed].o;
+  goto Done if $tmp is nonzero;
+
+  @<Wait in poll for the client socket or the input device@>
+end
+
+@ When the session goes on, every message and event that was ready has been
+handled, and |nwm| waits in |poll| until the socket or |/dev/input| has more.
+Without the wait it would spin, and a client such as |nterm|, which must run
+to draw and to talk to its shell, would get the processor only when the
+timer took it from |nwm|. A client that closes its socket ends the wait too,
+since end of input counts as readable.
+
+@<Wait in poll for the client socket or the input device@>=
+  call StdlibFile_PollEntry(&NwmWaitSet, 0, $clientFd, POLLIN);
+  call StdlibFile_PollEntry(&NwmWaitSet, 1, $ifd, POLLIN);
+  call StdlibFile_Poll(&NwmWaitSet, 2, -1);
+  goto Loop;
+
+Done:
+  return;
+
+@ |NwmWaitSet| holds the two entries of this |poll|, and |NwmListenPoll| the
+one entry of the wait for the client to connect. |NwmQuit| and
+|NwmClientClosed| are the two flags that end the session.
+
+@<Reserve nwm static data@>=
+octa NwmListenPoll 0, 0, 0;
+octa NwmWaitSet 0, 0, 0, 0, 0, 0;
+octa NwmQuit 0;
+
+octa NwmClientClosed 0;
+
+@ The client may never connect: its exec can fail, and then the child is
+gone and nothing will ever arrive. Accept would wait for it for good, so
+|nwm| polls the listener instead, and between polls asks whether the child
+is still alive. A child can connect and exit between a poll and the
+question, so once it is gone the listener is polled a last time. It answers
+1 when a connection waits, and 0 when the child has exited without making
+one.
+
+@<Define nwm procedures@>=
+def NwmAwaitClient($fd, $pid) -> $ready:
+  register $set, $tmp;
+  $set = &NwmListenPoll;
+  call StdlibFile_PollEntry($set, 0, $fd, POLLIN);
+  Loop:
+  $tmp = call StdlibFile_Poll($set, 1, 0);
+  goto Ready if $tmp is pos;
+  $tmp = call StdlibProc_Waitpid($pid, WNOHANG);
+  goto Gone if $tmp is nonzero;
+  call StdlibProc_SchedYield();
+  goto Loop;
+  Gone:
+  $tmp = call StdlibFile_Poll($set, 1, 0);
+  $ready = 0;
+  goto Done if $tmp is nonpos;
+  Ready:
+  $ready = 1;
+  Done:
+  return $ready;
+end
+
+@ |ProgramMain| opens the display, sets up the listening socket, and forks;
+the child execs |/nwmclient|. The parent waits for the client's connection,
+accepts it, opens |/dev/input|, makes both descriptors nonblocking, and runs
+the loop. When the loop ends it closes its descriptors, reaps the client,
+gives back the display, and exits with status~0. A failure at any step
+before the loop means there is no session to run: |nwm| gives back the
+display, says so, and exits with status~1.
+
+@<Define nwm procedures@>=
+def ProgramMain():
+  register $listenFd, $clientFd, $forkRc, $tmp, $ifd;
+
+  $tmp = call GfxOpen();
+  goto NoDisplay if $tmp is neg;
+
+  $listenFd = call StdlibSocket_Socket();
+  goto Failed if $listenFd is neg;
+  $tmp = call StdlibSocket_Bind($listenFd, NWM_PORT);
+  goto Failed if $tmp is nonzero;
+  $tmp = call StdlibSocket_Listen($listenFd, NWM_BACKLOG);
+  goto Failed if $tmp is nonzero;
+
+  $forkRc = call StdlibProc_Fork();
+  goto Failed if $forkRc is neg;
+  goto Child if $forkRc is zero;
+
+  $tmp = call NwmAwaitClient($listenFd, $forkRc);
+  goto Failed if $tmp is zero;
+  $clientFd = call StdlibSocket_Accept($listenFd);
+  goto Failed if $clientFd is neg;
+  call StdlibFile_Fcntl($clientFd, F_SETFL, O_NONBLOCK);
+
+  $ifd = call StdlibFile_OpenPath(&NwmInputPath, len NwmInputPath, OPEN_R);
+  goto Failed if $ifd is neg;
+  call StdlibFile_Fcntl($ifd, F_SETFL, O_NONBLOCK);
+
+  call NwmMainLoop($ifd, $clientFd);
+
+  call StdlibFile_Close($ifd);
+  call StdlibFile_Close($clientFd);
+  call StdlibFile_Close($listenFd);
+  $tmp = call StdlibProc_Wait();
+  call GfxStr(0, NWM_END_LABEL_Y, &NwmEndLabel, len NwmEndLabel, NWM_TITLEBAR_FG_NORMAL, NWM_TITLEBAR_BG_NORMAL);
+  call GfxPresent();
+  call GfxClose();
+  call StdlibCore_Puts(&NwmReturned, len NwmReturned);
+  call StdlibCore_Exit(0);
+  return;
+
+  Child:
+  $tmp = call StdlibProc_ExecPath(&NwmClientPath, len NwmClientPath);
+  call StdlibCore_Exit(1);
+  return;
+
+  Failed:
+  call GfxClose();
+  NoDisplay:
+  call StdlibCore_Puts(&NwmStartErr, len NwmStartErr);
+  call StdlibCore_Exit(1);
+  return;
+end
+
+@ @<Declare nwm constants@>=
+const NWM_BACKLOG = 4;
+const NWM_END_LABEL_Y = GFX_HEIGHT - FONT_GLYPH_BYTES;

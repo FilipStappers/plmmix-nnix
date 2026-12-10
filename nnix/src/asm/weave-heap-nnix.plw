@@ -1,0 +1,27 @@
+@* Heap backend: NNIX (|SYS_SBRK|). This file is concatenated onto
+|plmmix-weave.plw| by the NNIX image build. It supplies the NNIX form of the one
+host/NNIX-divergent piece, |HeapInit|: it |sbrk|s the whole arena from the kernel
+in one call. NNIX backs heap pages lazily (zero-fill-on-demand), so the big
+|sbrk| costs no image bytes and no eager frames --- only the pages weave actually
+touches fault in. The |SYS_SBRK| trap (|trap 1,0,34|) coexists with weave's
+sim-ABI I/O traps (|trap 0,FREAD/FWRITE,...|): the trap |X| operand is the ABI
+selector (0 = sim-ABI, 1 = NNIX syscall), so the two never collide. See the
+``|@* The heap allocator.|'' section of |plmmix-weave.plw|.
+
+@<Constants@>=
+const SYS_SBRK = 34;
+
+@ The kernel grants the arena, so the data segment reserves nothing for it.
+
+@<Heap arena storage@>=
+# the arena is the heap that sbrk grants
+
+@ |HeapInit| (NNIX) --- claim |HEAP_ARENA_BYTES| from the kernel; the previous
+break, which |sbrk| answers in |$255|, is the arena base and becomes the bump
+cursor.
+
+@<Procedures@>=
+def HeapInit():
+  $heap_next = syscall SYS_SBRK(HEAP_ARENA_BYTES);
+  return;
+end

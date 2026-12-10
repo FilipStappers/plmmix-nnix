@@ -1,0 +1,96 @@
+@* nnix stdlib: futex-backed mutex.
+
+This module is a mutex for processes that share memory, a word in a
+|MAP_SHARED| region. |Lock| waits until it holds the word, and |Unlock|
+releases it. An uncontended lock or unlock is one compare-and-swap and no
+system call; only a process that must wait, and the unlock that must wake
+it, make the futex call that {\it System calls: scheduling and time\/}
+describes.
+
+The lock word takes three values: zero for unlocked, one for locked with no
+waiter to wake, and two for locked with a possible waiter. |Unlock| attempts
+to wake a waiter when it releases a two. When it releases a one, it skips
+the wakeup. This is Drepper's futex mutex.
+
+@<Program@>=
+@<Declare sync stdlib constants@>
+@<stdlib-sync procedures@>
+
+@<Declare sync stdlib constants@>=
+const SYS_FUTEX = 69;
+const FUTEX_WAIT = 0;
+const FUTEX_WAKE = 1;
+
+@ |Xchg| performs an atomic fetch-and-store: it installs |$new| at
+|$addr| unconditionally and returns the value it replaced; |Lock| and
+|Unlock| both need it. MMIX has compare-and-swap but no bare swap, so
+|Xchg| loops: it loads the word into |rP| as the expected value and tries
+|CSWAP|. When the swap fails, |CSWAP| has put the word's actual value in
+|rP|, so the next try needs no load of its own.
+
+@<stdlib-sync procedures@>=
+def StdlibSync_Xchg($addr, $new) -> $old:
+  register $ok;
+
+  $rP = [$addr].o;
+  Retry:
+  $old = $rP;
+  $ok = $new;
+  $ok = cswap[$addr];
+  goto Retry if $ok is zero;
+  return $old;
+end
+
+@ |Lock| tries first to swap the word from zero to one, and in the
+uncontended case that is all. When the swap fails, another process holds the
+lock. |Lock| then marks the word contended by exchanging in a two, unless it
+holds two already, so that |Unlock| will know to wake it, and waits on the
+futex for as long as the word is two. The kernel checks the word again
+before it parks the caller, so an unlock that races this sequence loses no
+wakeup; it only makes the wait return at once.
+
+The loop ends when an exchange of this caller's finds a zero: the word was
+free at that instant, and the exchange took it. |Lock| returns at once, with
+the word at two. Going back to the swap from zero would fail on that two,
+and leave the word at two with no owner.
+
+@<stdlib-sync procedures@>=
+def StdlibSync_Lock($addr):
+  register $ok, $state, $tmp;
+
+  $rP = 0;
+  $ok = 1;
+  $ok = cswap[$addr];
+  goto Done if $ok is nonzero;
+
+  # Contended: $rP holds the value the failed CSWAP observed (1 or 2).
+  $state = $rP;
+  $tmp = $state cmp 2;
+  goto Wait if $tmp is zero;
+  $state = call StdlibSync_Xchg($addr, 2);
+
+  Wait:
+  goto Done if $state is zero;
+  syscall SYS_FUTEX($addr, FUTEX_WAIT, 2);
+  $state = call StdlibSync_Xchg($addr, 2);
+  goto Wait;
+
+  Done:
+  return;
+end
+
+@ |Unlock| exchanges the word back to zero, releasing it whatever state it
+held, and then wakes a single waiter if the value it displaced was two. An
+uncontended release displaces a one and makes no system call.
+
+@<stdlib-sync procedures@>=
+def StdlibSync_Unlock($addr):
+  register $state, $tmp;
+
+  $state = call StdlibSync_Xchg($addr, 0);
+  $tmp = $state cmp 2;
+  goto Done if $tmp is nonzero;
+  syscall SYS_FUTEX($addr, FUTEX_WAKE, 1);
+  Done:
+  return;
+end

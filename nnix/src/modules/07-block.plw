@@ -1,0 +1,191 @@
+@* Block backend.
+
+Files must outlive the running machine, so they are kept on a disk, and
+somewhere the kernel must move data between memory and that disk. This chapter
+builds that place, the {\it block backend\/}, the one part of the kernel that
+talks to the disk.
+
+A {\it block device\/}@^block device@> presents storage as an array of
+equal-sized {\it blocks\/}, numbered from zero, and moves a whole block at a
+time. Ours has |NUM_BLOCKS| blocks of |BLOCK_SIZE| bytes each. A filesystem
+asks for nothing finer: to change a few bytes on the disk it reads the block
+that holds them, changes the bytes in memory, and writes the block back.
+
+Our block device is the {\it disk device\/}@^disk device@>, which keeps the
+blocks in an image file on the simulator's host. Like every device of the
+machine it is a cluster of memory-mapped octabytes, so we select a block,
+start a transfer and read the outcome with ordinary loads and stores.
+Everything above us calls two procedures, |BlockBackendRead| and
+|BlockBackendWrite|.
+
+@ A block holds 4096 bytes, or 512 octabytes, and the device has 262144
+blocks. The filesystem's figures follow: a block holds 512 block numbers of
+one octa each, or 32768 bitmap bits, and the whole device is
+$262144\times4096 = 2^{30}$ bytes, one gigabyte.
+
+@<Constants@>=
+const BLOCK_SIZE = 4096;
+const NUM_BLOCKS = 262144;
+
+@ Every transfer returns one of three results. |BLOCK_ERR_OK| means the block
+moved. |BLOCK_ERR_RANGE| means the block number lay outside the device, and
+|BLOCK_ERR_IO| means the device refused the transfer. A range rejection moves
+no bytes, and a failed read leaves the caller's buffer unchanged. A failed
+write can change part of a block.
+
+One rule serves both transfers: a block number $n$ is valid when $n\ge0$ and
+$n$ is below |NUM_BLOCKS|, and we test it with two signed comparisons. The test
+against zero cannot be left out, because a negative number compares below
+|NUM_BLOCKS| and would otherwise pass for a valid one.
+
+@<Constants@>=
+const BLOCK_ERR_OK = 0;
+const BLOCK_ERR_RANGE = 1;
+const BLOCK_ERR_IO = 2;
+
+@ Like the terminal, the disk device has its registers at fixed negative
+addresses. Four octabytes control it. The block register selects a block
+number, and a store to the command register carries out a command on the
+selected block. The status register then reads zero if the command
+succeeded. The probe register reads the magic octa |DISK_MMIO_MAGIC|, the
+letters ``NNIXDISK'', when an image is attached. The status is nonzero when
+there is no image, or when the host cannot read or write the file. It is
+nonzero too when the block lies beyond the image's end, since an image may
+hold fewer than |NUM_BLOCKS| blocks. A 4096-byte staging window, from
+|DiskMmioDataAddr| up, holds the block on its way between memory and the
+image. A command is finished by the time the store that issues it reaches
+the device, so there is nothing to poll for.
+
+Reading block 7, for example, takes a store of 7 at |DiskMmioBlockAddr|, a
+store of |DISK_CMD_READ| at |DiskMmioCmdAddr|, a load from
+|DiskMmioStatusAddr| that gives zero, and then 512 loads from the window.
+
+@<Constants@>=
+const DISK_MMIO_MAGIC    = #4E4E49584449534B;   # "NNIXDISK"
+const DiskMmioBlockAddr  = #8001000000000020;   # selected block number
+const DiskMmioStatusAddr = #8001000000000028;   # zero after a successful command
+const DiskMmioCmdAddr    = #8001000000000030;   # a store here runs DISK_CMD_*
+const DiskMmioProbeAddr  = #8001000000000038;   # DISK_MMIO_MAGIC if attached
+const DiskMmioDataAddr   = #8001000000000100;   # staging window, one block
+const DISK_CMD_READ      = 1;
+const DISK_CMD_WRITE     = 2;
+
+@ The store that issues a command does not reach the device at once. It
+leaves the pipeline for the write buffer, which hands it on a few cycles
+later, and meanwhile a later load from another address may run ahead of it.
+A load of the status straight after the command could then read the outcome
+of the previous command, and the window could still hold the previous block.
+So after each command we wait. |syncd| on any address in memory, here the
+clock cell |TickCount|, finishes only when the write buffer is empty, and
+|sync 0| starts no later instruction until every earlier one, the |syncd|
+among them, has finished. After the two, the device has carried out the
+command.
+
+Every device of the machine takes its commands this way, the framebuffer of a
+later chapter as well as the disk, so one procedure does it for all of them:
+|DeviceCommand($cmdAddr, $cmd, $statusAddr)| issues the command, waits for it
+to land, and answers the device's status.
+
+@<Procedures@>=
+def DeviceCommand($cmdAddr, $cmd, $statusAddr) -> $status:
+  [$cmdAddr].o = $cmd;
+  $status = &TickCount;
+  syncd 0, $status;
+  sync 0;
+  $status = [$statusAddr].o;
+  return $status;
+end
+
+@ |BlockBackendRead($blockNo, $bufAddr)| copies block |$blockNo| into the
+4096 bytes at |$bufAddr|. It copies the window only after a good status, so a
+refused read leaves the buffer untouched.
+
+@<Procedures@>=
+def BlockBackendRead($blockNo, $bufAddr) -> $err:
+  register $reg, $src, $dst, $end, $word, $tmp;
+
+@<Smoke hook: store read@>
+  goto Range if $blockNo is neg;
+  $tmp = $blockNo cmp NUM_BLOCKS;
+  goto Range if $tmp is nonneg;
+
+  $reg = DiskMmioBlockAddr;
+  [$reg].o = $blockNo;
+  $err = call DeviceCommand(DiskMmioCmdAddr, DISK_CMD_READ, DiskMmioStatusAddr);
+  goto Io if $err is nonzero;
+
+  $src = DiskMmioDataAddr;
+  $dst = $bufAddr;
+  $end = $bufAddr + BLOCK_SIZE;
+
+  Loop:
+  $tmp = $dst cmp $end;
+  goto Done if $tmp is zero;
+
+  $word = [$src].o;
+  [$dst].o = $word;
+
+  $src = $src + 8;
+  $dst = $dst + 8;
+  goto Loop;
+
+  Done:
+  $err = BLOCK_ERR_OK;
+  return $err;
+
+  Range:
+  $err = BLOCK_ERR_RANGE;
+  return $err;
+
+  Io:
+  $err = BLOCK_ERR_IO;
+  return $err;
+end
+
+@ |BlockBackendWrite($blockNo, $bufAddr)| goes the other way: it fills the
+window from the caller's buffer before it issues |DISK_CMD_WRITE|. The device
+writes the window to the image and flushes its C file stream with |fflush|
+before it reports success. What a crash can leave on the disk, and how the
+filesystem recovers from it, is the subject of {\it The journal\/}.
+
+@<Procedures@>=
+def BlockBackendWrite($blockNo, $bufAddr) -> $err:
+  register $reg, $src, $dst, $end, $word, $tmp;
+
+@<Smoke hook: store write@>
+  goto Range if $blockNo is neg;
+  $tmp = $blockNo cmp NUM_BLOCKS;
+  goto Range if $tmp is nonneg;
+
+  $reg = DiskMmioBlockAddr;
+  [$reg].o = $blockNo;
+
+  $src = $bufAddr;
+  $dst = DiskMmioDataAddr;
+  $end = $bufAddr + BLOCK_SIZE;
+
+  Fill:
+  $tmp = $src cmp $end;
+  goto Issue if $tmp is zero;
+
+  $word = [$src].o;
+  [$dst].o = $word;
+
+  $src = $src + 8;
+  $dst = $dst + 8;
+  goto Fill;
+
+  Issue:
+  $err = call DeviceCommand(DiskMmioCmdAddr, DISK_CMD_WRITE, DiskMmioStatusAddr);
+  goto Io if $err is nonzero;
+  $err = BLOCK_ERR_OK;
+  return $err;
+
+  Range:
+  $err = BLOCK_ERR_RANGE;
+  return $err;
+
+  Io:
+  $err = BLOCK_ERR_IO;
+  return $err;
+end

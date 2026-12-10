@@ -1,0 +1,3056 @@
+@* The name tree.
+
+A program names a file by a path such as |/etc/motd|, and sees one tree of
+names, whether the file lies on the disk, in memory, or is a device.
+{\it Directories\/} gave every directory a map from names to inodes. This
+chapter joins those maps into the one tree of
+names@^name tree@> that a program sees. For every path a call passes in, the
+kernel settles which inode the path names, on which filesystem, and whether
+the caller may have it.
+
+A path is a string of {\it components\/}@^path component@> separated by |/|.
+A path that begins with |/| is {\it absolute\/} and starts at the top of the
+tree; any other path, the empty one included, is {\it relative\/} and starts
+at the caller's {\it working directory\/}@^working directory@>. Three
+filesystems share the tree: NNFS, the disk of the previous chapters, at |/|;
+DEVFS, which stores nothing and whose names are the devices, at |/dev|; and
+RAMFS, a small flat filesystem kept in memory, at |/tmp|. Root, the user
+with every privilege, may put another RAMFS on a directory of NNFS below |/|
+with |mount| and take it away with |umount|. The descriptors a program reads and writes through
+are built on the tree in {\it Open files\/}.
+
+@ A {\it mount\/}@^mount@> attaches a filesystem to the tree at a directory of
+NNFS, which it {\it covers\/}: while the mount is there, the directory's name
+leads into the mounted filesystem, and the directory's own entries are out of
+sight. The {\it mount table\/}@^mount table@> lists the mounts. A row of the
+table is nine octas: the inode number of the directory the covered directory
+sits in, the mount's {\it parent\/}; the type of its filesystem; its {\it
+root handle\/}, which names the mount's top inside its own filesystem; and
+the covered directory's name, as a length and at most |VFS_MOUNT_NAME_MAX|
+bytes padded with zero bytes to five octas. |VfsInit| fills the first three
+rows at boot:
+\medskip
+\halign{\quad #\hfil&\quad #\hfil&\quad #\hfil&\quad #\hfil&\quad #\hfil\cr
+index&name&parent&filesystem&root handle\cr
+0&none&0&NNFS, |VFS_FS_NNFS|&1, the root inode\cr
+1&|dev|&1&DEVFS, |VFS_FS_DEVFS|&0\cr
+2&|tmp|&1&RAMFS, |VFS_FS_RAMFS|&0\cr}
+\medskip
+\noindent
+The root mount covers nothing, and its parent is 0, which is no inode. DEVFS
+and RAMFS have no inodes, so their root handle is 0. The two boot mounts need
+no directory to cover: their names lead into them whether or not NNFS holds a
+|dev| or a |tmp|. |mount| adds a row and |umount| frees one. The table has
+room for |VFS_MAX_MOUNTS| rows, and |VfsMountCount| says how many have been
+used; a freed row has parent 0, in which no name can sit, and is the first a
+new mount takes. A row's index is the mount's number, which a working
+directory and a RAMFS file keep, so rows never move.
+
+@<Constants@>=
+const VFS_MAX_MOUNTS = 16;
+const VFS_FS_NNFS = 0;
+const VFS_FS_DEVFS = 1;
+const VFS_FS_RAMFS = 2;
+const VFS_MOUNT_ENTRY_SIZE = 72;
+const VFS_MOUNT_PARENT_OFF = 0;      # the mount's parent; 0 for a free row
+const VFS_MOUNT_FSTYPE_OFF = 8;      # VFS_FS_NNFS/DEVFS/RAMFS tag
+const VFS_MOUNT_ROOT_OFF = 16;       # root handle within that fs
+const VFS_MOUNT_NAMELEN_OFF = 24;    # length of the covered directory's name
+const VFS_MOUNT_NAME_OFF = 32;       # the name, zero-padded
+const VFS_MOUNT_NAME_FIELD = 40;
+const VFS_MOUNT_NAME_MAX = 32;
+
+@<Kernel data@>=
+loc VfsMountTableAddr;
+reserve VFS_MAX_MOUNTS * VFS_MOUNT_ENTRY_SIZE;
+octa VfsMountCount 0;
+octa VfsDevName #6465760000000000;
+octa VfsTmpName #746D700000000000;
+
+@ Row |$idx| lies |$idx| times |VFS_MOUNT_ENTRY_SIZE| above
+|VfsMountTableAddr|, and |VfsMountRow| answers its address.
+
+@<Procedures@>=
+def VfsMountRow($idx) -> $row:
+  $row = $idx * VFS_MOUNT_ENTRY_SIZE;
+  $row = $row + VfsMountTableAddr;
+  return $row;
+end
+
+@ Every call that takes a path begins the same way, by asking
+|VfsResolveMount| which mount the path belongs to. The answer, the {\it
+resolution\/}@^resolution@>, has four parts besides the filesystem type: the
+mount's index in the table, the handle of the node where the resolution
+stopped, and the address and length of the {\it remainder\/}@^remainder@>,
+the part of the path that the filesystem itself has to look up.
+
+The resolution walks the path from where it starts, the root for an absolute
+path and the working directory for a relative one, and the mount changes in
+two places: at a directory of NNFS, where a component that names a mount
+sitting in that directory enters it, and at the top of a mount, where |..|
+leaves it for the mount's parent. On NNFS every other component is a step of
+the path walk, except a last one that is neither |.| nor |..|: that one ends
+the resolution. At the top of RAMFS or DEVFS the first component that is
+neither |.| nor |..| ends it. What is left of the path, from the component that ended
+the resolution on, is the remainder. Four paths show the rule. For
+|/etc/motd| the walk steps to |etc|, and NNFS receives the remainder |motd|
+and the inode of |etc| as the handle. For |/dev/console| the component |dev|
+names the DEVFS mount, and DEVFS receives |console|. For |/devfoo| the
+component is |devfoo|, which names no mount, and NNFS receives |devfoo|, a
+name in the root directory. From a working directory of |/tmp| the relative
+path |../etc/motd| leaves RAMFS for the root, steps to |etc|, and NNFS
+receives |motd|. A step that fails stops the resolution where it is; the walk
+that follows fails on the same component and says why.
+
+@<Constants@>=
+const FS_PATH_SEP = #2F;
+
+@ A few rules hold for every call that follows. A code named below as an
+answer is negated, as in {\it Adding and removing names\/}: a missing name
+answers $-$|ERR_NOENT|, which is $-2$.
+
+An NNFS directory-entry change splits its path at the last separator into
+a {\it parent\/}@^parent path@> path and a {\it leaf\/}@^leaf name@>, the
+name to make, link or remove. The caller must have write and search
+permission on the parent, |FS_PERM_WX|. The change is one transaction,
+and an error part of the way abandons it. On RAMFS, the path left after
+mount resolution goes to RAMFS's flat name table. On either filesystem, a
+leaf about to become a name must pass |FsNameOk| or the call answers
+|ERR_BADNAME|.
+
+A directory the caller may not search reads as missing: the path walk answers
+0, as for a name that does not exist, and the caller learns no more about it.
+
+The components |.| and |..| have no entries; the walk gives them their
+meaning: |.| stays in the directory it is in, and |..| goes to that
+directory's parent. The parent of the root is the root, and the parent of the
+top of a mount is the directory the mount sits in.
+
+@* Mounts.
+
+The mount table changes three ways: boot fills it, |mount| adds a row, and
+|umount| frees one. |VfsInit| fills it at boot: the root's row first, then
+|/dev| and |/tmp| through |VfsAddMount|, the procedure |mount| uses too.
+
+@<Procedures@>=
+def VfsInit():
+  register $entry, $tmp;
+
+  $entry = VfsMountTableAddr;
+  [$entry + VFS_MOUNT_PARENT_OFF].o = 0;
+  [$entry + VFS_MOUNT_FSTYPE_OFF].o = VFS_FS_NNFS;
+  [$entry + VFS_MOUNT_ROOT_OFF].o = FS_ROOT_INUM;
+  [$entry + VFS_MOUNT_NAMELEN_OFF].o = 0;
+  $tmp = 1;
+  [&VfsMountCount].o = $tmp;
+  $tmp = call VfsAddMount(FS_ROOT_INUM, VFS_FS_DEVFS, &VfsDevName, 3);
+  $tmp = call VfsAddMount(FS_ROOT_INUM, VFS_FS_RAMFS, &VfsTmpName, 3);
+  return;
+end
+
+@ |VfsAddMount| adds a row for a filesystem of type |$fsType| whose top the
+|$nameLen| bytes at |$nameAddr| name in the directory |$parent|, and answers
+the row's index, or fails with |ERR_NOSPC| when the table is full. It takes
+the first freed row, or else the next unused one. The name field is cleared
+before the name goes in, so a zero byte always follows the name, as
+|FsNameEq| needs.
+
+@<Procedures@>=
+def VfsAddMount($parent, $fsType, $nameAddr, $nameLen) -> $idx:
+  register $count, $entry, $tmp;
+
+  @<Find room in the mount table@>
+  @<Record the new mount and its name@>
+end
+
+@ A freed row is reused before the table grows by a row. The root row is
+permanent, so the search starts at row~1.
+
+@<Find room in the mount table@>=
+  $count = [&VfsMountCount].o;
+  $idx = 1;
+  Row:
+  $tmp = $idx cmp $count;
+  goto Append if $tmp is nonneg;
+  $entry = call VfsMountRow($idx);
+  $tmp = [$entry + VFS_MOUNT_PARENT_OFF].o;
+  goto Fill if $tmp is zero;
+  $idx = $idx + 1;
+  goto Row;
+
+  Append:
+  $tmp = $count cmp VFS_MAX_MOUNTS;
+  goto Full if $tmp is nonneg;
+  $count = $count + 1;
+  [&VfsMountCount].o = $count;
+  $entry = call VfsMountRow($idx);
+
+@ Every mount added here is a RAMFS or a DEVFS, which have no inodes, so
+the new row's root handle is 0.
+
+@<Record the new mount and its name@>=
+  Fill:
+  [$entry + VFS_MOUNT_PARENT_OFF].o = $parent;
+  [$entry + VFS_MOUNT_FSTYPE_OFF].o = $fsType;
+  [$entry + VFS_MOUNT_ROOT_OFF].o = 0;
+  [$entry + VFS_MOUNT_NAMELEN_OFF].o = $nameLen;
+  $tmp = $entry + VFS_MOUNT_NAME_OFF;
+  call MemZeroOctas($tmp, VFS_MOUNT_NAME_FIELD);
+  call FsCopyBytes($tmp, $nameAddr, $nameLen);
+  return $idx;
+
+  Full:
+  $idx = -ERR_NOSPC;
+  return $idx;
+
+@ The working directory is kept in the control block's |cwd| field as a {\it
+tagged\/}@^tagged working directory@> inode number: the mount index in the top
+eight bits, above |PCB_CWD_MOUNT_SHIFT|, and the inode number in the rest.
+NNFS is mount 0 and sets no tag bits, so a plain inode number is already a
+tagged value, and that is what boot and |fork| store. A working directory on
+RAMFS or DEVFS is always the top of that mount, so its value is the mount
+index alone, with inode number 0. |FsCurrentCwdInum| and
+|FsCurrentCwdMountIdx| take the two parts apart. Outside any process, or for a
+field that holds 0, they answer the root directory and mount 0.
+
+@<Constants@>=
+const PCB_CWD_INUM_OFF = 144;        # current-working-directory inode number
+const PCB_CWD_MOUNT_SHIFT = 56;
+const PCB_CWD_INUM_MASK = #00FFFFFFFFFFFFFF;
+
+@<Procedures@>=
+def FsCurrentCwdInum() -> $cwd:
+  register $pid, $pcb, $raw;
+
+  $pid = [&CurrentPid].o;
+  goto UseRoot if $pid is neg;
+
+  $pcb = call ProcessPcbAddr($pid);
+  $raw = [$pcb + PCB_CWD_INUM_OFF].o;
+  goto UseRoot if $raw is zero;
+  $cwd = $raw & PCB_CWD_INUM_MASK;
+  return $cwd;
+
+  UseRoot:
+  $cwd = FS_ROOT_INUM;
+  return $cwd;
+end
+
+@<Procedures@>=
+def FsCurrentCwdMountIdx() -> $idx:
+  register $pid, $pcb, $raw;
+
+  $pid = [&CurrentPid].o;
+  goto UseRoot if $pid is neg;
+
+  $pcb = call ProcessPcbAddr($pid);
+  $raw = [$pcb + PCB_CWD_INUM_OFF].o;
+  goto UseRoot if $raw is zero;
+  $idx = $raw >>u PCB_CWD_MOUNT_SHIFT;
+  return $idx;
+
+  UseRoot:
+  $idx = 0;
+  return $idx;
+end
+
+@ A component of a path runs up to the next separator or the end of the path.
+|FsComponentEnd| answers where: the index of the first separator at or after
+index |$i| of the |$len| bytes at |$addr|, or |$len| when none follows. The
+component is never copied; a name handed to a lookup points into the
+caller's own path.
+
+@<Procedures@>=
+def FsComponentEnd($addr, $len, $i) -> $end:
+  register $byte, $tmp;
+
+  $end = $i;
+  Loop:
+  $tmp = $end cmp $len;
+  goto Done if $tmp is nonneg;
+  $byte = [$addr + $end].bu;
+  $tmp = $byte cmp FS_PATH_SEP;
+  goto Done if $tmp is zero;
+  $end = $end + 1;
+  goto Loop;
+
+  Done:
+  return $end;
+end
+
+@ |VfsResolveMount| resolves the |$pathLen| bytes at |$pathAddr|,
+publishes the resolution, and returns the filesystem type. An empty path, or
+one whose first byte is not a separator, is relative. |$cur| is the node the
+resolution stands on, an inode number on NNFS and the mount's root handle,
+0, at the top of RAMFS or DEVFS; |$start| is where the remainder begins.
+
+@<Procedures@>=
+def VfsResolveMount($pathAddr, $pathLen) -> $fsType:
+  register $mountIdx, $cur, $i, $start, $compAddr, $compLen, $kind;
+  register $j, $byte, $tmp, $entry;
+
+  @<Start the resolution at the root or the working directory@>
+  @<Take the components that can change the mount@>
+  @<Publish the resolution@>
+end
+
+@<Start the resolution at the root or the working directory@>=
+  $mountIdx = 0;
+  $cur = FS_ROOT_INUM;
+  goto Relative if $pathLen is zero;
+  $byte = [$pathAddr].bu;
+  $tmp = $byte cmp FS_PATH_SEP;
+  goto Begin if $tmp is zero;
+
+  Relative:
+  $cur = call FsCurrentCwdInum();
+  $mountIdx = call FsCurrentCwdMountIdx();
+  Begin:
+
+@ Each component is classified first: an empty one, from a doubled
+separator, changes nothing. At the top of RAMFS or DEVFS a |.| changes nothing
+either, a |..| goes to the mount's parent, and anything else ends the
+resolution. On NNFS a |.| or a |..| is a step of the walk, which checks the
+directory as for any other name and goes to the same directory or to its
+parent. An ordinary component that names a mount sitting in the directory
+the resolution stands on enters it; any other is a step too, unless nothing
+but separators follows it, and then it ends the resolution.
+
+@<Take the components that can change the mount@>=
+  $i = 0;
+
+  Comp:
+  $tmp = $i cmp $pathLen;
+  goto AtEnd if $tmp is nonneg;
+  $start = $i;
+@<Find the next mount-path component@>
+@<Stay at or leave the root of the mounted filesystem@>
+@<Enter a mount or walk one NNFS component@>
+
+@ Mount 0 is the only mount of NNFS, so a resolution that stands on mount 0
+is on NNFS.
+
+@<Find the next mount-path component@>=
+  $i = call FsComponentEnd($pathAddr, $pathLen, $i);
+  $compAddr = $pathAddr + $start;
+  $compLen = $i - $start;
+  goto Next if $compLen is zero;
+  $kind = call FsDotKind($compAddr, $compLen);
+  goto Nnfs if $mountIdx is zero;
+
+@ A |..| at the top of a mount leads to the directory the mount sits in, the
+row's parent, and the resolution is on NNFS again.
+
+@<Stay at or leave the root of the mounted filesystem@>=
+  $tmp = $kind cmp FS_DOT_SELF;
+  goto Next if $tmp is zero;
+  $tmp = $kind cmp FS_DOT_UP;
+  goto Stop if $tmp is nonzero;
+  $entry = call VfsMountRow($mountIdx);
+  $cur = [$entry + VFS_MOUNT_PARENT_OFF].o;
+  $mountIdx = 0;
+  goto Next;
+
+@ An ordinary component counts as the last when nothing but separators
+follows it, so |/etc/| ends the resolution at |etc| just as |/etc| does.
+
+@<Enter a mount or walk one NNFS component@>=
+  Nnfs:
+  goto Step if $kind is nonzero;
+  $tmp = call VfsMountNamed($cur, $compAddr, $compLen);
+  goto Ordinary if $tmp is zero;
+  $mountIdx = $tmp;
+  $entry = call VfsMountRow($mountIdx);
+  $cur = [$entry + VFS_MOUNT_ROOT_OFF].o;
+  goto Next;
+
+  Ordinary:
+  $j = $i;
+  Trail:
+  $tmp = $j cmp $pathLen;
+  goto Stop if $tmp is nonneg;
+  $tmp = $pathAddr + $j;
+  $byte = [$tmp].bu;
+  $tmp = $byte cmp FS_PATH_SEP;
+  goto Step if $tmp is nonzero;
+  $j = $j + 1;
+  goto Trail;
+
+  Step:
+  $tmp = call FsWalkStep($cur, $compAddr, $compLen);
+  goto Stop if $tmp is neg;
+  $cur = $tmp;
+
+  Next:
+  $tmp = $i cmp $pathLen;
+  goto AtEnd if $tmp is nonneg;
+  $i = $i + 1;
+  goto Comp;
+
+@ A resolution that reaches the end of the path leaves an empty remainder,
+which names the node it stands on. The type comes from the mount's row.
+
+@<Publish the resolution@>=
+  AtEnd:
+  $start = $pathLen;
+
+  Stop:
+  $entry = call VfsMountRow($mountIdx);
+  $fsType = [$entry + VFS_MOUNT_FSTYPE_OFF].o;
+  [&VfsResolveRootHandle].o = $cur;
+  $tmp = $pathAddr + $start;
+  [&VfsResolveRelAddr].o = $tmp;
+  $tmp = $pathLen - $start;
+  [&VfsResolveRelLen].o = $tmp;
+  [&VfsResolveMountIdx].o = $mountIdx;
+  return $fsType;
+
+@ A procedure returns one octa, so |VfsResolveMount| returns the type and
+leaves the other four parts of the resolution in |VfsResolveMountIdx|,
+|VfsResolveRootHandle|, |VfsResolveRelAddr| and |VfsResolveRelLen|. A caller
+reads them as soon as the call returns, before another call can change them.
+
+@<Kernel data@>=
+loc VfsResolveCellsAddr;
+octa VfsResolveRootHandle 0;
+octa VfsResolveRelAddr 0;
+octa VfsResolveRelLen 0;
+octa VfsResolveMountIdx 0;
+
+@ |VfsMountNamed| answers the index of the mount that sits in the directory
+|$parent| under the |$compLen| bytes at |$compAddr|, or 0 when none does. A
+freed row has parent 0 and so is never found. A row's name is padded with
+zero bytes, so |FsNameEq| finds the terminator it needs after the name.
+
+@<Procedures@>=
+def VfsMountNamed($parent, $compAddr, $compLen) -> $idx:
+  register $count, $entry, $addr, $tmp;
+
+  $count = [&VfsMountCount].o;
+  $idx = 1;
+
+  Row:
+  $tmp = $idx cmp $count;
+  goto None if $tmp is nonneg;
+  $entry = call VfsMountRow($idx);
+  $tmp = [$entry + VFS_MOUNT_PARENT_OFF].o;
+  $tmp = $tmp cmp $parent;
+  goto NextRow if $tmp is nonzero;
+  $tmp = [$entry + VFS_MOUNT_NAMELEN_OFF].o;
+  $tmp = $tmp cmp $compLen;
+  goto NextRow if $tmp is nonzero;
+  $addr = $entry + VFS_MOUNT_NAME_OFF;
+  $tmp = call FsNameEq($compAddr, $addr, $compLen);
+  goto Found if $tmp is nonzero;
+
+  NextRow:
+  $idx = $idx + 1;
+  goto Row;
+
+  None:
+  $idx = 0;
+  Found:
+  return $idx;
+end
+
+@ |FsDotKind| tells the two special components from a name: it answers
+|FS_DOT_SELF| for |.|, |FS_DOT_UP| for |..|, and 0 for anything else.
+
+@<Constants@>=
+const FS_DOT_SELF = 1;
+const FS_DOT_UP = 2;
+
+@<Procedures@>=
+def FsDotKind($addr, $len) -> $kind:
+  register $byte, $tmp;
+
+  $kind = 0;
+  goto Done if $len is zero;
+  $tmp = $len cmp 2;
+  goto Done if $tmp is pos;
+  $byte = [$addr].bu;
+  $tmp = $byte cmp #2E;
+  goto Done if $tmp is nonzero;
+  $kind = FS_DOT_SELF;
+  $tmp = $len cmp 1;
+  goto Done if $tmp is zero;
+  $byte = [$addr + 1].bu;
+  $tmp = $byte cmp #2E;
+  $kind = FS_DOT_UP;
+  goto Done if $tmp is zero;
+  $kind = 0;
+
+  Done:
+  return $kind;
+end
+
+@ Root changes the mounts with |VfsMountPath| and |VfsUmountPath|, and anyone
+else is refused with |ERR_PERM|. |VfsMountPath| puts a fresh, empty RAMFS on
+the directory a path names, and answers 0. The path must name a directory of
+NNFS, or the answer is what the path walk answers: |ERR_NOENT|, or
+|ERR_NOTDIR| when a directory was needed and something else stood there. A
+path that ends below the top of RAMFS or DEVFS names no such directory and
+gives |ERR_NOTDIR| too. The root directory, the top of a mount, and a
+directory a mount already covers are busy, and give |ERR_BUSY|. The new row
+takes the directory's parent and its name there from the parent search, so it
+is the same row whatever way the path took to the directory, |..| and the
+working directory included. A name longer than |VFS_MOUNT_NAME_MAX| gives
+|ERR_BADNAME|, and a full table |ERR_NOSPC|.
+
+@<Constants@>=
+const VFS_BOOT_MOUNTS = 3;
+const ERR_NOTDIR = 6;       # a directory was needed
+const ERR_BUSY = 28;        # the mount is in use, or a mount stands there
+
+@<Procedures@>=
+def VfsMountPath($pathAddr, $pathLen) -> $err:
+  register $inum, $parent, $name, $len, $tmp;
+
+  $err = -ERR_PERM;
+  $tmp = call FsCurrentUid();
+  $tmp = $tmp cmp ROOT_UID;
+  goto Done if $tmp is nonzero;
+
+  @<Find the NNFS directory the mount is to cover@>
+  @<Find that directory's parent and its name there@>
+
+  $err = call VfsAddMount($parent, VFS_FS_RAMFS, $name, $len);
+  goto Done if $err is neg;
+  $err = 0;
+  Done:
+  return $err;
+
+  Elsewhere:
+  $err = -ERR_BUSY;
+  $tmp = [&VfsResolveRelLen].o;
+  goto Done if $tmp is zero;
+  $err = -ERR_NOTDIR;
+  goto Done;
+end
+
+@<Find the NNFS directory the mount is to cover@>=
+  $tmp = call VfsResolveMount($pathAddr, $pathLen);
+  $tmp = $tmp cmp VFS_FS_NNFS;
+  goto Elsewhere if $tmp is nonzero;
+  $inum = call FsLookupPath($pathAddr, $pathLen);
+  $err = $inum;
+  goto Done if $inum is neg;
+  $err = -ERR_NOTDIR;
+  $tmp = call FsIsDir($inum);
+  goto Done if $tmp is zero;
+  $err = -ERR_BUSY;
+  $tmp = $inum cmp FS_ROOT_INUM;
+  goto Done if $tmp is zero;
+
+@ The name lies in a cache slot, and neither |VfsMountNamed| nor
+|VfsAddMount| reaches the cache, so it stays good until it is copied into
+the row. A directory that the path reached through a working directory
+inside a covered directory is found covered here.
+
+@<Find that directory's parent and its name there@>=
+  $tmp = &FsClimbNameAddr;
+  $parent = call FsFindParentInumAndName($inum, $tmp);
+  $err = -ERR_NOENT;
+  goto Done if $parent is zero;
+  $name = [&FsClimbNameAddr].o;
+  $len = call FsNameLen($name);
+  $err = -ERR_BADNAME;
+  $tmp = $len cmp VFS_MOUNT_NAME_MAX;
+  goto Done if $tmp is pos;
+  $err = -ERR_BUSY;
+  $tmp = call VfsMountNamed($parent, $name, $len);
+  goto Done if $tmp is nonzero;
+
+@ The parent search, |FsFindParentInumAndName| of {\it Working
+directories\/}, writes the address of the name it found into an octa its
+caller names. The kernel keeps one such octa, |FsClimbNameAddr|, for every
+climb towards the root: |VfsMountPath| above, the working-directory report,
+the rename check and a step to |..|.
+
+@<Kernel data@>=
+loc FsClimbNameCellAddr;
+octa FsClimbNameAddr 0;
+
+@ |VfsUmountPath| takes away a mount that |VfsMountPath| added, and answers 0.
+The path must name the top of the mount itself; any other path, and the three
+boot mounts, which hold the first |VFS_BOOT_MOUNTS| rows, give |ERR_INVAL|. A
+mount in use stays, and the call fails with |ERR_BUSY|: in use means that a
+process other than a zombie has its working directory there, or that an
+open-file description names the mount's directory or one of its files. A mount
+that is not in use loses its files, whatever they hold, every process loses
+its unveil entries in it (see {\it Unveil\/}), and its row is freed. The
+directory it covered comes back into sight with the entries it had before.
+
+@<Procedures@>=
+def VfsUmountPath($pathAddr, $pathLen) -> $err:
+  register $idx, $tmp;
+
+  $err = -ERR_PERM;
+  $tmp = call FsCurrentUid();
+  $tmp = $tmp cmp ROOT_UID;
+  goto Done if $tmp is nonzero;
+
+  $tmp = call VfsResolveMount($pathAddr, $pathLen);
+  $idx = [&VfsResolveMountIdx].o;
+  $err = -ERR_INVAL;
+  $tmp = [&VfsResolveRelLen].o;
+  goto Done if $tmp is nonzero;
+  $tmp = $idx cmp VFS_BOOT_MOUNTS;
+  goto Done if $tmp is neg;
+
+  $err = -ERR_BUSY;
+  $tmp = call FsCwdInUse($idx, PCB_CWD_MOUNT_SHIFT);
+  goto Done if $tmp is nonzero;
+  $tmp = call FsOpenCount(FD_KIND_RAMFS_DIR, $idx);
+  goto Done if $tmp is nonzero;
+  $err = call RamfsUnmount($idx);
+  goto Done if $err is nonzero;
+  call FsUnveilForgetMount($idx);
+  $tmp = call VfsMountRow($idx);
+  [$tmp + VFS_MOUNT_PARENT_OFF].o = 0;
+  Done:
+  return $err;
+end
+
+@ |FsCwdInUse| answers 1 when some process works in |$node|: when the
+tagged working directory of a process, shifted right by |$shift| bits, equals
+|$node|. A shift of |PCB_CWD_MOUNT_SHIFT| asks about a mount by its index, a
+shift of 0 about one directory of NNFS by its inode number. Every slot of the
+process table is looked at; a free slot and a zombie have no working
+directory that counts.
+
+@<Procedures@>=
+def FsCwdInUse($node, $shift) -> $busy:
+  register $pid, $pcb, $state, $tmp;
+
+  $busy = 1;
+  $pid = 0;
+  $pcb = PcbTableAddr;
+  Loop:
+  $tmp = $pid cmp MAX_PROCS;
+  goto None if $tmp is nonneg;
+  $state = [$pcb + PCB_STATE_OFF].o;
+  $tmp = $state cmp PS_FREE;
+  goto Next if $tmp is zero;
+  $tmp = $state cmp PS_ZOMBIE;
+  goto Next if $tmp is zero;
+  $tmp = [$pcb + PCB_CWD_INUM_OFF].o;
+  $tmp = $tmp >>u $shift;
+  $tmp = $tmp cmp $node;
+  goto Done if $tmp is zero;
+  Next:
+  $pid = $pid + 1;
+  $pcb = $pcb + PCB_SIZE;
+  goto Loop;
+
+  None:
+  $busy = 0;
+  Done:
+  return $busy;
+end
+
+@* RAMFS.
+
+Scratch files that need not outlive the machine have no reason to wait on the
+disk. RAMFS@^RAMFS@> keeps them in a flat arena in memory; it is not a second
+NNFS. It holds sixteen files, |RAMFS_MAX_FILES|, each in a fixed slot of
+|RAMFS_SLOT_SIZE| bytes. A slot holds an in-use word, the index of the mount
+the file belongs to, the length of the name, a name of at most
+|RAMFS_NAME_MAX| bytes, the length of the data, and room for 4096 bytes of
+data, |RAMFS_FILE_MAX|. Every RAMFS mount, |/tmp| and each one |mount| adds,
+draws its files from the one arena. A name is looked for only among the files
+of its own mount, so each mount has a directory of its own. There are no
+subdirectories and no permissions, and nothing survives a restart. The
+remainder of a RAMFS path is the file's name. A remainder that still holds a
+separator, |a/b| for |/tmp/a/b|, would name something inside the file |a|, so
+a create or a remove of it answers |ERR_NOTDIR| and an open misses.
+
+A slot's in-use word is 0 for a free slot and 1 for a file. A file removed
+while a descriptor still has it open keeps its slot, marked
+|RAMFS_SLOT_UNLINKED|: no name finds it and no create takes it, and the last
+close frees it.
+
+@<Constants@>=
+const RAMFS_MAX_FILES = 16;
+const RAMFS_NAME_MAX = 32;
+const RAMFS_FILE_MAX = 4096;
+const RAMFS_INUSE_OFF = 0;      # slot occupied flag
+const RAMFS_SLOT_UNLINKED = 2;  # in-use value of a removed slot still open
+const RAMFS_MOUNT_OFF = 8;      # index of the mount the file belongs to
+const RAMFS_NAMELEN_OFF = 16;   # length of the name field below
+const RAMFS_NAME_OFF = 24;      # fixed RAMFS_NAME_MAX-byte name buffer
+const RAMFS_DATALEN_OFF = 56;   # bytes actually used in the data buffer
+const RAMFS_DATA_OFF = 64;      # fixed RAMFS_FILE_MAX-byte data buffer
+const RAMFS_SLOT_SIZE = 4160;
+
+@<Kernel data@>=
+loc RamfsArenaAddr;
+reserve RAMFS_MAX_FILES * RAMFS_SLOT_SIZE;
+
+@ |RamfsSlotAddr| turns a slot index into an address, and every other
+procedure here works in indices. |RamfsNameEq| compares two names given by
+address and length; names are compared byte by byte, as everywhere in the
+tree, since a path can lie at any alignment.
+
+@<Procedures@>=
+def RamfsSlotAddr($idx) -> $addr:
+  $addr = $idx * RAMFS_SLOT_SIZE;
+  $addr = $addr + RamfsArenaAddr;
+  return $addr;
+end
+
+@<Procedures@>=
+def RamfsNameEq($addr, $len, $candAddr, $candLen) -> $eq:
+  register $i, $byte, $candByte, $tmp;
+
+  $eq = 0;
+  $tmp = $len cmp $candLen;
+  goto Done if $tmp is nonzero;
+  $i = 0;
+
+  Loop:
+  $tmp = $i cmp $len;
+  goto Match if $tmp is nonneg;
+  $byte = [$addr + $i].bu;
+  $candByte = [$candAddr + $i].bu;
+  $tmp = $byte cmp $candByte;
+  goto Done if $tmp is nonzero;
+  $i = $i + 1;
+  goto Loop;
+
+  Match:
+  $eq = 1;
+
+  Done:
+  return $eq;
+end
+
+@ |RamfsFindSlot| scans the arena for a file of the given name on mount
+|$mount| and returns its index, or $-1$. A slot marked unlinked is passed
+over, and so is a file of another mount.
+
+@<Procedures@>=
+def RamfsFindSlot($mount, $nameAddr, $nameLen) -> $idx:
+  register $i, $slot, $addr, $inUse, $candLen, $candAddr, $eq, $tmp;
+
+  $i = 0;
+  Loop:
+  $tmp = $i cmp RAMFS_MAX_FILES;
+  goto Miss if $tmp is nonneg;
+  $slot = call RamfsSlotAddr($i);
+  $addr = $slot + RAMFS_INUSE_OFF;
+  $inUse = [$addr].o;
+  $tmp = $inUse cmp 1;
+  goto Next if $tmp is nonzero;
+  $tmp = [$slot + RAMFS_MOUNT_OFF].o;
+  $tmp = $tmp cmp $mount;
+  goto Next if $tmp is nonzero;
+  $addr = $slot + RAMFS_NAMELEN_OFF;
+  $candLen = [$addr].o;
+  $candAddr = $slot + RAMFS_NAME_OFF;
+  $eq = call RamfsNameEq($nameAddr, $nameLen, $candAddr, $candLen);
+  goto Found if $eq is nonzero;
+
+  Next:
+  $i = $i + 1;
+  goto Loop;
+
+  Found:
+  $idx = $i;
+  return $idx;
+
+  Miss:
+  $idx = -1;
+  return $idx;
+end
+
+@ |RamfsFlat| answers |ERR_NOTDIR| when the |$len| bytes at |$addr| hold a
+separator, and 0 when they do not.
+
+@<Procedures@>=
+def RamfsFlat($addr, $len) -> $err:
+  register $end, $tmp;
+
+  $err = 0;
+  $end = call FsComponentEnd($addr, $len, 0);
+  $tmp = $end cmp $len;
+  goto Done if $tmp is zero;
+  $err = -ERR_NOTDIR;
+  Done:
+  return $err;
+end
+
+@ |RamfsCreate| makes an empty file on mount |$mount|. It refuses with
+|ERR_NOTDIR| a name that holds a separator; with |ERR_BADNAME| a name that
+|FsNameOk| refuses or that is longer than |RAMFS_NAME_MAX|, the room a slot
+has; with |ERR_EXIST| a name already present, since creating a file is not the
+same request as emptying one; and with |ERR_NOSPC| a full arena. Otherwise it
+takes the first free slot, stamps the mount and the name, and sets the data
+length to zero.
+
+@<Procedures@>=
+def RamfsCreate($mount, $nameAddr, $nameLen) -> $err:
+  register $tmp, $existing, $free, $i, $slot, $addr, $inUse;
+
+  @<Refuse a nested, bad, or duplicate name@>
+
+  @<Claim the first free slot and stamp the name@>
+
+  $err = 0;
+  return $err;
+
+  Exists:
+  $err = -ERR_EXIST;
+  return $err;
+
+  NoSpace:
+  $err = -ERR_NOSPC;
+  return $err;
+
+  BadName:
+  $err = -ERR_BADNAME;
+  Done:
+  return $err;
+end
+
+@<Refuse a nested, bad, or duplicate name@>=
+  $err = call RamfsFlat($nameAddr, $nameLen);
+  goto Done if $err is nonzero;
+  $err = call FsNameOk($nameAddr, $nameLen);
+  goto Done if $err is nonzero;
+  $tmp = $nameLen cmp RAMFS_NAME_MAX;
+  goto BadName if $tmp is pos;
+
+  $existing = call RamfsFindSlot($mount, $nameAddr, $nameLen);
+  goto Exists if $existing is nonneg;
+
+@<Claim the first free slot and stamp the name@>=
+  $free = -1;
+  $i = 0;
+  Scan:
+  $tmp = $i cmp RAMFS_MAX_FILES;
+  goto ScanDone if $tmp is nonneg;
+  $slot = call RamfsSlotAddr($i);
+  $addr = $slot + RAMFS_INUSE_OFF;
+  $inUse = [$addr].o;
+  goto GotFree if $inUse is zero;
+  $i = $i + 1;
+  goto Scan;
+
+  GotFree:
+  $free = $i;
+
+  ScanDone:
+  goto NoSpace if $free is neg;
+
+  $slot = call RamfsSlotAddr($free);
+  $addr = $slot + RAMFS_INUSE_OFF;
+  $inUse = 1;
+  [$addr].o = $inUse;
+  [$slot + RAMFS_MOUNT_OFF].o = $mount;
+  [$slot + RAMFS_NAMELEN_OFF].o = $nameLen;
+  $addr = $slot + RAMFS_NAME_OFF;
+  call FsCopyBytes($addr, $nameAddr, $nameLen);
+  [$slot + RAMFS_DATALEN_OFF].o = 0;
+
+@ |ERR_EXIST| says the name is already taken.
+
+@<Constants@>=
+const ERR_EXIST = 5;        # the name is already taken
+
+@ |RamfsRemove| removes a name from mount |$mount|. When an open-file
+description still names the slot, as |FsOpenCount| reports, the slot is
+marked unlinked; otherwise it is freed. A name that holds a separator gives
+|ERR_NOTDIR|, and a name that is not there |ERR_NOENT|.
+
+@<Procedures@>=
+def RamfsRemove($mount, $nameAddr, $nameLen) -> $err:
+  register $idx, $slot, $tmp;
+
+  $err = call RamfsFlat($nameAddr, $nameLen);
+  goto Done if $err is nonzero;
+  $idx = call RamfsFindSlot($mount, $nameAddr, $nameLen);
+  goto Miss if $idx is neg;
+  $slot = call RamfsSlotAddr($idx);
+  $tmp = call FsOpenCount(FD_KIND_RAMFS, $idx);
+  goto Free if $tmp is zero;
+  $tmp = RAMFS_SLOT_UNLINKED;
+  Free:
+  [$slot + RAMFS_INUSE_OFF].o = $tmp;
+  $err = 0;
+  Done:
+  return $err;
+
+  Miss:
+  $err = -ERR_NOENT;
+  return $err;
+end
+
+@ |RamfsRenameReplace| renames a file within one RAMFS mount. It checks the
+new name before it removes a file that already has it, and removes that file
+as |RamfsRemove| does, so it lives on while a description holds it open. The
+renamed file keeps its slot, its contents and its open descriptions.
+
+@<Procedures@>=
+def RamfsRenameReplace($mount, $oldName, $oldLen, $newName, $newLen) -> $err:
+  register $source, $existing, $addr, $tmp;
+
+  $err = call RamfsFlat($oldName, $oldLen);
+  goto Done if $err is nonzero;
+  $err = call RamfsFlat($newName, $newLen);
+  goto Done if $err is nonzero;
+  $err = call FsNameOk($newName, $newLen);
+  goto Done if $err is nonzero;
+  $err = -ERR_BADNAME;
+  $tmp = $newLen cmp RAMFS_NAME_MAX;
+  goto Done if $tmp is pos;
+  $source = call RamfsFindSlot($mount, $oldName, $oldLen);
+  $err = -ERR_NOENT;
+  goto Done if $source is neg;
+
+  $existing = call RamfsFindSlot($mount, $newName, $newLen);
+  $tmp = $existing cmp $source;
+  $err = 0;
+  goto Done if $tmp is zero;
+  goto Stamp if $existing is neg;
+  $err = call RamfsRemove($mount, $newName, $newLen);
+  goto Done if $err is nonzero;
+
+  Stamp:
+  $addr = call RamfsSlotAddr($source);
+  [$addr + RAMFS_NAMELEN_OFF].o = $newLen;
+  $addr = $addr + RAMFS_NAME_OFF;
+  call FsCopyBytes($addr, $newName, $newLen);
+  $err = 0;
+  Done:
+  return $err;
+end
+
+@ |RamfsInit| frees every slot. It runs at boot, so RAMFS starts empty
+whatever was written to it before.
+
+@<Procedures@>=
+def RamfsInit():
+  register $i, $slot, $addr, $tmp;
+
+  $i = 0;
+  Loop:
+  $tmp = $i cmp RAMFS_MAX_FILES;
+  goto Done if $tmp is nonneg;
+  $slot = call RamfsSlotAddr($i);
+  $addr = $slot + RAMFS_INUSE_OFF;
+  $tmp = 0;
+  [$addr].o = $tmp;
+  $i = $i + 1;
+  goto Loop;
+
+  Done:
+  return;
+end
+
+@ |RamfsUnmount| empties mount |$mount| for |VfsUmountPath|. When an open-file
+description names one of the mount's files, removed or not, it changes nothing
+and fails with |ERR_BUSY|; otherwise it frees every slot of the mount and
+answers 0.
+
+@<Procedures@>=
+def RamfsUnmount($mount) -> $err:
+  register $i, $slot, $tmp, $pass;
+
+  $pass = 0;
+  Pass:
+  $i = 0;
+  Loop:
+  $tmp = $i cmp RAMFS_MAX_FILES;
+  goto PassDone if $tmp is nonneg;
+  $slot = call RamfsSlotAddr($i);
+  $tmp = [$slot + RAMFS_INUSE_OFF].o;
+  goto Next if $tmp is zero;
+  $tmp = [$slot + RAMFS_MOUNT_OFF].o;
+  $tmp = $tmp cmp $mount;
+  goto Next if $tmp is nonzero;
+  goto Free if $pass is nonzero;
+  $tmp = call FsOpenCount(FD_KIND_RAMFS, $i);
+  goto Busy if $tmp is nonzero;
+  goto Next;
+  Free:
+  [$slot + RAMFS_INUSE_OFF].o = 0;
+  Next:
+  $i = $i + 1;
+  goto Loop;
+
+  PassDone:
+  $err = 0;
+  goto Done if $pass is nonzero;
+  $pass = 1;
+  goto Pass;
+
+  Busy:
+  $err = -ERR_BUSY;
+  Done:
+  return $err;
+end
+
+@ The other flat filesystem is simpler still. DEVFS stores nothing, and the
+whole of it is |DevfsLookupKind|. It takes the remainder of a |/dev| path, the
+name after the mount, and answers the kind of the device with that name, or
+$-1$ for any other name. There are five:
+\medskip
+\halign{\quad #\hfil&\quad #\hfil\cr
+name&kind\cr
+|null|&|FD_KIND_NULL|\cr
+|zero|&|FD_KIND_ZERO|\cr
+|console|&|FD_KIND_CONSOLE|\cr
+|fb|&|FD_KIND_FB|\cr
+|input|&|FD_KIND_INPUT|\cr}
+\medskip
+\noindent
+so |/dev/console| reads the console's input and writes to its output, as
+descriptors 0 and 1 do together. |DevfsNames| holds the five in rows of
+|DEVFS_ROW| bytes: the kind, the length of the name, and the name, padded
+with zero bytes to |DEVFS_NAME_MAX|. |DevfsLookupKind| compares the name with
+each row in turn by |RamfsNameEq|, which looks at the bytes only when the
+lengths agree.
+
+@<Constants@>=
+const DEVFS_NAME_MAX = 7;
+const DEVFS_ROW = DEVFS_NAME_MAX + 2;
+const DEVFS_COUNT = 5;
+const DEVFS_TABLE_SIZE = DEVFS_ROW * DEVFS_COUNT;
+
+@ @<DEVFS names@>=
+byte DevfsNames
+     FD_KIND_NULL,    4, "null", 0, 0, 0,
+     FD_KIND_ZERO,    4, "zero", 0, 0, 0,
+     FD_KIND_CONSOLE, 7, "console",
+     FD_KIND_FB,      2, "fb", 0, 0, 0, 0, 0,
+     FD_KIND_INPUT,   5, "input", 0, 0;
+
+@ @<Procedures@>=
+def DevfsLookupKind($nameAddr, $nameLen) -> $kind:
+  register $row, $end, $len, $tmp;
+  $row = &DevfsNames;
+  $end = $row + DEVFS_TABLE_SIZE;
+  Loop:
+  $len = [$row + 1].bu;
+  $tmp = call RamfsNameEq($nameAddr, $nameLen, $row + 2, $len);
+  goto Found if $tmp is nonzero;
+  $row = $row + DEVFS_ROW;
+  $tmp = $row cmp $end;
+  goto Loop if $tmp is neg;
+  $kind = -1;
+  return $kind;
+  Found:
+  $kind = [$row].bu;
+  return $kind;
+end
+
+@* Permissions and the path walk.
+
+Several users may share the machine, and each file says who may read it,
+write it or run it. Every inode carries an owner word and a permission word
+beside its mode. The
+owner word holds a user id in its high half and a group id in its low half.
+The permission word's nine low bits are three
+{\it triads\/}@^permission triad@> of read, write and execute: the owner's in
+bits 8 to 6, the group's in bits 5 to 3, and everyone else's in bits 2 to 0.
+On a directory, execute means {\it search\/}@^search permission@>, the right
+to look a name up in it. |ERR_ACCES| is the answer when a check refuses. The
+access an open-file description grants is written the same way, as the read
+and write bits of a triad, with |FS_PERM_RW| for both.
+
+@<Constants@>=
+const FS_PERM_R = 4;
+const FS_PERM_W = 2;
+const FS_PERM_RW = 6;
+const FS_PERM_X = 1;
+const FS_PERM_WX = FS_PERM_W + FS_PERM_X;
+const FS_PERM_OWNER_SHIFT = 6;   # owner rwx triad occupies mode bits 8..6
+const FS_PERM_GROUP_SHIFT = 3;   # group rwx triad occupies mode bits 5..3
+const FS_PERM_MASK3 = 7;         # low 3 bits = one rwx triad
+# Full 9-bit rwxrwxrwx mask -- chmod keeps only these bits of the requested mode.
+const FS_PERM_BITS = #1FF;
+const ERR_ACCES = 8;        # permission bits or an unveiled mode refuse it
+
+@ The caller's identity comes from its control block. |FsCurrentUid| and
+|FsCurrentGid| read the running process's |uid| and |gid|, and answer
+|ROOT_UID| for both outside any process, so that boot-time formatting and
+mounting are never refused their own filesystem.
+
+@<Procedures@>=
+def FsCurrentUid() -> $uid:
+  register $pid, $pcb;
+
+  $pid = [&CurrentPid].o;
+  goto Root if $pid is neg;
+
+  $pcb = call ProcessPcbAddr($pid);
+  $uid = [$pcb + PCB_UID_OFF].o;
+  return $uid;
+
+  Root:
+  $uid = ROOT_UID;
+  return $uid;
+end
+
+@<Procedures@>=
+def FsCurrentGid() -> $gid:
+  register $pid, $pcb;
+
+  $pid = [&CurrentPid].o;
+  goto Root if $pid is neg;
+
+  $pcb = call ProcessPcbAddr($pid);
+  $gid = [$pcb + PCB_GID_OFF].o;
+  return $gid;
+
+  Root:
+  $gid = ROOT_UID;
+  return $gid;
+end
+
+@ A process's identity is a user id and a group id, two fields of its control
+block. A fork copies the parent's, an exec keeps them, and only root may
+change them, through |setuid| and |setgid|. Root is uid 0: it may change
+identities and passes the filesystem's permission checks. Init boots as root and every
+process inherits its identity by fork, so every process is root until one
+gives the privilege up.
+
+@<Constants@>=
+const PCB_UID_OFF = 200;
+const PCB_GID_OFF = 208;
+const ROOT_UID = 0;
+
+@ |FsCheckPerm| is the whole permission check. Given the address of an inode
+and the bits wanted, a combination of |FS_PERM_R|, |FS_PERM_W| and
+|FS_PERM_X|, it answers 0 or |ERR_ACCES|. Root passes every check. For anyone
+else exactly one triad decides: the owner's when the uid matches the owner,
+otherwise the group's when the gid matches, otherwise everyone else's; the
+owner of a file gets nothing from the group triad. Every bit wanted must be
+set in the deciding triad. The two identity calls reach no cache, so the inode
+address stays good across them.
+
+@<Procedures@>=
+def FsCheckPerm($inodeAddr, $want) -> $err:
+  register $uid, $gid, $owner, $oUid, $oGid, $perm, $shift, $bits, $tmp;
+
+  $uid = call FsCurrentUid();
+  $tmp = $uid cmp ROOT_UID;
+  goto Allow if $tmp is zero;
+
+  $gid = call FsCurrentGid();
+  $tmp = $inodeAddr + NNFS_INODE_OWNER_OFF;
+  $owner = [$tmp].o;
+  $oUid = $owner >>u 32;
+  $oGid = $owner << 32;
+  $oGid = $oGid >>u 32;
+  $tmp = $inodeAddr + NNFS_INODE_PERM_OFF;
+  $perm = [$tmp].o;
+
+  $tmp = $uid cmp $oUid;
+  goto OwnerClass if $tmp is zero;
+  $tmp = $gid cmp $oGid;
+  goto GroupClass if $tmp is zero;
+  $shift = 0;
+  goto HaveShift;
+
+  OwnerClass:
+  $shift = FS_PERM_OWNER_SHIFT;
+  goto HaveShift;
+
+  GroupClass:
+  $shift = FS_PERM_GROUP_SHIFT;
+
+  HaveShift:
+  $bits = $perm >>u $shift;
+  $bits = $bits & FS_PERM_MASK3;
+  $bits = $bits & $want;
+  $tmp = $bits cmp $want;
+  goto Deny if $tmp is nonzero;
+
+  Allow:
+  $err = 0;
+  return $err;
+
+  Deny:
+  $err = -ERR_ACCES;
+  return $err;
+end
+
+@ |FsLookupPath| resolves a path to an NNFS inode and returns its number,
+which is never 0, or fails: with |ERR_NOTDIR| when a file stands where the
+path needs a directory, as |/etc/motd/x| does, and with |ERR_NOENT| when the
+path misses, lies on another filesystem, or crosses a directory the caller
+may not search. It starts on the node where the resolution stopped, after
+every crossing of a mount and every step but the last, and takes the
+remainder one component at a time. Empty components, from a doubled or a trailing separator, are
+skipped, so an empty remainder names the starting directory itself.
+
+@<Procedures@>=
+def FsLookupPath($pathAddr, $pathLen) -> $inum:
+  register $cur, $i, $start, $compLen, $addr, $tmp, $relAddr, $relLen, $fsType;
+
+  $fsType = call VfsResolveMount($pathAddr, $pathLen);
+  $tmp = $fsType cmp VFS_FS_NNFS;
+  goto Miss if $tmp is nonzero;
+  $cur = [&VfsResolveRootHandle].o;
+  $relAddr = [&VfsResolveRelAddr].o;
+  $relLen = [&VfsResolveRelLen].o;
+
+  $i = 0;
+
+  @<Find the next path component@>
+
+  $addr = $relAddr + $start;
+  $cur = call FsWalkStep($cur, $addr, $compLen);
+  goto Done if $cur is neg;
+
+  SkipSep:
+  $tmp = $i cmp $relLen;
+  goto Done if $tmp is nonneg;
+  $i = $i + 1;
+  goto Comp;
+
+  Done:
+  $inum = $cur;
+  return $inum;
+
+  Miss:
+  $inum = -ERR_NOENT;
+  return $inum;
+end
+
+@ A component runs from |$start| to the next separator or the end of the
+remainder. The lookup can take it where it lies in the caller's path because
+|FsNameEq| takes the length and checks the terminator on the stored side
+only.
+
+@<Find the next path component@>=
+  Comp:
+  $tmp = $i cmp $relLen;
+  goto Done if $tmp is nonneg;
+  $start = $i;
+  $i = call FsComponentEnd($relAddr, $relLen, $i);
+  $compLen = $i - $start;
+  goto SkipSep if $compLen is zero;
+
+@ |FsWalkStep| takes one step of the walk: from directory |$cur| by the
+|$compLen| bytes at |$compAddr| to the inode they name, which it returns.
+Only a directory holds entries, so a file with components still to go
+fails with |ERR_NOTDIR|. A directory the
+caller may not search, and a name it does not hold, fail with |ERR_NOENT|.
+A |.| answers the directory itself and a |..| its parent, found by the same
+search the working-directory report climbs with; the root is its own
+parent. The resolution takes its steps here too.
+
+@<Procedures@>=
+def FsWalkStep($cur, $compAddr, $compLen) -> $next:
+  register $addr, $tmp, $kind, $nameOut;
+
+  $addr = call NnfsInodeAddr($cur);
+  $tmp = [$addr + NNFS_INODE_MODE_OFF].o;
+  $tmp = $tmp cmp FS_MODE_DIR;
+  goto NotDir if $tmp is nonzero;
+  $tmp = call FsCheckPerm($addr, FS_PERM_X);
+  goto Miss if $tmp is nonzero;
+
+  $kind = call FsDotKind($compAddr, $compLen);
+  goto Name if $kind is zero;
+  $next = $cur;
+  $tmp = $kind cmp FS_DOT_SELF;
+  goto Done if $tmp is zero;
+  $tmp = $cur cmp FS_ROOT_INUM;
+  goto Done if $tmp is zero;
+  $nameOut = &FsClimbNameAddr;
+  $next = call FsFindParentInumAndName($cur, $nameOut);
+  goto Done if $next is nonzero;
+  goto Miss;
+
+  Name:
+  $next = call FsDirLookupIn($cur, $compAddr, $compLen);
+  goto Miss if $next is zero;
+  Done:
+  return $next;
+
+  NotDir:
+  $next = -ERR_NOTDIR;
+  return $next;
+
+  Miss:
+  $next = -ERR_NOENT;
+  return $next;
+end
+
+@ A call that changes the tree writes into the directory its parent path
+names, so that inode must be a directory. |FsLookupDirPath| answers that
+inode's number, or fails as |FsLookupPath| does, and with |ERR_NOTDIR| as well
+when the path names a file. The callers hand either code back, so that
+|mkdir("/f/x")| beneath a file |/f| answers |ERR_NOTDIR|.
+
+@<Procedures@>=
+def FsLookupDirPath($pathAddr, $pathLen) -> $inum:
+  register $tmp;
+
+  $inum = call FsLookupPath($pathAddr, $pathLen);
+  goto Done if $inum is neg;
+  $tmp = call FsIsDir($inum);
+  goto Done if $tmp is nonzero;
+  $inum = -ERR_NOTDIR;
+  Done:
+  return $inum;
+end
+
+@ |FsStatPath| reports on the inode a path names. It writes three octas at
+|$statAddr|, an address the kernel can store to: the inode number, the mode
+and the size. |FsStat| of {\it Readiness, flags, position, and status\/}
+writes the same record for an open descriptor of any kind. RAMFS has no
+inodes, so a RAMFS file reports |RAMFS_FILE_ID_BASE| plus its slot index, and
+the top of a RAMFS mount |RAMFS_DIR_ID_BASE| plus the mount's index, numbers
+no NNFS inode reaches. A path that misses fails as |FsLookupPath| does.
+
+@<Procedures@>=
+def FsStatPath($pathAddr, $pathLen, $statAddr) -> $err:
+  register $inum, $inodeAddr, $mode, $size, $addr, $tmp, $relAddr, $relLen, $mount, $i;
+
+  @<Read the inode fields or select the RAMFS path@>
+  @<Describe a RAMFS file or its root directory@>
+end
+
+@ The two bases are $2^{32}$ and $2^{33}$, far above any inode number of
+NNFS and far apart, so a slot or mount index added to either stays clear of
+the other.
+
+@<Constants@>=
+const RAMFS_FILE_ID_BASE = #100000000;
+const RAMFS_DIR_ID_BASE = #200000000;
+
+@ A disk inode supplies its own type and length.
+
+@<Read the inode fields or select the RAMFS path@>=
+  $tmp = call VfsResolveMount($pathAddr, $pathLen);
+  $tmp = $tmp cmp VFS_FS_RAMFS;
+  goto Ramfs if $tmp is zero;
+
+  $inum = call FsLookupPath($pathAddr, $pathLen);
+  $err = $inum;
+  goto NoFile if $inum is neg;
+
+  $inodeAddr = call NnfsInodeAddr($inum);
+  $addr = $inodeAddr + NNFS_INODE_MODE_OFF;
+  $mode = [$addr].o;
+  $addr = $inodeAddr + NNFS_INODE_SIZE_OFF;
+  $size = [$addr].o;
+
+  Store:
+  [$statAddr].o = $inum;
+  $addr = $statAddr + 8;
+  [$addr].o = $mode;
+  [$statAddr + 16].o = $size;
+
+  $err = 0;
+  return $err;
+
+  NoFile:
+  return $err;
+
+@ A RAMFS file reports the length of its data as its size. The top of a
+mount reports as its size the number of files on the mount, not counting a
+removed file that is still open.
+
+@<Describe a RAMFS file or its root directory@>=
+  Ramfs:
+  $mount = [&VfsResolveMountIdx].o;
+  $relAddr = [&VfsResolveRelAddr].o;
+  $relLen = [&VfsResolveRelLen].o;
+  $mode = FS_MODE_DIR;
+  $size = 0;
+  $inum = RAMFS_DIR_ID_BASE;
+  $inum = $inum + $mount;
+  goto CountDir if $relLen is zero;
+  $inum = call RamfsFindSlot($mount, $relAddr, $relLen);
+  $err = -ERR_NOENT;
+  goto NoFile if $inum is neg;
+  $addr = call RamfsSlotAddr($inum);
+  $size = [$addr + RAMFS_DATALEN_OFF].o;
+  $mode = FS_MODE_FILE;
+  $tmp = RAMFS_FILE_ID_BASE;
+  $inum = $inum + $tmp;
+  goto Store;
+  CountDir:
+  $i = 0;
+  CountLoop:
+  $tmp = $i cmp RAMFS_MAX_FILES;
+  goto Store if $tmp is nonneg;
+  $addr = call RamfsSlotAddr($i);
+  $i = $i + 1;
+  $tmp = [$addr + RAMFS_INUSE_OFF].o;
+  $tmp = $tmp cmp 1;
+  goto CountLoop if $tmp is nonzero;
+  $tmp = [$addr + RAMFS_MOUNT_OFF].o;
+  $tmp = $tmp cmp $mount;
+  goto CountLoop if $tmp is nonzero;
+  $size = $size + 1;
+  goto CountLoop;
+
+@ A file's permissions and its owner are changed by a call each, and the two
+are authorized differently. |FsChmod| is open to the file's owner and to root.
+|FsChown| is root's alone, since a process that could give its files away, or
+take someone else's, would defeat the permission bits. Each resolves the path,
+which must name an NNFS inode, or the call fails as |FsLookupPath| does;
+authorizes; and then writes the field in a transaction of its own, fetching the inode
+address again after |NnfsTxnBegin|. |FsChmod| keeps only the nine bits of
+|FS_PERM_BITS|. |FsChown| packs the new user id above the low 32 bits of the
+group id. A commit that fails gives |ERR_IO|.
+
+@<Procedures@>=
+def FsChmod($pathAddr, $pathLen, $perm) -> $err:
+  register $inum, $inodeAddr, $uid, $owner, $oUid, $tmp;
+
+  $inum = call FsLookupPath($pathAddr, $pathLen);
+  $err = $inum;
+  goto NoFile if $inum is neg;
+
+  $inodeAddr = call NnfsInodeAddr($inum);
+  # Authorize: root, or the file's owner.
+  $uid = call FsCurrentUid();
+  $tmp = $uid cmp ROOT_UID;
+  goto Apply if $tmp is zero;
+  $tmp = $inodeAddr + NNFS_INODE_OWNER_OFF;
+  $owner = [$tmp].o;
+  $oUid = $owner >>u 32;
+  $tmp = $uid cmp $oUid;
+  goto Denied if $tmp is nonzero;
+
+  Apply:
+  call NnfsTxnBegin();
+  $inodeAddr = call NnfsInodeAddr($inum);
+  $tmp = FS_PERM_BITS;
+  $tmp = $perm & $tmp;
+  [$inodeAddr + NNFS_INODE_PERM_OFF].o = $tmp;
+  call NnfsInodeMarkDirty($inum);
+  $err = call NnfsTxnCommit();
+  goto Done if $err is zero;
+  $err = -ERR_IO;
+  Done:
+  return $err;
+
+  Denied:
+  $err = -ERR_ACCES;
+  return $err;
+
+  NoFile:
+  return $err;
+end
+
+@<Procedures@>=
+def FsChown($pathAddr, $pathLen, $uid, $gid) -> $err:
+  register $inum, $inodeAddr, $curUid, $owner;
+
+  $inum = call FsLookupPath($pathAddr, $pathLen);
+  $err = $inum;
+  goto NoFile if $inum is neg;
+
+  # Root only: a non-root process may not change ownership.
+  $curUid = call FsCurrentUid();
+  $err = $curUid cmp ROOT_UID;
+  goto Denied if $err is nonzero;
+
+  # owner = uid<<32 | (gid & 0xFFFFFFFF)
+  $gid = $gid << 32;
+  $gid = $gid >>u 32;
+  $owner = $uid << 32;
+  $owner = $owner | $gid;
+  call NnfsTxnBegin();
+  $inodeAddr = call NnfsInodeAddr($inum);
+  [$inodeAddr + NNFS_INODE_OWNER_OFF].o = $owner;
+  call NnfsInodeMarkDirty($inum);
+  $err = call NnfsTxnCommit();
+  goto Done if $err is zero;
+  $err = -ERR_IO;
+  Done:
+  return $err;
+
+  Denied:
+  $err = -ERR_ACCES;
+  return $err;
+
+  NoFile:
+  return $err;
+end
+
+@* Working directories.
+
+A relative path starts at the caller's working directory, so a program can
+name the files it works on without spelling out the directories above them.
+A process changes its working directory with |FsChdir| and asks for it with
+|FsGetcwd|. It is kept as a tagged inode number in the |cwd| field. On NNFS
+it can be any directory; on RAMFS and DEVFS, which have no subdirectories, it
+can only be the top of the mount.
+
+|FsChdir| resolves the path, absolute or relative, and stores the result. On
+NNFS the path must name a directory, or the answer is |ERR_NOTDIR|, and a path
+that misses gives |ERR_NOENT|. On RAMFS or DEVFS the remainder must be empty,
+the top of the mount itself, or the answer is |ERR_NOTDIR|. A |..| needs
+nothing of its own here, since the resolution takes it, out of a mount as well
+as within NNFS. Outside any process there is no control block to store into,
+and the call checks the path, stores nothing, and answers 0.
+
+@<Procedures@>=
+def FsChdir($pathAddr, $pathLen) -> $err:
+  register $inum, $pid, $pcb, $tmp;
+  register $fsType, $mountIdx, $relLen, $tagged;
+
+  @<Resolve the target and require a directory@>
+
+  @<Store the tagged directory in the control block@>
+
+  Ok:
+  $err = 0;
+  return $err;
+
+  NoFile:
+  return $err;
+
+  NotDir:
+  $err = -ERR_NOTDIR;
+  return $err;
+end
+
+@ An NNFS target is tagged with its mount index, which is 0, and its inode
+number. A RAMFS or DEVFS target is the mount index alone.
+
+@<Resolve the target and require a directory@>=
+  $fsType = call VfsResolveMount($pathAddr, $pathLen);
+  $mountIdx = [&VfsResolveMountIdx].o;
+  $tmp = $fsType cmp VFS_FS_NNFS;
+  goto NonNnfs if $tmp is nonzero;
+
+  $inum = call FsLookupPath($pathAddr, $pathLen);
+  $err = $inum;
+  goto NoFile if $inum is neg;
+
+  $tmp = call FsIsDir($inum);
+  goto NotDir if $tmp is zero;
+
+  $tagged = $mountIdx << PCB_CWD_MOUNT_SHIFT;
+  $tagged = $tagged + $inum;
+  goto Stamp;
+
+  NonNnfs:
+  $relLen = [&VfsResolveRelLen].o;
+  goto NotDir if $relLen is nonzero;
+
+  $tagged = $mountIdx << PCB_CWD_MOUNT_SHIFT;
+
+@<Store the tagged directory in the control block@>=
+  Stamp:
+  $pid = [&CurrentPid].o;
+  goto Ok if $pid is neg;
+
+  $pcb = call ProcessPcbAddr($pid);
+  [$pcb + PCB_CWD_INUM_OFF].o = $tagged;
+
+@ Reporting the working directory means finding its path, and NNFS stores no
+link from a directory to its parent. |FsFindParentInumAndName| finds one by
+search, for this report and for every step of the walk to |..|. It scans
+the inode table from the root onward. For each allocated inode with mode
+|FS_MODE_DIR|, it searches the directory blocks for an entry naming |$child|.
+On a match it returns the directory's inode number and stores at |$nameOut| the
+address of the entry's name, which lies in a cache slot and is good only
+until the next call that reaches the cache. It returns 0 when no directory
+names the child. A directory has exactly one entry naming it, since
+directories cannot be hard-linked, so the parent it finds is the parent.
+
+@<Procedures@>=
+def FsFindParentInumAndName($child, $nameOut) -> $parent:
+  register $dir, $inodeAddr, $addr, $state, $mode, $dirBlock;
+  register $buf, $i, $entry, $tmp, $blockIdx;
+
+  @<Select an allocated directory to search@>
+  @<Scan directory entries for the child inode@>
+end
+
+@ A free inode and an inode of another kind cannot be the parent.
+
+@<Select an allocated directory to search@>=
+  $dir = FS_ROOT_INUM;
+
+  DirLoop:
+  $tmp = [&NnfsNumInodes].o;
+  $tmp = $dir cmp $tmp;
+  goto Miss if $tmp is nonneg;
+
+  $inodeAddr = call NnfsInodeAddr($dir);
+
+  $addr = $inodeAddr + NNFS_INODE_STATE_OFF;
+  $state = [$addr].o;
+  $tmp = $state cmp NNFS_INODE_STATE_FREE;
+  goto NextDir if $tmp is zero;
+
+  $addr = $inodeAddr + NNFS_INODE_MODE_OFF;
+  $mode = [$addr].o;
+  $tmp = $mode cmp FS_MODE_DIR;
+  goto NextDir if $tmp is nonzero;
+
+@ An entry matches when its inode number is the child's. Its name stays in
+the cache slot, so the call answers the name's address and copies nothing.
+
+@<Scan directory entries for the child inode@>=
+  $blockIdx = 0;
+
+  BlockLoop:
+  $dirBlock = call FsDirResolveBlock($dir, $blockIdx, 0);
+  goto NextDir if $dirBlock is zero;
+
+  $buf = call BufCacheGet($dirBlock);
+  $i = 0;
+
+  EntryLoop:
+  $tmp = $i cmp FS_DIR_ENTRIES_PER_BLOCK;
+  goto NextBlock if $tmp is nonneg;
+
+  $addr = call FsDirEntry($buf, $i);
+  $entry = [$addr].o;
+  $tmp = $entry cmp $child;
+  goto Found if $tmp is zero;
+
+  $i = $i + 1;
+  goto EntryLoop;
+
+  NextBlock:
+  $blockIdx = $blockIdx + 1;
+  goto BlockLoop;
+
+  Found:
+  $addr = $addr + FS_DIR_ENTRY_NAME_OFF;
+  [$nameOut].o = $addr;
+  $parent = $dir;
+  return $parent;
+
+  NextDir:
+  $dir = $dir + 1;
+  goto DirLoop;
+
+  Miss:
+  $parent = 0;
+  return $parent;
+
+@ |FsGetcwd| writes the working directory's path, with a terminating NUL,
+into the |$bufLen| bytes at |$bufAddr| and returns its length without
+the NUL. It climbs from the working directory to the root one parent at a
+time, from the top of a mount through the directory the mount covers. Each
+step finds the next name to the left, so the path is built from the end of
+the buffer towards its start and then moved to the front.
+A buffer shorter than two bytes, or a path that does not fit, fails with
+|ERR_RANGE|, and a climb that finds no parent with |ERR_NOENT|.
+
+@<Procedures@>=
+def FsGetcwd($bufAddr, $bufLen) -> $count:
+  register $cur, $tmp, $write, $end, $nameOut, $parent, $name;
+  register $scan, $byte, $need, $src, $dst;
+  register $mountIdx, $entry;
+
+  @<Check the buffer and start the path at its end@>
+  @<Prepend each ancestor's name up to the root@>
+  @<Slide the built path to the front of the buffer@>
+
+  Fail:
+  $count = -ERR_NOENT;
+  return $count;
+
+  Short:
+  $count = -ERR_RANGE;
+  return $count;
+
+  @<Start the climb at the top of a mount@>
+end
+
+@ |ERR_RANGE| says the result does not fit the buffer meant for it.
+
+@<Constants@>=
+const ERR_RANGE = 21;       # the result does not fit the buffer
+
+@ The NUL goes in the buffer's last byte, and the path grows leftwards from
+it. The root needs no climb.
+
+@<Check the buffer and start the path at its end@>=
+$tmp = $bufLen cmp 2;
+goto Short if $tmp is neg;
+$end = $bufAddr + $bufLen;
+$end = $end - 1;
+[$end].bu = 0;
+$write = $end;
+$count = 0;
+$nameOut = &FsClimbNameAddr;
+
+$cur = call FsCurrentCwdInum();
+$mountIdx = call FsCurrentCwdMountIdx();
+goto MountTop if $mountIdx is nonzero;
+$tmp = $cur cmp FS_ROOT_INUM;
+goto Root if $tmp is zero;
+
+@ Each step asks for the current directory's parent and its name there,
+measures the name with |FsNameLen|, and copies it in backwards with a
+separator in front of it. No call comes between the search and the copy, so
+the name's address is still good by the re-fetch rule. The climb stops at
+the root, which contributes the separator alone.
+
+@<Prepend each ancestor's name up to the root@>=
+Build:
+$parent = call FsFindParentInumAndName($cur, $nameOut);
+goto Fail if $parent is zero;
+
+$name = [$nameOut].o;
+
+Measure:
+$need = call FsNameLen($name);
+$scan = $name + $need;
+$need = $need + 1;
+$tmp = $write - $bufAddr;
+$tmp = $tmp cmp $need;
+goto Short if $tmp is neg;
+
+CopyBack:
+$tmp = $scan cmp $name;
+goto Slash if $tmp is zero;
+$scan = $scan - 1;
+$byte = [$scan].bu;
+$write = $write - 1;
+[$write].bu = $byte;
+$count = $count + 1;
+goto CopyBack;
+
+Slash:
+$write = $write - 1;
+[$write].bu = FS_PATH_SEP;
+$count = $count + 1;
+
+$cur = $parent;
+$tmp = $cur cmp FS_ROOT_INUM;
+goto Shift if $tmp is zero;
+goto Build;
+
+Root:
+$write = $write - 1;
+[$write].bu = FS_PATH_SEP;
+$count = 1;
+
+@<Slide the built path to the front of the buffer@>=
+Shift:
+$src = $write;
+$dst = $bufAddr;
+
+ShiftLoop:
+$byte = [$src].bu;
+[$dst].bu = $byte;
+goto Done if $byte is zero;
+$src = $src + 1;
+$dst = $dst + 1;
+goto ShiftLoop;
+
+Done:
+return $count;
+
+@ A working directory on RAMFS or DEVFS is the top of its mount, and its path
+is the path of the directory the mount covers. Its last component is the
+name in the mount's row, which is padded with zero bytes and so measures as
+a name in a directory entry does, and the climb goes on from the mount's
+parent.
+
+@<Start the climb at the top of a mount@>=
+MountTop:
+$entry = call VfsMountRow($mountIdx);
+$parent = [$entry + VFS_MOUNT_PARENT_OFF].o;
+$name = $entry + VFS_MOUNT_NAME_OFF;
+goto Measure;
+
+@* Changing the tree.
+
+Six calls change the tree by path: |FsMakeDirPath| and |FsCreatePath| make
+a directory and a file, |FsLinkPath| adds a name for a file, |FsRenamePath|
+moves a name, |FsRemovePath| removes a file's name, and |FsRemoveDirPath|
+removes an empty directory. On NNFS they follow the rules set out at the
+start of {\it The name tree\/}: the parent/leaf split, an NNFS parent with
+write and search permission, and one transaction. Create, unlink, and the
+form of rename that may replace a file also work on the flat names of RAMFS.
+Any other of these calls on RAMFS or DEVFS finds no NNFS directory for its
+parent path and fails with |ERR_NOENT|, except that the replacing rename on
+DEVFS gives |ERR_INVAL|.
+
+Two codes matter most here. |ERR_ISDIR| refuses a hard link to a directory,
+which would make the tree cyclic, and an unlink of a directory, which must be
+removed with |rmdir|. |ERR_XDEV|, which belongs to these calls alone,
+refuses a link or a rename whose two paths lie on different mounts. The call resolves both paths before
+it touches either filesystem, so the refusal has nothing to undo.
+
+@<Constants@>=
+const ERR_XDEV = 11;        # two paths on different mounts
+
+@ |FsSplitLeaf| splits the |$len| bytes at |$path| at the last separator
+and returns the length of the leaf, the bytes after it. The parent path's
+length and the leaf's address go out through |FsSplitParentLen| and
+|FsSplitLeafAddr|, read back as soon as the call returns. The parent path is
+the start of the same buffer, so it needs no address of its own. Without a
+separator the parent path is empty, which names the working directory, and
+the whole path is the leaf: |mkdir("notes")| makes |notes| in the working
+directory. When the only separator is the first byte the parent path is that
+byte, the root: |/etc| splits into |/| and |etc|, and |/etc/motd| into |/etc|
+and |motd|. A trailing separator, or an empty path, leaves an empty leaf,
+which every caller refuses.
+
+@<Procedures@>=
+def FsSplitLeaf($path, $len) -> $leafLen:
+  register $i, $sep, $byte, $tmp, $leafAddr;
+
+  $sep = -1;
+  $i = 0;
+  Scan:
+  $tmp = $i cmp $len;
+  goto ScanDone if $tmp is nonneg;
+  $tmp = $path + $i;
+  $byte = [$tmp].bu;
+  $tmp = $byte cmp FS_PATH_SEP;
+  goto Skip if $tmp is nonzero;
+  $sep = $i;
+  Skip:
+  $i = $i + 1;
+  goto Scan;
+
+  ScanDone:
+  $leafAddr = $path + $sep;
+  $leafAddr = $leafAddr + 1;
+  [&FsSplitLeafAddr].o = $leafAddr;
+  $leafLen = $len - $sep;
+  $leafLen = $leafLen - 1;
+  goto HaveParent if $sep is pos;
+  $sep = $sep + 1;
+  HaveParent:
+  [&FsSplitParentLen].o = $sep;
+  return $leafLen;
+end
+
+@<Kernel data@>=
+loc FsSplitCellsAddr;
+octa FsSplitParentLen 0;
+octa FsSplitLeafAddr 0;
+octa FsSplitLeafLen 0;
+
+@ Every call that makes, links, renames or removes a name by path begins the
+same way: it splits the path, checks the leaf with |FsNameOk|, finds the
+parent directory with |FsLookupDirPath|, and checks that the caller may write
+and search it. |FsParentOfLeaf($path, $len, $badLeaf)| takes the four steps
+and answers the parent's inode number, with the leaf's address and length in
+|FsSplitLeafAddr| and |FsSplitLeafLen|. A leaf |FsNameOk| refuses answers
+|$badLeaf|, a parent path that names no directory what |FsLookupDirPath|
+answered, and a refused permission |ERR_ACCES|. A call that makes a name
+passes $-$|ERR_BADNAME|. A removal passes $-$|ERR_NOENT|, since no directory
+can hold a name |FsNameOk| refuses.
+
+@<Procedures@>=
+def FsParentOfLeaf($path, $len, $badLeaf) -> $parent:
+  register $parentLen, $leafAddr, $leafLen, $tmp;
+
+  $leafLen = call FsSplitLeaf($path, $len);
+  $parentLen = [&FsSplitParentLen].o;
+  $leafAddr = [&FsSplitLeafAddr].o;
+  [&FsSplitLeafLen].o = $leafLen;
+  $parent = $badLeaf;
+  $tmp = call FsNameOk($leafAddr, $leafLen);
+  goto Done if $tmp is nonzero;
+
+  $parent = call FsLookupDirPath($path, $parentLen);
+  goto Done if $parent is neg;
+  $tmp = call NnfsInodeAddr($parent);
+  $tmp = call FsCheckPerm($tmp, FS_PERM_WX);
+  goto Done if $tmp is zero;
+  $parent = $tmp;
+  Done:
+  return $parent;
+end
+
+@ |FsMakeNode| makes the inode for a new name, of mode |$mode|, in the
+directory |$parent|. It refuses a name the directory already holds,
+creates the inode with |FsCreateInode|, which stamps the caller as owner and
+the default permissions, and adds the entry. It returns the new inode number,
+or fails with |ERR_EXIST|, with |ERR_NOSPC| when the inode table or the disk
+has no room, or with |ERR_IO| when the commit fails. The transaction is
+opened before the duplicate check, so every failure closes it the same way;
+when the inode was claimed but the directory could not take the entry, the
+abort gives back the inode and any block the directory grew by.
+
+@<Procedures@>=
+def FsMakeNode($parent, $nameAddr, $nameLen, $mode) -> $inum:
+  register $existing, $child, $tmp;
+  call NnfsTxnBegin();
+  $existing = call FsDirLookupIn($parent, $nameAddr, $nameLen);
+  $inum = $existing;
+  goto Fail if $existing is neg;
+  $inum = -ERR_EXIST;
+  goto Fail if $existing is nonzero;
+
+  $inum = -ERR_NOSPC;
+  $child = call FsCreateInode($mode);
+  goto Fail if $child is zero;
+
+  $inum = call FsDirAddEntry($parent, $nameAddr, $nameLen, $child);
+  goto Fail if $inum is nonzero;
+
+  $tmp = call NnfsTxnCommit();
+  $inum = -ERR_IO;
+  goto Done if $tmp is nonzero;
+  $inum = $child;
+  Done:
+  return $inum;
+
+  Fail:
+  call NnfsTxnAbort();
+  return $inum;
+end
+
+@ |FsMakeDirPath| makes a directory and returns its inode number, which is
+never 0. It fails with |ERR_BADNAME| for a leaf |FsNameOk| refuses,
+|ERR_NOENT| for a missing parent, |ERR_NOTDIR| for a parent that is a file,
+|ERR_ACCES| for a refused permission, or with what |FsMakeNode| answered.
+|FsCreatePath| makes an empty file and answers 0, or fails with the same
+codes. A RAMFS path goes to |RamfsCreate| before any split.
+
+@<Procedures@>=
+def FsMakeDirPath($pathAddr, $pathLen) -> $inum:
+  register $tmp, $leafAddr, $leafLen, $parent;
+
+  $parent = call FsParentOfLeaf($pathAddr, $pathLen, -ERR_BADNAME);
+  $inum = $parent;
+  goto Done if $parent is neg;
+  $leafAddr = [&FsSplitLeafAddr].o;
+  $leafLen = [&FsSplitLeafLen].o;
+
+  # A mount at this leaf already supplies the visible directory.
+  $tmp = call VfsMountNamed($parent, $leafAddr, $leafLen);
+  $inum = -ERR_EXIST;
+  goto Done if $tmp is nonzero;
+  $inum = call FsMakeNode($parent, $leafAddr, $leafLen, FS_MODE_DIR);
+  Done:
+  return $inum;
+end
+
+@<Procedures@>=
+def FsCreatePath($pathAddr, $pathLen) -> $err:
+  register $tmp, $leafAddr, $leafLen, $parent;
+  register $fsType, $relAddr, $relLen;
+  $fsType = call VfsResolveMount($pathAddr, $pathLen);
+  $tmp = $fsType cmp VFS_FS_RAMFS;
+  goto Ramfs if $tmp is zero;
+
+  $parent = call FsParentOfLeaf($pathAddr, $pathLen, -ERR_BADNAME);
+  $err = $parent;
+  goto Done if $parent is neg;
+  $leafAddr = [&FsSplitLeafAddr].o;
+  $leafLen = [&FsSplitLeafLen].o;
+
+  $err = call FsMakeNode($parent, $leafAddr, $leafLen, FS_MODE_FILE);
+  goto Done if $err is neg;
+  $err = 0;
+  Done:
+  return $err;
+
+  Ramfs:
+  $relAddr = [&VfsResolveRelAddr].o;
+  $relLen = [&VfsResolveRelLen].o;
+  $tmp = [&VfsResolveMountIdx].o;
+  $err = call RamfsCreate($tmp, $relAddr, $relLen);
+  return $err;
+end
+
+@ |FsLinkPath| makes the new path |$newPath| a second name for the file the
+old path names, and adds one to the file's link count, so that the file lives
+until every name is gone. Both names then reach the same inode, with the same
+data, owner and permissions. A directory cannot be linked and gives
+|ERR_ISDIR|. A missing old path or new parent gives |ERR_NOENT|, a new parent
+that is a file |ERR_NOTDIR|, a new leaf that |FsNameOk| refuses |ERR_BADNAME|,
+and a new name already present |ERR_EXIST|. The entry and the link count are
+changed in one transaction: an entry whose inode does not count it would let
+the file be freed under a live name. When |FsDirAddEntry| fails it may already
+have grown the directory, so that branch abandons the transaction.
+
+@<Procedures@>=
+def FsLinkPath($oldPath, $oldLen, $newPath, $newLen) -> $err:
+  register $target, $inodeAddr, $tmp, $addr, $nlink;
+  register $leafAddr, $leafLen, $parent, $existing;
+  register $oldMountIdx, $newMountIdx;
+
+  @<Find a linkable inode on the same mount@>
+  @<Check that the new name can be created@>
+  @<Add the new name and count the link in one transaction@>
+end
+
+@ Both names must resolve to the same mount or the operation fails with
+|ERR_XDEV|. A directory cannot be the target of a hard link.
+
+@<Find a linkable inode on the same mount@>=
+  $tmp = call VfsResolveMount($oldPath, $oldLen);
+  $oldMountIdx = [&VfsResolveMountIdx].o;
+  $tmp = call VfsResolveMount($newPath, $newLen);
+  $newMountIdx = [&VfsResolveMountIdx].o;
+  $tmp = $oldMountIdx cmp $newMountIdx;
+  goto Exdev if $tmp is nonzero;
+
+  $target = call FsLookupPath($oldPath, $oldLen);
+  $err = $target;
+  goto Out if $target is neg;
+
+  $tmp = call FsIsDir($target);
+  goto IsDir if $tmp is nonzero;
+
+@ The new parent must grant write and search permission, and the new leaf
+must be a valid name that the parent does not hold yet.
+
+@<Check that the new name can be created@>=
+  $parent = call FsParentOfLeaf($newPath, $newLen, -ERR_BADNAME);
+  $err = $parent;
+  goto Out if $parent is neg;
+  $leafAddr = [&FsSplitLeafAddr].o;
+  $leafLen = [&FsSplitLeafLen].o;
+
+  $existing = call FsDirLookupIn($parent, $leafAddr, $leafLen);
+  $err = $existing;
+  goto Out if $existing is neg;
+  goto Exists if $existing is nonzero;
+
+@ The new entry and the raised link count reach the disk together or not at
+all, so they agree after a crash too.
+
+@<Add the new name and count the link in one transaction@>=
+  call NnfsTxnBegin();
+  $err = call FsDirAddEntry($parent, $leafAddr, $leafLen, $target);
+  goto Abort if $err is nonzero;
+
+  $inodeAddr = call NnfsInodeAddr($target);
+  $addr = $inodeAddr + NNFS_INODE_NLINK_OFF;
+  $nlink = [$addr].o;
+  $nlink = $nlink + 1;
+  [$addr].o = $nlink;
+  call NnfsInodeMarkDirty($target);
+
+  $err = call NnfsTxnCommit();
+  goto Committed if $err is zero;
+  $err = -ERR_IO;
+  Committed:
+  return $err;
+
+  Abort:
+  call NnfsTxnAbort();
+  return $err;
+
+  Out:
+  return $err;
+  IsDir:
+  $err = -ERR_ISDIR;
+  return $err;
+  Exists:
+  $err = -ERR_EXIST;
+  return $err;
+  Exdev:
+  $err = -ERR_XDEV;
+  return $err;
+
+@ |FsRenamePath| moves the name |$oldPath| to |$newPath|. It adds an entry
+for the same inode under the new name and detaches the old one, so the link
+count does not change, and a directory moves as easily as a file, taking its
+one link with it. A destination already present gives |ERR_EXIST|, and one
+that already names the same inode is left as it is, and the call answers 0. A
+missing source or parent gives |ERR_NOENT|, a parent that is a file
+|ERR_NOTDIR|; a leaf on either side that |FsNameOk| refuses, or a directory
+moved beneath itself, gives |ERR_BADNAME|. Both parents need write and search
+permission. |FsRenamePathMode| with |$replace| nonzero serves the replacing
+call: it lets a regular file replace a regular file, in one NNFS transaction
+or one operation on a RAMFS mount.
+
+@<Procedures@>=
+def FsRenamePath($oldPath, $oldLen, $newPath, $newLen) -> $err:
+  $err = call FsRenamePathMode($oldPath, $oldLen, $newPath, $newLen, 0);
+  return $err;
+end
+
+def FsRenamePathMode($oldPath, $oldLen, $newPath, $newLen, $replace) -> $err:
+  register $tmp, $fsType, $oldRel, $oldRelLen, $newRel, $newRelLen;
+  register $oldLeafAddr, $oldLeafLen, $oldParent, $target;
+  register $newLeafAddr, $newLeafLen, $newParent, $existing;
+  register $oldMountIdx, $newMountIdx, $ancestor, $nameOut, $isDir;
+
+  @<Refuse a rename across mounts, and hand a RAMFS replace to RAMFS@>
+  @<Resolve the source name and its parent@>
+  @<Resolve the destination parent and check the name is free@>
+  @<Refuse to move a directory beneath itself@>
+  @<Add the new name, then remove the old, in one transaction@>
+
+  Self:
+  $err = 0;
+  return $err;
+  NoFile:
+  $err = -ERR_NOENT;
+  Out:
+  return $err;
+  IntoSelf:
+  $err = -ERR_BADNAME;
+  return $err;
+  Exdev:
+  $err = -ERR_XDEV;
+  return $err;
+end
+
+@<Refuse a rename across mounts, and hand a RAMFS replace to RAMFS@>=
+$tmp = call VfsResolveMount($oldPath, $oldLen);
+$oldMountIdx = [&VfsResolveMountIdx].o;
+$oldRel = [&VfsResolveRelAddr].o;
+$oldRelLen = [&VfsResolveRelLen].o;
+$fsType = call VfsResolveMount($newPath, $newLen);
+$newMountIdx = [&VfsResolveMountIdx].o;
+$tmp = $oldMountIdx cmp $newMountIdx;
+goto Exdev if $tmp is nonzero;
+goto OnDisk if $replace is zero;
+$tmp = $fsType cmp VFS_FS_NNFS;
+goto OnDisk if $tmp is zero;
+$tmp = $fsType cmp VFS_FS_RAMFS;
+$err = -ERR_INVAL;
+goto Out if $tmp is nonzero;
+$newRel = [&VfsResolveRelAddr].o;
+$newRelLen = [&VfsResolveRelLen].o;
+$err = call RamfsRenameReplace($oldMountIdx, $oldRel, $oldRelLen, $newRel, $newRelLen);
+return $err;
+
+OnDisk:
+
+@ The source is split and its parent resolved and checked as for a create, so
+that a leaf |FsNameOk| refuses answers |ERR_BADNAME|, and the leaf must name
+something. The destination is split, resolved and checked as for a create, and
+its leaf must be free.
+
+@<Resolve the source name and its parent@>=
+$oldParent = call FsParentOfLeaf($oldPath, $oldLen, -ERR_BADNAME);
+$err = $oldParent;
+goto Out if $oldParent is neg;
+$oldLeafAddr = [&FsSplitLeafAddr].o;
+$oldLeafLen = [&FsSplitLeafLen].o;
+
+$target = call FsDirLookupIn($oldParent, $oldLeafAddr, $oldLeafLen);
+$err = $target;
+goto Out if $target is neg;
+goto NoFile if $target is zero;
+
+@<Resolve the destination parent and check the name is free@>=
+$newParent = call FsParentOfLeaf($newPath, $newLen, -ERR_BADNAME);
+$err = $newParent;
+goto Out if $newParent is neg;
+$newLeafAddr = [&FsSplitLeafAddr].o;
+$newLeafLen = [&FsSplitLeafLen].o;
+
+# A name for the same inode is a no-op. Only the replacing call can
+# take an occupied destination, and only for two regular files.
+$existing = call FsDirLookupIn($newParent, $newLeafAddr, $newLeafLen);
+$err = $existing;
+goto Out if $existing is neg;
+goto DestFree if $existing is zero;
+$tmp = $existing cmp $target;
+goto Self if $tmp is zero;
+$err = -ERR_EXIST;
+goto Out if $replace is zero;
+$isDir = call FsIsDir($target);
+$tmp = call FsIsDir($existing);
+$isDir = $isDir | $tmp;
+$err = -ERR_IO;
+$tmp = [&BufCacheError].o;
+goto Out if $tmp is nonzero;
+$err = -ERR_ISDIR;
+goto Out if $isDir is nonzero;
+goto Relink;
+
+DestFree:
+
+@ A directory cannot move beneath itself. Renaming |/a| to |/a/b/c| would hang
+|a| under its own descendant and then detach it from the tree, leaving a loop
+that nothing reaches. So when the target is a directory, the rename climbs
+from the new parent towards the root with |FsFindParentInumAndName|, and
+meeting the target on the way refuses it before anything has changed. A file
+has no descendants and skips the climb.
+
+@<Refuse to move a directory beneath itself@>=
+$tmp = call FsIsDir($target);
+goto Relink if $tmp is zero;
+$ancestor = $newParent;
+$nameOut = &FsClimbNameAddr;
+
+Climb:
+$tmp = $ancestor cmp $target;
+goto IntoSelf if $tmp is zero;
+$tmp = $ancestor cmp FS_ROOT_INUM;
+goto Relink if $tmp is zero;
+$ancestor = call FsFindParentInumAndName($ancestor, $nameOut);
+goto Climb if $ancestor is nonzero;
+
+Relink:
+
+@ Both directory edits are one transaction. A crash between them would
+otherwise leave the inode under both names, and a failure of either edit
+abandons both: the add may have grown the new directory before it ran out of
+room. For a replacement the same transaction detaches the old destination and
+drops its link, so a description that has it open keeps it, as after an
+unlink.
+
+@<Add the new name, then remove the old, in one transaction@>=
+call NnfsTxnBegin();
+goto AddName if $existing is zero;
+$err = call FsDirDetachEntry($newParent, $newLeafAddr, $newLeafLen);
+goto Abort if $err is nonzero;
+call FsDropLink($existing);
+
+AddName:
+$err = call FsDirAddEntry($newParent, $newLeafAddr, $newLeafLen, $target);
+goto Abort if $err is nonzero;
+$err = call FsDirDetachEntry($oldParent, $oldLeafAddr, $oldLeafLen);
+goto Abort if $err is nonzero;
+$err = call NnfsTxnCommit();
+goto Committed if $err is zero;
+$err = -ERR_IO;
+Committed:
+return $err;
+
+Abort:
+call NnfsTxnAbort();
+return $err;
+
+@ |FsRemoveInParent| removes the name |$nameAddr| from the directory
+|$parent|. It drops one link of the file the name reaches, and when that
+was the last link it hands the file to |FsInodeDrop|, which frees it now or
+at the last close of a descriptor that still has it open. A directory is
+refused with |ERR_ISDIR| and left alone, since freeing it here would strand
+whatever it holds; directories go through |FsRemoveDirInParent|, which checks
+that they are empty. A missing name gives |ERR_NOENT|. The entry, the link
+count and any freeing are one transaction, opened before the lookup so that
+every refusal closes it the same way.
+
+@<Procedures@>=
+def FsRemoveInParent($parent, $nameAddr, $nameLen) -> $err:
+  register $inum, $tmp;
+
+  @<Find the name and detach its entry, refusing a directory@>
+  @<Drop one link, freeing the file with the last@>
+
+  NoFile:
+  $err = -ERR_NOENT;
+  goto Abort;
+  LookupFailed:
+  $err = $inum;
+  goto Abort;
+  IsDir:
+  $err = -ERR_ISDIR;
+  Abort:
+  call NnfsTxnAbort();
+  return $err;
+end
+
+@ |FsDirDetachEntry| finds the entry by name, so of two names for one file in
+the same directory it is the one asked for that goes, and it takes one off
+the parent's size.
+
+@<Find the name and detach its entry, refusing a directory@>=
+call NnfsTxnBegin();
+$inum = call FsDirLookupIn($parent, $nameAddr, $nameLen);
+goto NoFile if $inum is zero;
+goto LookupFailed if $inum is neg;
+
+$tmp = call FsIsDir($inum);
+goto IsDir if $tmp is nonzero;
+
+$tmp = call FsDirDetachEntry($parent, $nameAddr, $nameLen);
+
+@<Drop one link, freeing the file with the last@>=
+call FsDropLink($inum);
+$err = call NnfsTxnCommit();
+goto Committed if $err is zero;
+$err = -ERR_IO;
+Committed:
+return $err;
+
+@ |FsRemoveDirInParent| removes the directory named |$nameAddr| from
+|$parent|. A name that reaches a file gives |ERR_NOTDIR|, a directory
+that still holds an entry |ERR_NOTEMPTY|, and a missing name
+|ERR_NOENT|. A directory that is the working directory of a live process
+gives |ERR_BUSY|; a free slot or a zombie has no working directory. This keeps
+an inode from being reused under a process, including a child that inherited
+its parent's working directory. On success the parent's entry goes, the
+parent's size drops by one, and the directory is handed to |FsInodeDrop|, all
+in one transaction.
+
+@<Procedures@>=
+def FsRemoveDirInParent($parent, $nameAddr, $nameLen) -> $err:
+  register $child, $i, $addr, $entryInum, $childInodeAddr, $childBlock, $scanSlot, $tmp, $blockIdx;
+
+  @<Check that the child is an empty directory@>
+  @<Clear the child's entry in the parent@>
+  @<Drop the directory when it has no holder@>
+
+  Busy:
+  $err = -ERR_BUSY;
+  goto Abort;
+  NotDir:
+  $err = -ERR_NOTDIR;
+  goto Abort;
+  NotEmpty:
+  $err = -ERR_NOTEMPTY;
+  goto Abort;
+  NoFile:
+  $err = -ERR_NOENT;
+  goto Abort;
+  LookupFailed:
+  $err = $child;
+  Abort:
+  call NnfsTxnAbort();
+  return $err;
+end
+
+@ |ERR_NOTEMPTY| says the directory still holds entries.
+
+@<Constants@>=
+const ERR_NOTEMPTY = 7;     # the directory still holds entries
+
+@ The transaction opens before the lookup, so every refusal below abandons
+it the same way, and a failed lookup answers its own error.
+
+@<Check that the child is an empty directory@>=
+call NnfsTxnBegin();
+$child = call FsDirLookupIn($parent, $nameAddr, $nameLen);
+goto NoFile if $child is zero;
+goto LookupFailed if $child is neg;
+
+$tmp = call FsIsDir($child);
+goto NotDir if $tmp is zero;
+@<Refuse removal while a process works in the directory@>
+@<Check each directory block for a live entry@>
+
+@ A live process keeps its working directory even without an open
+descriptor, so the working directories are checked before the directory goes.
+A directory of NNFS lies on mount 0, so its tagged value is its inode number.
+
+@<Refuse removal while a process works in the directory@>=
+$tmp = call FsCwdInUse($child, 0);
+goto Busy if $tmp is nonzero;
+
+@ Every block of the child is scanned, and any entry with a nonzero inode
+number makes the directory nonempty.
+
+@<Check each directory block for a live entry@>=
+$blockIdx = 0;
+
+EmptyBlockLoop:
+$childBlock = call FsDirResolveBlock($child, $blockIdx, 0);
+goto Empty if $childBlock is zero;
+
+$scanSlot = call BufCacheGet($childBlock);
+$i = 0;
+
+EmptyScan:
+$tmp = $i cmp FS_DIR_ENTRIES_PER_BLOCK;
+goto EmptyNextBlock if $tmp is zero;
+$addr = call FsDirEntry($scanSlot, $i);
+$entryInum = [$addr].o;
+goto NotEmpty if $entryInum is nonzero;
+$i = $i + 1;
+goto EmptyScan;
+
+EmptyNextBlock:
+$blockIdx = $blockIdx + 1;
+goto EmptyBlockLoop;
+
+@ The name reached the child, so |FsDirDetachEntry| clears that entry and
+takes one off the parent's size.
+
+@<Clear the child's entry in the parent@>=
+Empty:
+$tmp = call FsDirDetachEntry($parent, $nameAddr, $nameLen);
+
+@ The child's one link is gone. |FsInodeDrop| frees the inode and its whole
+block tree, which is more than one block when the directory once held many
+entries. When a descriptor has the directory open, it leaves both to the
+last close.
+
+@<Drop the directory when it has no holder@>=
+$childInodeAddr = call NnfsInodeAddr($child);
+[$childInodeAddr + NNFS_INODE_NLINK_OFF].o = 0;
+call NnfsInodeMarkDirty($child);
+call FsInodeDrop($child);
+$err = call NnfsTxnCommit();
+goto Committed if $err is zero;
+$err = -ERR_IO;
+Committed:
+return $err;
+
+@ The path forms of unlink and rmdir split the path, resolve the parent as a
+directory, check write and search permission on it, and hand the leaf to
+|FsRemoveInParent| or |FsRemoveDirInParent|. An empty or over-long leaf, or a
+missing parent, gives |ERR_NOENT|; a parent that is a file |ERR_NOTDIR|; a
+refused permission |ERR_ACCES|. A directory a mount covers cannot be
+removed: |rmdir| of its name gives |ERR_BUSY|. An
+unlink on RAMFS goes to |RamfsRemove| with the whole remainder.
+
+@<Procedures@>=
+def FsRemovePath($pathAddr, $pathLen) -> $err:
+  register $tmp, $leafAddr, $leafLen, $parent;
+  register $fsType, $relAddr, $relLen;
+  $fsType = call VfsResolveMount($pathAddr, $pathLen);
+  $tmp = $fsType cmp VFS_FS_RAMFS;
+  goto Ramfs if $tmp is zero;
+
+  $parent = call FsParentOfLeaf($pathAddr, $pathLen, -ERR_NOENT);
+  $err = $parent;
+  goto Out if $parent is neg;
+  $leafAddr = [&FsSplitLeafAddr].o;
+  $leafLen = [&FsSplitLeafLen].o;
+  $err = call FsRemoveInParent($parent, $leafAddr, $leafLen);
+  Out:
+  return $err;
+
+  Ramfs:
+  $relAddr = [&VfsResolveRelAddr].o;
+  $relLen = [&VfsResolveRelLen].o;
+  $tmp = [&VfsResolveMountIdx].o;
+  $err = call RamfsRemove($tmp, $relAddr, $relLen);
+  return $err;
+end
+
+@<Procedures@>=
+def FsRemoveDirPath($pathAddr, $pathLen) -> $err:
+  register $tmp, $leafAddr, $leafLen, $parent;
+
+  $parent = call FsParentOfLeaf($pathAddr, $pathLen, -ERR_NOENT);
+  $err = $parent;
+  goto Done if $parent is neg;
+  $leafAddr = [&FsSplitLeafAddr].o;
+  $leafLen = [&FsSplitLeafLen].o;
+  $err = -ERR_BUSY;
+  $tmp = call VfsMountNamed($parent, $leafAddr, $leafLen);
+  goto Done if $tmp is nonzero;
+
+  $err = call FsRemoveDirInParent($parent, $leafAddr, $leafLen);
+  Done:
+  return $err;
+end
+
+@* Unveil.
+
+A process can promise to name only part of the tree from now on, and the
+kernel holds it to that on every call that takes a path. The promise is made
+with |unveil|@^unveil@>, one call per directory or file: each records a node
+of the tree and the access allowed under it. The first call of any kind makes
+the process {\it restricted\/}@^restricted process@>, and from then on it may
+name only what its entries cover, so a restricted process with no entries can
+name no path at all. A call with an empty path {\it
+seals\/}@^sealed unveil table@> the record, after which it cannot grow; a
+process whose first call seals sees nothing. A process that has never called
+|unveil| is not restricted.
+
+An entry names its node as the working directory does, by a tagged number: the
+mount index above |PCB_CWD_MOUNT_SHIFT| and the node within that filesystem
+below it. On NNFS the node is the inode number. RAMFS and DEVFS have no
+inodes. On both the top of the mount is node 0; below it a RAMFS file is its
+slot index plus one, so that no file is node 0, and a device is its descriptor
+kind, which is never 0. So |/tmp|, |/dev| and |/dev/console| are unveiled as
+an NNFS directory or file is. An entry for a last component that does not
+exist yet names its directory's node and holds the name as well, of at most
+|UNVEIL_NAME_MAX| bytes; the entry of a node that exists holds an empty name.
+
+The record is a side table beside the process table, one slice of
+|UNVEIL_TABLE_STRIDE| bytes per process: a count; a tetra for the restricted
+flag and one for the sealed flag; and up to |UNVEIL_MAX| entries, eight in
+all, each a tagged node, a mode, and a name ending in a NUL. The mode is a
+set of access bits, for reading, writing, creating and executing, which
+{\it The forced-trap handler\/} defines beside the pledge groups.
+
+@<Constants@>=
+const UNVEIL_MAX = 8;
+const UNVEIL_ENTRY_SIZE = 120;
+const UNVEIL_NAME_OFF = 16;          # the name and its NUL, 104 bytes
+const UNVEIL_NAME_MAX = 103;
+const UNVEIL_COUNT_OFF = 0;
+const UNVEIL_RESTRICTED_OFF = 8;
+const UNVEIL_LOCKED_OFF = 12;
+const UNVEIL_ENTRIES_OFF = 16;
+const UNVEIL_TABLE_STRIDE = 976;
+
+@<Kernel data@>=
+loc UnveilTableAddr;
+reserve UNVEIL_TABLE_STRIDE * MAX_PROCS;
+
+@ Process |$pid|'s slice lies |$pid| times |UNVEIL_TABLE_STRIDE| above
+|UnveilTableAddr|, and |FsUnveilSlice| answers its address. Entry |$i| of the
+slice at |$base| lies |UNVEIL_ENTRIES_OFF| plus |$i| times
+|UNVEIL_ENTRY_SIZE| above it, and |FsUnveilEntry| answers that address.
+
+@<Procedures@>=
+def FsUnveilSlice($pid) -> $base:
+  $base = $pid * UNVEIL_TABLE_STRIDE;
+  $base = $base + UnveilTableAddr;
+  return $base;
+end
+
+def FsUnveilEntry($base, $i) -> $entry:
+  $entry = $i * UNVEIL_ENTRY_SIZE;
+  $entry = $entry + UNVEIL_ENTRIES_OFF;
+  $entry = $entry + $base;
+  return $entry;
+end
+
+@ |FsUnveilStep| takes one step of a walk: from node |$cur| of the mount
+that the tag |$tag| names to the node that the |$compLen| bytes at
+|$compAddr| name in it, or $-1$ when they name nothing. On NNFS |$cur| must
+be a directory and the name is looked up in it. On RAMFS and DEVFS only the
+top has names below it: a RAMFS name is looked up among the files of the
+mount, and a DEVFS name among the devices.
+
+@<Procedures@>=
+def FsUnveilStep($tag, $cur, $compAddr, $compLen) -> $next:
+  register $tmp, $mount, $fsType;
+
+  $next = -1;
+  $mount = $tag >>u PCB_CWD_MOUNT_SHIFT;
+  $tmp = call VfsMountRow($mount);
+  $fsType = [$tmp + VFS_MOUNT_FSTYPE_OFF].o;
+  $tmp = $fsType cmp VFS_FS_NNFS;
+  goto Flat if $tmp is nonzero;
+  $tmp = call FsIsDir($cur);
+  goto Done if $tmp is zero;
+  $next = call FsDirLookupIn($cur, $compAddr, $compLen);
+  goto Done if $next is nonzero;
+  $next = -1;
+  goto Done;
+
+  Flat:
+  goto Done if $cur is nonzero;
+  $tmp = $fsType cmp VFS_FS_RAMFS;
+  goto Device if $tmp is nonzero;
+  $next = call RamfsFindSlot($mount, $compAddr, $compLen);
+  goto Done if $next is neg;
+  $next = $next + 1;
+  goto Done;
+
+  Device:
+  $next = call DevfsLookupKind($compAddr, $compLen);
+  Done:
+  return $next;
+end
+
+@ |FsUnveilNode| answers the tagged node a path names, or $-1$ when it names
+nothing. On NNFS the node comes from the path walk. On RAMFS and DEVFS an
+empty remainder is the top of the mount, and any other remainder is one step
+from it, so a remainder that still holds a separator names nothing.
+
+@<Procedures@>=
+def FsUnveilNode($pathAddr, $pathLen) -> $tagged:
+  register $fsType, $tag, $relAddr, $relLen, $node, $tmp;
+
+  $fsType = call VfsResolveMount($pathAddr, $pathLen);
+  $tag = [&VfsResolveMountIdx].o;
+  $tag = $tag << PCB_CWD_MOUNT_SHIFT;
+  $relAddr = [&VfsResolveRelAddr].o;
+  $relLen = [&VfsResolveRelLen].o;
+  $tmp = $fsType cmp VFS_FS_NNFS;
+  goto Flat if $tmp is nonzero;
+  $node = call FsLookupPath($pathAddr, $pathLen);
+  goto Miss if $node is neg;
+  goto Found;
+
+  Flat:
+  $node = 0;
+  goto Found if $relLen is zero;
+  $node = call FsUnveilStep($tag, $node, $relAddr, $relLen);
+  goto Miss if $node is neg;
+
+  Found:
+  $tagged = $tag | $node;
+  return $tagged;
+
+  Miss:
+  $tagged = -1;
+  return $tagged;
+end
+
+@ |FsUnveilApply| adds the path |$pathAddr| with mode |$mode| to the calling
+process's slice, or seals the slice when the path is empty. A sealed slice
+refuses every further call with |ERR_PERM|; any other call marks the process
+restricted first, whether or not it then succeeds. The path may name a node, or a last component
+that does not exist yet in a directory that does, so that a program can unveil
+a file it will create later; the entry then holds the directory's node and the
+name. A node or a name that already has an entry keeps it, with the new mode
+in place of the old, so a second call can narrow an entry as well as widen it.
+A path whose directory is missing fails with |ERR_NOENT| and one whose
+directory is a file with |ERR_NOTDIR|, a last
+component that |FsNameOk| refuses or that is longer than |UNVEIL_NAME_MAX|
+with |ERR_BADNAME|, and a full slice with |ERR_NOSPC|; success answers 0.
+Outside any process the call does nothing and answers 0.
+
+@<Procedures@>=
+def FsUnveilApply($pathAddr, $pathLen, $mode) -> $err:
+  register $pid, $base, $flag, $count, $node, $slotAddr, $addr, $tmp;
+  register $leafAddr, $leafLen, $parentLen, $fsType;
+
+  $pid = [&CurrentPid].o;
+  goto KernelOk if $pid is neg;
+
+  $base = call FsUnveilSlice($pid);
+
+  $addr = $base + UNVEIL_LOCKED_OFF;
+  $flag = [$addr].tu;
+  $err = -ERR_PERM;
+  goto Done if $flag is nonzero;
+
+  $flag = 1;
+  $addr = $base + UNVEIL_RESTRICTED_OFF;
+  [$addr].tu = $flag;
+  goto ApplyEntry if $pathLen is nonzero;
+  $addr = $base + UNVEIL_LOCKED_OFF;
+  [$addr].tu = $flag;
+  $err = 0;
+  return $err;
+
+  ApplyEntry:
+  $leafAddr = 0;
+  $leafLen = 0;
+  $node = call FsUnveilNode($pathAddr, $pathLen);
+  goto HaveNode if $node is nonneg;
+
+  @<Find the directory of a missing last component@>
+
+  HaveNode:
+  $slotAddr = call FsUnveilFindEntry($base, $node, $leafAddr, $leafLen);
+  goto SetMode if $slotAddr is nonzero;
+
+  @<Claim a free entry for the node and the name@>
+
+  SetMode:
+  $addr = $slotAddr + 8;
+  [$addr].o = $mode;
+  $err = 0;
+  return $err;
+
+  KernelOk:
+  $err = 0;
+  return $err;
+
+  Done:
+  return $err;
+end
+
+@ On NNFS the path splits at its last separator, as for a create, and the
+parent path must name a directory. On RAMFS and DEVFS the directory is the
+top of the mount, and the remainder is the name; one that holds a separator
+would name something below a file.
+
+@<Find the directory of a missing last component@>=
+  $fsType = call VfsResolveMount($pathAddr, $pathLen);
+  $tmp = $fsType cmp VFS_FS_NNFS;
+  goto FlatLeaf if $tmp is nonzero;
+  $leafLen = call FsSplitLeaf($pathAddr, $pathLen);
+  $parentLen = [&FsSplitParentLen].o;
+  $leafAddr = [&FsSplitLeafAddr].o;
+  $node = call FsLookupDirPath($pathAddr, $parentLen);
+  $err = $node;
+  goto Done if $node is neg;
+  goto CheckLeaf;
+
+  FlatLeaf:
+  $node = [&VfsResolveMountIdx].o;
+  $node = $node << PCB_CWD_MOUNT_SHIFT;
+  $leafAddr = [&VfsResolveRelAddr].o;
+  $leafLen = [&VfsResolveRelLen].o;
+  $err = call RamfsFlat($leafAddr, $leafLen);
+  goto Done if $err is nonzero;
+
+  CheckLeaf:
+  $err = call FsNameOk($leafAddr, $leafLen);
+  goto Done if $err is nonzero;
+  $err = -ERR_BADNAME;
+  $tmp = $leafLen cmp UNVEIL_NAME_MAX;
+  goto Done if $tmp is pos;
+
+@ A new entry takes the next free place, and its name field gets the name
+and a NUL, or the NUL alone for a node.
+
+@<Claim a free entry for the node and the name@>=
+  $addr = $base + UNVEIL_COUNT_OFF;
+  $count = [$addr].o;
+  $tmp = $count cmp UNVEIL_MAX;
+  $err = -ERR_NOSPC;
+  goto Done if $tmp is nonneg;
+
+  $slotAddr = call FsUnveilEntry($base, $count);
+  [$slotAddr].o = $node;
+  $count = $count + 1;
+  $addr = $base + UNVEIL_COUNT_OFF;
+  [$addr].o = $count;
+  $addr = $slotAddr + UNVEIL_NAME_OFF;
+  call FsCopyName($addr, $leafAddr, $leafLen);
+
+@ |FsUnveilFindEntry| answers the address of the entry in the slice at
+|$base| for the tagged node |$node| and, when |$nameLen| is not 0, the name
+of |$nameLen| bytes at |$nameAddr| in it; with |$nameLen| 0 it looks for the
+entry of the node itself, whose name is empty. It answers 0 when the slice
+has none. Only the entries the count covers are looked at, and |FsNameEq|
+reaches no cache, so a name that lies in a cache slot stays good.
+
+@<Procedures@>=
+def FsUnveilFindEntry($base, $node, $nameAddr, $nameLen) -> $entryAddr:
+  register $i, $count, $tmp, $name;
+
+  $count = [$base + UNVEIL_COUNT_OFF].o;
+  $i = 0;
+
+  Loop:
+  $tmp = $i cmp $count;
+  goto None if $tmp is nonneg;
+  $entryAddr = call FsUnveilEntry($base, $i);
+  $tmp = [$entryAddr].o;
+  $tmp = $tmp cmp $node;
+  goto Next if $tmp is nonzero;
+  $name = $entryAddr + UNVEIL_NAME_OFF;
+  goto NodeOnly if $nameLen is zero;
+  $tmp = call FsNameEq($nameAddr, $name, $nameLen);
+  goto Found if $tmp is nonzero;
+  goto Next;
+
+  NodeOnly:
+  $tmp = [$name].bu;
+  goto Found if $tmp is zero;
+
+  Next:
+  $i = $i + 1;
+  goto Loop;
+
+  None:
+  $entryAddr = 0;
+  Found:
+  return $entryAddr;
+end
+
+@ |FsUnveilEntryMode| answers the mode of the entry |FsUnveilFindEntry|
+finds, or $-1$ when there is none; a mode is never negative.
+
+@<Procedures@>=
+def FsUnveilEntryMode($base, $node, $nameAddr, $nameLen) -> $mode:
+  register $entryAddr;
+
+  $entryAddr = call FsUnveilFindEntry($base, $node, $nameAddr, $nameLen);
+  $mode = -1;
+  goto Done if $entryAddr is zero;
+  $mode = [$entryAddr + 8].o;
+  Done:
+  return $mode;
+end
+
+@ |FsUnveilCheck| decides whether the calling process may name a path with
+the access |$wantMode|, and answers 0, |ERR_NOENT| or |ERR_ACCES|. An
+{\it unveiled directory\/}@^unveiled directory@> grants access to everything
+under it, and when several entries cover a path the closest one decides: the
+entry of the deepest node on the way from the root to the node the path
+names. With |/| unveiled for reading and writing and |/etc| for reading
+only, a write to |/etc/motd| is refused and a write to |/home/notes| is
+allowed.
+
+A path that no entry covers answers |ERR_NOENT|, so that a path hidden by
+unveil looks the same as a path that does not exist, and a restricted process
+learns nothing of what lies outside its view. A path whose closest entry
+grants too little is visible, and answers |ERR_ACCES|. Search permission plays
+no part in the check.
+
+The check looks at where the path lies in the tree, not at how it is
+spelled. It walks down the remainder from the node the resolution stands on,
+which has taken every |..| already, and remembers the last entry it meets; a
+component that misses ends the walk, and the call itself then fails on that
+component. When the walk meets no entry, the closest one lies above the
+starting node, and the check climbs from there towards the root with the
+parent search, stopping at the first entry. So an entry for |/home| covers
+|open("notes")| from |/home/me| as it covers |open("/home/me/notes")|. The
+climb costs a parent search for each level, and only a path that starts below
+the root and meets no entry on its way down pays it. The top of RAMFS or DEVFS
+climbs through the directory the mount covers.
+
+@<Procedures@>=
+def FsUnveilCheck($pathAddr, $pathLen, $wantMode) -> $err:
+  register $pid, $base, $fsType, $tag, $cur, $first, $relAddr, $relLen;
+  register $idx, $start, $compLen, $dot, $addr, $tmp, $found;
+
+  @<Allow everything to a process that is not restricted@>
+
+  @<Walk down the path, keeping the last entry met@>
+
+  @<Climb towards the root when the walk met no entry@>
+
+  @<Decide by the closest entry's mode@>
+end
+
+@<Allow everything to a process that is not restricted@>=
+  $pid = [&CurrentPid].o;
+  goto Allow if $pid is neg;
+
+  $base = call FsUnveilSlice($pid);
+  $addr = $base + UNVEIL_RESTRICTED_OFF;
+  $tmp = [$addr].tu;
+  goto Allow if $tmp is zero;
+
+@ The starting node is looked at first, then each component of the
+remainder: first as a name in the node the walk stands on, which finds an
+entry made before the name existed, and then as the node it reaches. A
+component that names nothing ends the walk after the first look. A |.| is
+passed over; a |..| left in the remainder belongs to a path that fails on
+its own, and ends the walk.
+
+@<Walk down the path, keeping the last entry met@>=
+  $fsType = call VfsResolveMount($pathAddr, $pathLen);
+  $tag = [&VfsResolveMountIdx].o;
+  $tag = $tag << PCB_CWD_MOUNT_SHIFT;
+  $cur = [&VfsResolveRootHandle].o;
+  $relAddr = [&VfsResolveRelAddr].o;
+  $relLen = [&VfsResolveRelLen].o;
+  $first = $cur;
+
+  $tmp = $tag | $cur;
+  $found = call FsUnveilEntryMode($base, $tmp, 0, 0);
+  $idx = 0;
+@<Find the next component of the unveiled path@>
+@<Remember the most specific permission found so far@>
+
+@ The walk takes the remainder one component at a time.
+
+@<Find the next component of the unveiled path@>=
+  Comp:
+  $tmp = $idx cmp $relLen;
+  goto WalkDone if $tmp is nonneg;
+  $start = $idx;
+  $idx = call FsComponentEnd($relAddr, $relLen, $idx);
+
+@ A later match replaces an earlier one, so the entry kept at the end is the
+deepest on the way down.
+
+@<Remember the most specific permission found so far@>=
+  HaveComp:
+  $compLen = $idx - $start;
+  goto SkipSep if $compLen is zero;
+
+  $addr = $relAddr + $start;
+  $dot = call FsDotKind($addr, $compLen);
+  $tmp = $dot cmp FS_DOT_SELF;
+  goto SkipSep if $tmp is zero;
+  goto WalkDone if $dot is nonzero;
+  $tmp = $tag | $cur;
+  $tmp = call FsUnveilEntryMode($base, $tmp, $addr, $compLen);
+  goto Step if $tmp is neg;
+  $found = $tmp;
+
+  Step:
+  $cur = call FsUnveilStep($tag, $cur, $addr, $compLen);
+  goto WalkDone if $cur is neg;
+  $tmp = $tag | $cur;
+  $tmp = call FsUnveilEntryMode($base, $tmp, 0, 0);
+  goto SkipSep if $tmp is neg;
+  $found = $tmp;
+
+  SkipSep:
+  $tmp = $idx cmp $relLen;
+  goto WalkDone if $tmp is nonneg;
+  $idx = $idx + 1;
+  goto Comp;
+
+  WalkDone:
+
+@ The climb starts from the node the resolution stood on. Each step finds
+the next directory up and the name it holds the child by, and looks for an
+entry of that name before one of the directory, until the root has been
+looked at. Above the top of RAMFS or DEVFS lie the mount's parent and the
+name in its row; on NNFS the parent search gives both, and the name lies in
+a cache slot, which the entry search does not disturb. A failed search ends
+the climb as a miss.
+
+@<Climb towards the root when the walk met no entry@>=
+  goto Decide if $found is nonneg;
+  $cur = $first;
+  goto Climb if $tag is zero;
+  $tmp = $tag >>u PCB_CWD_MOUNT_SHIFT;
+  $tmp = call VfsMountRow($tmp);
+  $cur = [$tmp + VFS_MOUNT_PARENT_OFF].o;
+  $compLen = [$tmp + VFS_MOUNT_NAMELEN_OFF].o;
+  $addr = $tmp + VFS_MOUNT_NAME_OFF;
+  goto HaveName;
+
+  Climb:
+  $tmp = $cur cmp FS_ROOT_INUM;
+  goto Decide if $tmp is zero;
+  $addr = &FsClimbNameAddr;
+  $cur = call FsFindParentInumAndName($cur, $addr);
+  goto Decide if $cur is zero;
+  $addr = [&FsClimbNameAddr].o;
+  $compLen = call FsNameLen($addr);
+
+  HaveName:
+  $found = call FsUnveilEntryMode($base, $cur, $addr, $compLen);
+  goto Decide if $found is nonneg;
+  $found = call FsUnveilEntryMode($base, $cur, 0, 0);
+  goto Climb if $found is neg;
+
+@ The closest entry allows the call when its mode has every bit wanted.
+
+@<Decide by the closest entry's mode@>=
+  Decide:
+  $err = -ERR_NOENT;
+  goto Done if $found is neg;
+  $tmp = $found & $wantMode;
+  $tmp = $tmp cmp $wantMode;
+  $err = -ERR_ACCES;
+  goto Done if $tmp is nonzero;
+
+  Allow:
+  $err = 0;
+  Done:
+  return $err;
+
+@ An entry names its node by the mount's index, and |umount| frees that
+index for a later mount to take. So |FsUnveilForgetMount| takes out of every
+slice the entries that name a node of mount |$idx|, before its row is freed:
+the entries that stay slide down over the ones taken out, in their order, and
+the count shrinks. Taking an entry out only narrows what a process may name,
+so a sealed slice loses its entries too, and a restricted process stays
+restricted. A later mount on the same row starts with no entry naming it.
+
+@<Procedures@>=
+def FsUnveilForgetMount($idx):
+  register $pid, $base, $count, $i, $kept, $src, $dst, $tmp;
+
+  $pid = 0;
+  Proc:
+  $tmp = $pid cmp MAX_PROCS;
+  goto Done if $tmp is nonneg;
+  $base = call FsUnveilSlice($pid);
+  $count = [$base + UNVEIL_COUNT_OFF].o;
+  $i = 0;
+  $kept = 0;
+
+  Entry:
+  $tmp = $i cmp $count;
+  goto Store if $tmp is nonneg;
+  $src = call FsUnveilEntry($base, $i);
+  $tmp = [$src].o;
+  $tmp = $tmp >>u PCB_CWD_MOUNT_SHIFT;
+  $tmp = $tmp cmp $idx;
+  goto Skip if $tmp is zero;
+  $dst = call FsUnveilEntry($base, $kept);
+  call MemCopyOctas($dst, $src, UNVEIL_ENTRY_SIZE);
+  $kept = $kept + 1;
+  Skip:
+  $i = $i + 1;
+  goto Entry;
+
+  Store:
+  [$base + UNVEIL_COUNT_OFF].o = $kept;
+  $pid = $pid + 1;
+  goto Proc;
+
+  Done:
+  return;
+end
+
+@ A child inherits its parent's whole slice at |fork|, octa by octa, and so
+starts under exactly its parent's restrictions, as it does with the pledge
+mask. Unlike the descriptor table copied at the same moment, the slice names
+nothing shared, so no count goes up.
+
+@<Procedures@>=
+def FsCloneUnveilTable($child, $parent):
+  register $src, $dst;
+
+  $src = call FsUnveilSlice($parent);
+  $dst = call FsUnveilSlice($child);
+  call MemCopyOctas($dst, $src, UNVEIL_TABLE_STRIDE);
+  return;
+end
+
+@ Three calls take a bare name, not a path, and work in the root directory
+alone. |FsLookup| looks the name up there. |FsCreate| makes an empty file of
+that name. It fails with |ERR_BADNAME| for a name |FsNameOk| refuses, and
+with |ERR_ACCES| without write and search permission on the root; otherwise
+it leaves the rest to |FsMakeNode|, and answers 0 or what |FsMakeNode| failed
+with. |FsRemove| needs the same permission and is |FsRemoveInParent| on the
+root.
+
+@<Procedures@>=
+def FsLookup($nameAddr, $nameLen) -> $inum:
+  $inum = call FsDirLookupIn(FS_ROOT_INUM, $nameAddr, $nameLen);
+  return $inum;
+end
+
+@<Procedures@>=
+def FsCreate($nameAddr, $nameLen) -> $err:
+  register $tmp;
+
+  $err = call FsNameOk($nameAddr, $nameLen);
+  goto Done if $err is nonzero;
+
+  $err = -ERR_ACCES;
+  $tmp = call NnfsInodeAddr(FS_ROOT_INUM);
+  $tmp = call FsCheckPerm($tmp, FS_PERM_WX);
+  goto Done if $tmp is nonzero;
+
+  $err = call FsMakeNode(FS_ROOT_INUM, $nameAddr, $nameLen, FS_MODE_FILE);
+  goto Done if $err is neg;
+  $err = 0;
+  Done:
+  return $err;
+end
+
+@<Procedures@>=
+def FsRemove($nameAddr, $nameLen) -> $err:
+  register $tmp;
+
+  $err = -ERR_ACCES;
+  $tmp = call NnfsInodeAddr(FS_ROOT_INUM);
+  $tmp = call FsCheckPerm($tmp, FS_PERM_WX);
+  goto Done if $tmp is nonzero;
+  $err = call FsRemoveInParent(FS_ROOT_INUM, $nameAddr, $nameLen);
+  Done:
+  return $err;
+end
+
+@ |FsReadDir| reads the root directory's entry at index |$idx|, counting
+from 0 across its blocks, fifteen to a block: the block is the index divided
+by |FS_DIR_ENTRIES_PER_BLOCK|, and the slot is the remainder, which the
+division leaves in |$rR|. It stores the entry's inode number at
+|$bufAddr| and returns it, and copies the name after it, at
+|FS_DIR_ENTRY_NAME_OFF| as in the entry itself, through its NUL; the copy
+stops after |FS_NAME_MAX| bytes and the NUL, so the buffer needs at most
+|FS_DIR_ENTRY_SIZE| bytes. A free slot returns 0, and so does an index past the
+last block or below zero, which stores nothing. A caller lists the directory
+by asking for $0, 1, 2, \ldots$ in turn and skipping the zeros.
+
+@<Procedures@>=
+def FsReadDir($idx, $bufAddr) -> $inum:
+  register $dirBlock, $buf, $src, $dst, $len, $tmp, $blockIdx, $slotIdx;
+
+  goto Empty if $idx is neg;
+
+  $blockIdx = $idx / FS_DIR_ENTRIES_PER_BLOCK;
+  $slotIdx = $rR;
+
+  $dirBlock = call FsDirResolveBlock(FS_ROOT_INUM, $blockIdx, 0);
+  goto Empty if $dirBlock is zero;
+
+  $buf = call BufCacheGet($dirBlock);
+  $src = call FsDirEntry($buf, $slotIdx);
+  $inum = [$src].o;
+
+  [$bufAddr].o = $inum;
+  $src = $src + FS_DIR_ENTRY_NAME_OFF;
+  $len = call FsNameLen($src);
+  $dst = $bufAddr + FS_DIR_ENTRY_NAME_OFF;
+  call FsCopyName($dst, $src, $len);
+  return $inum;
+
+  Empty:
+  $inum = 0;
+  return $inum;
+end

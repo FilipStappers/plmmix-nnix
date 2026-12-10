@@ -1,0 +1,131 @@
+@* rsgrow: a recursion that grows the register stack.
+
+|rsgrow| computes $\sum_{k=1}^n k$ by recursion, deeply enough that the
+register stack must grow.
+A process starts with one page of register stack, which ends at
+|#2000000000006000|. As the recursion deepens, |PUSHJ| spills registers
+upward through that page, and the first spill past its end faults; the
+kernel maps a fresh page there and lets the spill run again, as {\it Step
+one: growing the user register stack\/} describes. The program never learns
+that anything happened.
+
+|Sum(n)| is |n + Sum(n-1)|, and |Sum(0)| is 0, so |Sum(n)| is $n(n+1)/2$;
+|Sum(300)| is 45150. Each frame keeps several locals alive across its
+recursive call, so the register ring fills and spills within a few hundred
+levels, well past the first page. Every frame checks its locals after the
+call returns, so a register lost on its way out to memory and back is caught
+where it happens. The deepest frame makes a system call, whose entry saves
+the whole register ring at rS. The program runs |Sum| for every fourth depth
+from 300 to 412, a little more than one page's worth of frames, so several of
+those saves start close enough to the end of the highest mapped page to need
+the next one.
+
+After the last recursion unwinds, the program writes |Y| and exits with
+status |EXIT_OK|, 42, if the sums and locals still agree with their expected
+values. It writes |N| at the first mismatch. Status 42 identifies completion
+because executing the zero word at address~0 produces a simulator |Halt|
+with status~0.
+
+Every constant is an immediate, so the image is one page of code with no
+global registers, like |hello|'s.
+
+@<Program@>=
+@<Declare rsgrow constants@>
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+@<Define rsgrow procedures@>
+
+@<Declare rsgrow constants@>=
+const SYS_HALT   = 0;
+const SYS_WRITE  = 1;
+const SYS_EXIT   = 16;
+const SYS_GETPID = 17;
+const RECUR_N    = 300;
+const RECUR_TOP  = 412;
+const RECUR_STEP = 4;
+const EXPECT_SUM = 45150;
+const EXIT_OK    = 42;
+const BAD_SUM    = 1000;
+const MARK_OK    = #59;
+const MARK_BAD   = #4E;
+
+@ |Sum| sets |$a| to |$e| to |$n+1| through |$n+5| before the recursive
+call and reads them after it, so the compiler must keep all five alive
+across the call. After the call each must still hold its value; if one does
+not, the frame returns |BAD_SUM|, and the total can no longer match.
+Otherwise the result is |$n + Sum($n-1)|. The base case asks for its pid, a
+system call that does nothing but enter and leave the kernel.
+
+@<Define rsgrow procedures@>=
+def Sum($n) -> $r:
+  register $a, $b, $c, $d, $e, $rec;
+  $r = 0;
+  goto Base if $n is zero;
+  $a = $n + 1;
+  $b = $n + 2;
+  $c = $n + 3;
+  $d = $n + 4;
+  $e = $n + 5;
+  $rec = $n - 1;
+  $rec = call Sum($rec);
+  $r = $n + $rec;
+  $rec = $n + 1;
+  $rec = $rec cmp $a;
+  goto Bad if $rec is nonzero;
+  $rec = $n + 2;
+  $rec = $rec cmp $b;
+  goto Bad if $rec is nonzero;
+  $rec = $n + 3;
+  $rec = $rec cmp $c;
+  goto Bad if $rec is nonzero;
+  $rec = $n + 4;
+  $rec = $rec cmp $d;
+  goto Bad if $rec is nonzero;
+  $rec = $n + 5;
+  $rec = $rec cmp $e;
+  goto Bad if $rec is nonzero;
+  return $r;
+  Bad:
+  $r = BAD_SUM;
+  return $r;
+  Base:
+  trap 1, 0, SYS_GETPID;
+  return $r;
+end
+
+@ |ProgramMain| runs |Sum| for each depth in turn and compares each result
+with the closed form, which from depth $n$ to depth $n+4$ grows by
+$(n+1)+(n+2)+(n+3)+(n+4)=4n+10$. Each outcome writes its marker and exits
+with its status.
+
+@<Define rsgrow procedures@>=
+def ProgramMain():
+  register $n, $sum, $want, $status;
+  $n = RECUR_N;
+  $want = EXPECT_SUM;
+  Next:
+  $sum = call Sum($n);
+  $status = $sum cmp $want;
+  goto Bad if $status is nonzero;
+  $status = $n << 2;
+  $want = $want + $status;
+  $want = $want + 10;
+  $n = $n + RECUR_STEP;
+  $status = $n cmp RECUR_TOP;
+  goto Next if $status is nonpos;
+
+  $255 = MARK_OK;
+  trap 1, 0, SYS_WRITE;
+  $255 = EXIT_OK;
+  trap 1, 0, SYS_EXIT;
+  return;
+
+  Bad:
+  $255 = MARK_BAD;
+  trap 1, 0, SYS_WRITE;
+  $255 = 1;
+  trap 1, 0, SYS_EXIT;
+  return;
+end

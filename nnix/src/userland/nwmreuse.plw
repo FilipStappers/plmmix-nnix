@@ -1,0 +1,103 @@
+@* nwmreuse — a client that destroys its window and creates another.
+
+The |nwm-recreate| smoke's client. It creates a 16x16 window, paints it solid
+|0xE0|, destroys it and creates a 16x16 window again without painting. The
+server hands the second window the slot the first one freed, and the second
+must show an empty window, not the first one's picture.
+
+@<Program@>=
+@<Declare nwmreuse constants@>
+data $DataBase:
+  @<Reserve nwmreuse static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-mem.plw";
+include "lib/stdlib-socket.plw";
+include "nwm-protocol.plw";
+@<Define nwmreuse procedures@>
+
+@<Declare nwmreuse constants@>=
+const SYS_HALT = 0;
+const NR_WIN_W = 16;
+const NR_WIN_H = 16;
+const NR_PATTERN_BYTES = NR_WIN_W * NR_WIN_H;
+const NR_PATTERN_COLOR = #E0;
+const NR_BLIT_MSG_LEN = 32 + NR_PATTERN_BYTES;
+# Local mirror of NWM_HEADER_BYTES, as nwmclient keeps one.
+const NR_HDR_BUF_BYTES = 24;
+
+@<Reserve nwmreuse static data@>=
+greg $NrHdrBuf[NR_HDR_BUF_BYTES];
+greg $NrCreatePayload[16];
+greg $NrBlitHdr[32];
+greg $NrPatternBuf[NR_PATTERN_BYTES];
+
+@ One message header: operation, window and payload length.
+
+@<Define nwmreuse procedures@>=
+def NrSendHeader($fd, $op, $winId, $len):
+  register $tmp;
+  [$NrHdrBuf + NWM_HDR_OP_OFF].o = $op;
+  [$NrHdrBuf + NWM_HDR_WINID_OFF].o = $winId;
+  [$NrHdrBuf + NWM_HDR_LEN_OFF].o = $len;
+  call NwmWriteFull($fd, $NrHdrBuf, NWM_HEADER_BYTES);
+  return;
+end
+
+@ @<Define nwmreuse procedures@>=
+def NrCreate($fd):
+  register $tmp;
+  call NrSendHeader($fd, WIN_CREATE, 0, 16);
+  $tmp = NR_WIN_W;
+  [$NrCreatePayload + 0].o = $tmp;
+  $tmp = NR_WIN_H;
+  [$NrCreatePayload + 8].o = $tmp;
+  call NwmWriteFull($fd, $NrCreatePayload, 16);
+  return;
+end
+
+@ The only window is always id 1, as the first create on a fresh server.
+
+@<Define nwmreuse procedures@>=
+def ProgramMain():
+  register $fd, $i, $tmp, $addr;
+
+  $i = 0;
+  FillLoop:
+  $tmp = $i cmp NR_PATTERN_BYTES;
+  goto Filled if $tmp is nonneg;
+  $addr = $NrPatternBuf + $i;
+  $tmp = NR_PATTERN_COLOR;
+  [$addr].bu = $tmp;
+  $i = $i + 1;
+  goto FillLoop;
+  Filled:
+
+  $fd = call StdlibSocket_Socket();
+  $tmp = call StdlibSocket_Connect($fd, NWM_PORT);
+
+  call NrCreate($fd);
+
+  call NrSendHeader($fd, WIN_BLIT, 1, NR_BLIT_MSG_LEN);
+  $tmp = 0;
+  [$NrBlitHdr + 0].o = $tmp;
+  [$NrBlitHdr + 8].o = $tmp;
+  $tmp = NR_WIN_W;
+  [$NrBlitHdr + 16].o = $tmp;
+  $tmp = NR_WIN_H;
+  [$NrBlitHdr + 24].o = $tmp;
+  call NwmWriteFull($fd, $NrBlitHdr, 32);
+  call NwmWriteFull($fd, $NrPatternBuf, NR_PATTERN_BYTES);
+
+  call NrSendHeader($fd, WIN_DESTROY, 1, 0);
+  call NrCreate($fd);
+
+  call StdlibFile_Close($fd);
+  call StdlibCore_Exit(0);
+  return;
+end

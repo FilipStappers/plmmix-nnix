@@ -1,0 +1,137 @@
+@* nwmfrag — a client that writes as slowly as it can.
+
+The |nwm-fragment| smoke's client. It writes every protocol byte in a call of its
+own and gives up the processor after each, so that |nwm| sees every message
+arrive in pieces, headers included. It creates a window, sends an op nobody
+knows with a payload, sets titles of 9, 10 and 100 bytes, blits a solid 16x16
+pattern, starts one more header, and closes in the middle of it. If |nwm| lost
+its place anywhere along the way the pattern does not reach the screen.
+
+@<Program@>=
+@<Declare nwmfrag constants@>
+data $DataBase:
+  @<Reserve nwmfrag static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-proc.plw";
+include "lib/stdlib-socket.plw";
+include "nwm-protocol.plw";
+@<Define nwmfrag procedures@>
+
+@ The one buffer holds a whole frame, header first.
+
+@<Declare nwmfrag constants@>=
+const SYS_HALT = 0;
+const NF_WIN_SIZE = 16;
+const NF_PIXELS = NF_WIN_SIZE * NF_WIN_SIZE;
+const NF_COLOR = #E0;
+const NF_LETTER = #41;
+const NF_UNKNOWN_OP = 99;
+const NF_UNKNOWN_LEN = 40;
+const NF_PARTIAL_HEADER = 10;
+const NF_BUF_BYTES = 512;
+const NF_PAYLOAD = 24;
+
+@<Reserve nwmfrag static data@>=
+greg $NfBuf[NF_BUF_BYTES];
+
+@ One byte per write, and a yield after each.
+
+@<Define nwmfrag procedures@>=
+def NfSendSlow($fd, $ssN):
+  register $i, $tmp, $addr;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $ssN;
+  goto Done if $tmp is nonneg;
+  $addr = $NfBuf + $i;
+  call StdlibFile_Write($fd, $addr, 1);
+  call StdlibProc_SchedYield();
+  $i = $i + 1;
+  goto Loop;
+  Done:
+  return;
+end
+
+@ |NfFrame| fills in the header for a payload already in place and sends the
+lot. |NfFill| sets a run of the payload to one byte value.
+
+@<Define nwmfrag procedures@>=
+def NfFrame($fd, $op, $win, $len):
+  register $total;
+  [$NfBuf + NWM_HDR_OP_OFF].o = $op;
+  [$NfBuf + NWM_HDR_WINID_OFF].o = $win;
+  [$NfBuf + NWM_HDR_LEN_OFF].o = $len;
+  $total = $len + NWM_HEADER_BYTES;
+  call NfSendSlow($fd, $total);
+  return;
+end
+
+def NfFill($off, $flN, $val):
+  register $i, $tmp, $addr;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $flN;
+  goto Done if $tmp is nonneg;
+  $addr = $NfBuf + $off;
+  $addr = $addr + $i;
+  [$addr].bu = $val;
+  $i = $i + 1;
+  goto Loop;
+  Done:
+  return;
+end
+
+@ A title of |$len| copies of one letter.
+
+@<Define nwmfrag procedures@>=
+def NfTitle($fd, $len):
+  register $total;
+  [$NfBuf + NF_PAYLOAD].o = $len;
+  call NfFill(32, $len, NF_LETTER);
+  $total = $len + 8;
+  call NfFrame($fd, WIN_TITLE, 1, $total);
+  return;
+end
+
+@ @<Define nwmfrag procedures@>=
+def ProgramMain():
+  register $fd, $tmp;
+
+  $fd = call StdlibSocket_Socket();
+  $tmp = call StdlibSocket_Connect($fd, NWM_PORT);
+
+  $tmp = NF_WIN_SIZE;
+  [$NfBuf + NF_PAYLOAD].o = $tmp;
+  [$NfBuf + 32].o = $tmp;
+  call NfFrame($fd, WIN_CREATE, 0, 16);
+
+  call NfFill(NF_PAYLOAD, NF_UNKNOWN_LEN, WIN_DESTROY);
+  call NfFrame($fd, NF_UNKNOWN_OP, 1, NF_UNKNOWN_LEN);
+
+  call NfTitle($fd, 9);
+  call NfTitle($fd, 10);
+  call NfTitle($fd, 100);
+
+  $tmp = 0;
+  [$NfBuf + NF_PAYLOAD].o = $tmp;
+  [$NfBuf + 32].o = $tmp;
+  $tmp = NF_WIN_SIZE;
+  [$NfBuf + 40].o = $tmp;
+  [$NfBuf + 48].o = $tmp;
+  call NfFill(56, NF_PIXELS, NF_COLOR);
+  $tmp = NF_PIXELS;
+  $tmp = $tmp + 32;
+  call NfFrame($fd, WIN_BLIT, 1, $tmp);
+
+  call NfSendSlow($fd, NF_PARTIAL_HEADER);
+
+  call StdlibFile_Close($fd);
+  call StdlibCore_Exit(0);
+  return;
+end

@@ -1,0 +1,83 @@
+@* pollcons — a lone poll that waits for the console.
+
+The |poll-console| smoke's program. It is the only process, and it polls its
+standard input, the console, with a negative timeout before any input has
+arrived. Nothing else is running or asleep, so only the console's interrupt
+can wake it. The line arrives a few ticks later; the poll must answer 1 with
+|POLLIN|, and the read that follows must find the line's first byte (a short
+count is not an error). The program prints a
+line saying that all of that held, or naming the first check that did not, as
+the digit in the line it prints.
+
+@<Program@>=
+@<Declare pollcons constants@>
+data $DataBase:
+  @<Reserve pollcons static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, PC_SIM_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+@<Define pollcons procedures@>
+
+@ The fixture's line is |"hi"| and a newline.
+
+@<Declare pollcons constants@>=
+const PC_SIM_HALT   = 0;
+const SYS_POLL      = 50;
+const POLLIN        = 1;
+const PC_LINE_LEN   = 3;
+
+@<Reserve pollcons static data@>=
+octa PcSet 0, POLLIN, 0;
+octa PcBuf 0;
+byte PcOk "console ok", 10, 0;
+byte PcBad "console ?", 10, 0;
+
+@ |poll| gets a procedure of its own, as in |polltest|.
+
+@<Define pollcons procedures@>=
+def PcPoll($set, $timeout) -> $ready:
+  $ready = syscall SYS_POLL($set, 1, $timeout);
+  return $ready;
+end
+
+@ The set names descriptor 0, the console.
+
+@<Define pollcons procedures@>=
+def ProgramMain():
+  register $step, $n, $tmp;
+
+  $step = 1;
+  $n = call PcPoll(&PcSet, -1);
+  $tmp = $n cmp 1;
+  goto Bad if $tmp is nonzero;
+  $step = 2;
+  $tmp = &PcSet;
+  $tmp = [$tmp + 16].o;
+  $tmp = $tmp cmp POLLIN;
+  goto Bad if $tmp is nonzero;
+
+  $step = 3;
+  $n = call StdlibFile_Read(0, &PcBuf, PC_LINE_LEN);
+  goto Bad if $n is nonpos;
+  $step = 4;
+  $tmp = [&PcBuf].bu;
+  $tmp = $tmp cmp 'h';
+  goto Bad if $tmp is nonzero;
+
+  call StdlibCore_Puts(&PcOk, len PcOk);
+  call StdlibCore_Exit(0);
+  return;
+
+  Bad:
+  $step = $step + '0';
+  $tmp = &PcBad;
+  [$tmp + 8].bu = $step;
+  call StdlibCore_Puts(&PcBad, len PcBad);
+  $step = $step - '0';
+  call StdlibCore_Exit($step);
+  return;
+end

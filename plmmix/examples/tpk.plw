@@ -1,0 +1,742 @@
+@* The TPK Algorithm in PL/MMIX.
+
+The TPK algorithm (Trabb Pardo--Knuth, 1977) is a small benchmark program
+designed to exercise a language's essential features: input, output, arrays,
+functions, and floating-point arithmetic.  It reads $N=11$ values
+$t_0,\ldots,t_{10}$, then for each index $i$ from 10 down to 0 computes
+\[
+  y = \sqrt{|t_i|} + 5t_i^3
+\]
+and prints either ``$i$~TOO LARGE'' if $y>400$, or ``$i$~$y$'' with $y$
+formatted to 16 significant digits.  Any input is accepted: values too
+large for a double become infinite, and an infinite or undefined $y$ is
+printed as \texttt{inf} or \texttt{nan}.
+
+This PL/MMIX implementation handles two non-trivial helper procedures
+explicitly: decimal floating-point input is parsed by \texttt{ReadNumber},
+and the result is formatted by \texttt{FormatLine}; the main loop simply
+calls them.  Supporting data is interleaved with the code in each section
+rather than gathered in one place, keeping each datum close to the code
+that uses it.
+
+@* Program structure.
+
+The MMIX convention places the data segment at address \texttt{\#2000000000000000}
+and the code segment at \texttt{\#100}.  All data declarations accumulate in
+@<Data segment@>, which therefore appears first in the assembled file.
+
+In the code segment the two helper procedures reside after the \verb|HALT|
+instruction.  The main body executes first and falls into \verb|HALT|; the
+helpers are reached only via \verb|PUSHJ|, which can reach addresses both
+before and after the call site (within $\pm256$\,KB, that is $\pm64$\,K
+instructions),
+so placing helpers after \verb|HALT| is entirely valid.  This keeps the
+main body as a single unbroken sequence of instructions with no helper
+code interspersed.
+
+Register \verb|$255| is MMIX's conventional trap I/O channel: \verb|FGETS|
+deposits its result count there, and \verb|FPUTS| reads the string address
+from it.  The alias \verb|$out| is used throughout so call sites remain
+readable.
+
+@<Program@>=
+data $DataBase:
+@<Data segment@>
+end
+register $out = $255;
+main:
+  @<Read input values@>
+  @<Process in reverse@>
+  trap 0, HALT, 0;
+end
+@<Input helpers@>
+@<Output helper@>
+
+@* Reading the inputs.
+
+The input loop calls \texttt{ReadNumber} $N$ times, storing each result into
+successive octabytes of \texttt{InputArray}.  Register \verb|$addr| walks the
+array; \verb|$count| counts down so the loop needs no separate index.
+
+@<Data segment@>=
+const N = 11;                           # number of input values
+octa InputArray 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0;
+@<TooLarge data@>
+greg $count = 0;
+greg $addr = 0;
+greg $t = 0;
+
+@<Read input values@>=
+$addr = &InputArray;
+$count = N;
+while likely $count != 0:
+  $t = call ReadNumber();
+  [$addr].o = $t;
+  $addr = $addr + 8;
+  $count = $count - 1;
+end
+
+@* Computing and printing in reverse.
+
+After the read pass \verb|$addr| points one element past the array, so the
+reverse walk steps it back by one octabyte first.
+
+The absolute value of $t$ is obtained by clearing the IEEE~754 sign bit
+(\verb|andnh= #8000|) before passing the value to \verb|sqrt.|.
+The cubic term is computed as $t\cdot t\cdot t\cdot 5$, accumulating into the
+same register without a temporary.
+
+The loop's three work registers are \verb|$i| (current index), \verb|$u|
+(absolute value of~$t$, computed in-place before the square root), and
+\verb|$y| (accumulated result).  Of the five floating-point constants,
+\verb|$five_f| and \verb|$threshold_f| are specific to this algorithm;
+\verb|$zero_f|, \verb|$one_f|, and \verb|$ten_f| are used mainly by the
+helper procedures and are declared here because all global registers share
+a single GREG pool.  All five are given literal float initialisers:
+PL/MMIX folds each to its IEEE~754 bit pattern at compile time, so no
+runtime \texttt{FLOT} instruction is needed.
+
+@<Data segment@>=
+greg $i = 0;
+greg $u = 0;
+greg $y = 0;
+greg $five_f = 5.0;
+greg $threshold_f = 400.0;
+greg $zero_f = 0.0;
+greg $one_f = 1.0;
+greg $ten_f = 10.0;
+
+@<Process in reverse@>=
+$addr = $addr - 8;
+$i = N - 1;
+$count = N;
+
+while likely $count != 0:
+  $t = [$addr].o;
+
+  $u = $t;
+  $u andnh= #8000;             # |t|: clear sign bit
+  $u = sqrt. $u;
+
+  $y = $t *. $t;
+  $y = $y *. $t;               # t^3
+  $y = $y *. $five_f;          # 5t^3
+  $y = $u +. $y;               # sqrt(|t|) + 5t^3
+
+  $out = call FormatLine($i, $y);
+  trap 0, FPUTS, STDOUT;
+
+  $addr = $addr - 8;
+  $i = $i - 1;
+  $count = $count - 1;
+end
+
+@* The floating-point input parser.
+
+\texttt{ReadNumber} reads one line from standard input via \verb|FGETS| and
+parses the first decimal floating-point token on that line.  It recognises
+an optional sign, an integer part, an optional fractional part, and an
+optional decimal exponent (\texttt{e} or \texttt{E}).  Before reading the
+number, any leading bytes with value at most 32 are skipped---this covers
+spaces, tabs, carriage returns, and newlines alike.
+
+The value is assembled as an integer significand times a power of ten.
+The digits of the integer and fractional parts go into one integer,
+\verb|$rd_mant|, and \verb|$rd_dexp| counts the decimal exponent this
+implies: it goes down by one for each fractional digit taken.  The
+significand keeps at most 18 digits, so it never overflows 64 bits
+(the limit $10^{17}$ is tested before each multiplication by 10); a
+further integer digit only raises \verb|$rd_dexp|, and a further fractional
+digit is ignored.  The explicit exponent is added to \verb|$rd_dexp|, its
+digits stop counting once it exceeds 16383, where every nonzero value has
+long since become 0 or infinite.  Finally the significand is converted to
+float and multiplied or divided once by $10^{\vert \mathtt{dexp}\vert}$, which is
+built by repeated multiplication by 10.0 (exactly, up to $10^{22}$).
+A zero significand stays zero whatever the exponent.  Since
+$10^{\vert \mathtt{dexp}\vert}$ itself must be finite, a value whose power of ten
+lies below $10^{-308}$ is read as 0, even where the significand would
+bring it back into the range of doubles.
+
+The five mutable parser state registers are globals; they are reset at the
+top of every call.  The line buffer \verb|$InputBuf| holds up to 126
+characters plus a null terminator (\verb|FGETS| is given the size 127 and
+stores at most 126 bytes of a line); \verb|$line_ptr| advances byte by byte
+through the buffer after each \verb|FGETS|.  A line of 126 bytes or more
+before its newline is read only as far as the buffer goes: the rest of the
+line is read into a second buffer and thrown away, so that it is not taken
+for the next value.
+
+@<Data segment@>=
+greg $line_ptr = 0;
+greg $InputBuf[128];
+greg $ReadArgs;
+octa ReadArgsData 0, 127;
+greg $SkipBuf[128];
+greg $SkipArgs;
+octa SkipArgsData 0, 127;
+greg $rd_sign = 0;
+greg $rd_mant = 0;
+greg $rd_dexp = 0;
+greg $rd_exp_sign = 0;
+greg $rd_exp_val = 0;
+greg $mant_limit = 100000000000000000;   # 10^17: the significand takes no more digits
+
+@<Input helpers@>=
+@<Read one floating-point value procedure@>
+
+@<Read one floating-point value procedure@>=
+def ReadNumber() -> $result:
+  register $c = $0;
+  register $tmp, $value_f, $scale_f;
+
+  [$ReadArgs].o = $InputBuf;
+  $out = $ReadArgs;
+  trap 0, FGETS, STDIN;
+  goto EndRead if unlikely $out is nonpos;
+  $line_ptr = $InputBuf;
+
+  @<Skip the rest of a long line@>
+
+  $rd_sign = 0;
+  $rd_mant = 0;
+  $rd_dexp = 0;
+  $rd_exp_sign = 0;
+  $rd_exp_val = 0;
+
+  SkipSpace:
+  $c = [$line_ptr].bu;
+  goto EndRead if unlikely $c is zero;
+  $line_ptr = $line_ptr + 1;
+  $tmp = $c cmpu ' ';
+  goto SkipSpace if $tmp is nonpos;
+
+  $tmp = $c cmpu '-';
+  goto CheckPlus if likely $tmp is nonzero;
+  $rd_sign = 1;
+  $c = [$line_ptr].bu;
+  $line_ptr = $line_ptr + 1;
+  goto IntegerDigits;
+
+  CheckPlus:
+  $tmp = $c cmpu '+';
+  goto IntegerDigits if likely $tmp is nonzero;
+  $c = [$line_ptr].bu;
+  $line_ptr = $line_ptr + 1;
+
+  IntegerDigits:
+  $tmp = $c cmpu '0';
+  goto AfterInteger if unlikely $tmp is neg;
+  $tmp = $c cmpu '9';
+  goto AfterInteger if unlikely $tmp is pos;
+  $tmp = $rd_mant cmpu $mant_limit;
+  goto DropIntegerDigit if unlikely $tmp is nonneg;
+  $rd_mant = $rd_mant * 10;
+  $tmp = $c - '0';
+  $rd_mant = $rd_mant + $tmp;
+  goto NextIntegerDigit;
+
+  DropIntegerDigit:
+  $rd_dexp = $rd_dexp + 1;              # only the digit's place counts
+
+  NextIntegerDigit:
+  $c = [$line_ptr].bu;
+  $line_ptr = $line_ptr + 1;
+  goto IntegerDigits;
+
+  AfterInteger:
+  $tmp = $c cmpu '.';
+  goto AfterFraction if $tmp is nonzero;
+  $c = [$line_ptr].bu;
+  $line_ptr = $line_ptr + 1;
+
+  FractionDigits:
+  $tmp = $c cmpu '0';
+  goto AfterFraction if unlikely $tmp is neg;
+  $tmp = $c cmpu '9';
+  goto AfterFraction if unlikely $tmp is pos;
+  $tmp = $rd_mant cmpu $mant_limit;
+  goto NextFractionDigit if unlikely $tmp is nonneg;   # beyond 18 digits: ignored
+  $rd_mant = $rd_mant * 10;
+  $tmp = $c - '0';
+  $rd_mant = $rd_mant + $tmp;
+  $rd_dexp = $rd_dexp - 1;
+
+  NextFractionDigit:
+  $c = [$line_ptr].bu;
+  $line_ptr = $line_ptr + 1;
+  goto FractionDigits;
+
+  AfterFraction:
+  $tmp = $c cmpu 'E';
+  goto HaveExponent if $tmp is zero;
+  $tmp = $c cmpu 'e';
+  goto HaveExponent if $tmp is zero;
+  goto BuildValue;
+
+  HaveExponent:
+  $c = [$line_ptr].bu;
+  $line_ptr = $line_ptr + 1;
+  $tmp = $c cmpu '-';
+  goto CheckExponentPlus if $tmp is nonzero;
+  $rd_exp_sign = 1;
+  $c = [$line_ptr].bu;
+  $line_ptr = $line_ptr + 1;
+  goto ExponentDigits;
+
+  CheckExponentPlus:
+  $tmp = $c cmpu '+';
+  goto ExponentDigits if $tmp is nonzero;
+  $c = [$line_ptr].bu;
+  $line_ptr = $line_ptr + 1;
+
+  ExponentDigits:
+  $tmp = $c cmpu '0';
+  goto BuildValue if unlikely $tmp is neg;
+  $tmp = $c cmpu '9';
+  goto BuildValue if unlikely $tmp is pos;
+  $tmp = $rd_exp_val >>u 14;
+  goto NextExponentDigit if $tmp is nonzero;   # beyond 16383: no longer counted
+  $rd_exp_val = $rd_exp_val * 10;
+  $tmp = $c - '0';
+  $rd_exp_val = $rd_exp_val + $tmp;
+
+  NextExponentDigit:
+  $c = [$line_ptr].bu;
+  $line_ptr = $line_ptr + 1;
+  goto ExponentDigits;
+
+  BuildValue:
+  goto AddExponent if $rd_exp_sign is zero;
+  $rd_dexp = $rd_dexp - $rd_exp_val;
+  goto HaveExponent10;
+
+  AddExponent:
+  $rd_dexp = $rd_dexp + $rd_exp_val;
+
+  HaveExponent10:
+  $value_f = flot. $rd_mant;            # exact or nearly: rd_mant < 10^18
+  goto ApplySign if $rd_mant is zero;
+  goto ApplySign if $rd_dexp is zero;
+  $scale_f = $one_f;
+  $tmp = $rd_dexp;
+  goto PowerOfTen if $tmp is pos;
+  $tmp = - $rd_dexp;
+
+  PowerOfTen:                           # scale_f = 10^|dexp|
+  $scale_f = $scale_f *. $ten_f;
+  $tmp = $tmp - 1;
+  goto PowerOfTen if likely $tmp is nonzero;
+  goto ScaleDown if $rd_dexp is neg;
+  $value_f = $value_f *. $scale_f;
+  goto ApplySign;
+
+  ScaleDown:
+  $value_f = $value_f /. $scale_f;
+
+  ApplySign:
+  goto ReturnValue if $rd_sign is zero;
+  $value_f = $zero_f -. $value_f;
+
+  ReturnValue:
+  return $value_f;
+
+  EndRead:
+  return $zero_f;
+end
+
+@ A line is longer than the buffer when \verb|FGETS| returned 126 bytes and
+the last of them is not a newline.  The rest of such a line is read, a buffer
+at a time, into \verb|$SkipBuf| until a record ends with a newline or is
+shorter than 126 bytes (the end of the input); a record of exactly 126 bytes
+ending in a newline is a whole line and needs no skipping.
+
+@<Skip the rest of a long line@>=
+  $tmp = $out - 126;
+  goto LineDone if $tmp is nonzero;
+  $tmp = $InputBuf[125].bu;
+  $tmp = $tmp - 10;
+  goto LineDone if $tmp is zero;
+
+  SkipRest:
+  [$SkipArgs].o = $SkipBuf;
+  $out = $SkipArgs;
+  trap 0, FGETS, STDIN;
+  goto LineDone if unlikely $out is nonpos;
+  $tmp = $out - 126;
+  goto LineDone if $tmp is nonzero;
+  $tmp = $SkipBuf[125].bu;
+  $tmp = $tmp - 10;
+  goto SkipRest if $tmp is nonzero;
+
+  LineDone:
+
+@* The output formatter.
+
+\texttt{FormatLine} builds a complete output line in \texttt{OutBuf} and
+returns its address for \verb|FPUTS|.  Two cases:
+
+\begin{itemize}
+\item If $y>400$, write the index digits and a space, then copy
+      \texttt{TooLarge} (``\texttt{TOO LARGE\textbackslash n}'') byte by byte.
+\item Otherwise, write the index, a space, an optional minus sign, and $y$
+      in the style of C's \texttt{\%.16g}: 16 significant digits, trailing
+      zeros dropped, fixed notation when the decimal exponent lies in
+      $[-4,\,15]$, scientific notation (\texttt{e+18}, \texttt{e-06}) otherwise.
+      An infinite $y$ is written \texttt{inf}, an undefined one \texttt{nan},
+      after a minus sign if the sign bit is set.
+\end{itemize}
+
+The digits are not always those of \texttt{printf}: the value is scaled
+into $[1,10)$ by repeated multiplication or division by 10.0, and each
+step may round, so the last digit or two can differ: for $t=10^{-6}$,
+$y=0.001+5\cdot10^{-18}$ prints as \texttt{0.001000000000000006} where
+\texttt{printf} gives \texttt{0.001}.
+
+\medskip
+\textbf{Buffer layout.}
+\texttt{OutBuf} is 96 bytes wide and is used in two zones during formatting.
+The \emph{output zone} (bytes 0--\texttt{DIGIT\_START}$-1$) accumulates the
+characters that will eventually be printed: index, sign, digits, decimal
+point, and exponent suffix.  The \emph{scratch zone}
+(bytes \texttt{DIGIT\_START}--\texttt{DIGIT\_LAST}) is a fixed 16-byte area
+where the mantissa digits are written right-to-left during extraction, before
+being copied forward into the output zone.  The two zones never overlap
+because the output prefix is at most a few characters wide.
+
+\medskip
+\textbf{Normalisation.}
+An infinite or undefined value (all exponent bits set) is written as
+\texttt{inf} or \texttt{nan} at once: dividing infinity by 10 would never
+bring it below 10.  Any other value is scaled by repeated division or
+multiplication by 10.0 until it lies in $[1,10)$, tracking the decimal
+exponent \verb|$exp10|.
+The normalised value is then multiplied by $10^{15}$ (\texttt{NUM\_DIGITS}$-1$
+steps, since the value already provides the leading digit) and rounded to the
+nearest integer to obtain a 16-digit integer mantissa.  If rounding pushes the
+mantissa to $10^{16}$ (\texttt{MANT\_OVERFLOW}), it is reset to $10^{15}$
+(\texttt{MANT\_UNIT}) and \verb|$exp10| is incremented.
+
+\medskip
+\textbf{Notation choice.}  After the mantissa digits are extracted and
+trailing zeros and a possible trailing decimal point are trimmed,
+\texttt{FinishNumericLine} appends an exponent suffix when
+$\mathtt{exp10}<-4$ or $\mathtt{exp10}\ge16$; otherwise the number already
+appears in fixed form.
+
+\medskip
+\textbf{Control flow.}
+After extracting the 16 mantissa digits into the scratch zone,
+\texttt{FormatLine} branches on \verb|$exp10| to one of three formatting
+paths: \texttt{FixedIntegerPart} (when $0\le\mathtt{exp10}\le15$),
+\texttt{FixedLeadingZero} (when $-4\le\mathtt{exp10}<0$), and
+\texttt{ScientificForm} (when $\mathtt{exp10}<-4$ or $\mathtt{exp10}\ge16$).
+All three copy digits from the scratch zone into the output zone and then
+merge at \texttt{TrimDecimal}, which strips trailing zeros and a possible
+lone decimal point.  Control then falls to \texttt{FinishNumericLine}, which
+appends the exponent suffix if required, and finally to \texttt{DoneLine},
+which appends the newline and null terminator.
+
+\medskip
+\textbf{The \texttt{TooLarge} string.}
+The error message belongs logically with the output formatter, so its
+definition appears here.  Its physical position in the assembled data
+segment is controlled by the chunk reference in section~3: immediately
+after \texttt{InputArray}, it fills the gap needed to align the first
+\verb|greg| that follows.
+
+@<TooLarge data@>=
+byte TooLarge "TOO LARGE\n", 0;
+reserve 5;   # InputArray: 11*8 = 88 bytes; TooLarge string: 11 bytes; total 99; +5 = 104 = 8*13
+
+@<Data segment@>=
+greg $OutBuf[96];
+
+@<Output helper@>=
+def FormatLine($index, $value) -> $line:
+  # OutBuf layout (see section 6 prose):
+  #   output zone:  bytes 0 .. DIGIT_START-1
+  #   scratch zone: bytes DIGIT_START .. DIGIT_LAST  (16 digits, right-to-left)
+  const DIGIT_START    = 32;
+  const DIGIT_LAST     = 47;
+  const DIGIT_STOP     = 48;
+  const NUM_DIGITS     = 16;
+  const MANT_OVERFLOW  = 10000000000000000;   # 10^16: rounding carried into next power
+  const MANT_UNIT      = 1000000000000000;    # 10^15: reset value on overflow
+  register $pos, $tmp, $src, $ch, $abs_f, $norm_f, $scaled_f, $cmp_f, $mant;
+  register $exp10, $digits_left, $exp_abs, $trim_pos, $digit_ptr, $digit;
+  register $copy_idx, $zeros;
+
+  $pos = 0;
+
+  $tmp = $index - 10;
+  goto OneDigitIndex if likely $tmp is neg;
+  $OutBuf[$pos].bu = '1';
+  $pos = $pos + 1;
+  $index = $tmp;
+
+  OneDigitIndex:
+  $digit = $index + '0';
+  $OutBuf[$pos].bu = $digit;
+  $pos = $pos + 1;
+  $OutBuf[$pos].bu = ' ';
+  $pos = $pos + 1;
+
+  goto FormatNumeric if likely $value <=. $threshold_f;   # NaN too (unordered)
+
+  $src = &TooLarge;
+  CopyTooLarge:
+  $ch = [$src].bu;
+  $OutBuf[$pos].bu = $ch;
+  $src = $src + 1;
+  $pos = $pos + 1;
+  goto CopyTooLarge if likely $ch is nonzero;
+  return $OutBuf;
+
+  FormatNumeric:
+  $cmp_f = $value -. $zero_f;
+  goto MakeAbsolute if likely $cmp_f is nonneg;
+  $OutBuf[$pos].bu = '-';
+  $pos = $pos + 1;
+
+  MakeAbsolute:
+  $abs_f = $value;
+  $abs_f andnh= #8000;
+  goto FormatNonzero if likely $abs_f is nonzero;
+  $OutBuf[$pos].bu = '0';
+  $pos = $pos + 1;
+  goto DoneLine;
+
+  FormatNonzero:
+  $tmp = $abs_f >>u 52;
+  $tmp = $tmp - #7FF;
+  goto FormatFinite if likely $tmp is nonzero;
+  $tmp = $abs_f <<u 12;                 # fraction bits: zero for infinity
+  goto FormatNaN if $tmp is nonzero;
+  $OutBuf[$pos].bu = 'i';
+  $pos = $pos + 1;
+  $OutBuf[$pos].bu = 'n';
+  $pos = $pos + 1;
+  $OutBuf[$pos].bu = 'f';
+  $pos = $pos + 1;
+  goto DoneLine;
+
+  FormatNaN:
+  $OutBuf[$pos].bu = 'n';
+  $pos = $pos + 1;
+  $OutBuf[$pos].bu = 'a';
+  $pos = $pos + 1;
+  $OutBuf[$pos].bu = 'n';
+  $pos = $pos + 1;
+  goto DoneLine;
+
+  FormatFinite:
+  $norm_f = $abs_f;
+  $exp10 = 0;
+
+  NormalizeHigh:
+  $cmp_f = $norm_f -. $ten_f;
+  goto NormalizeLow if $cmp_f is neg;
+  $norm_f = $norm_f /. $ten_f;
+  $exp10 = $exp10 + 1;
+  goto NormalizeHigh;
+
+  NormalizeLow:
+  $cmp_f = $norm_f -. $one_f;
+  goto BuildMantissa if $cmp_f is nonneg;
+  $norm_f = $norm_f *. $ten_f;
+  $exp10 = $exp10 - 1;
+  goto NormalizeLow;
+
+  BuildMantissa:
+  $scaled_f = $norm_f;
+  $digits_left = NUM_DIGITS - 1;        # norm_f in [1,10) already gives the leading digit
+
+  ScaleLoop:
+  goto RoundMantissa if unlikely $digits_left is zero;
+  $scaled_f = $scaled_f *. $ten_f;
+  $digits_left = $digits_left - 1;
+  goto ScaleLoop;
+
+  RoundMantissa:
+  $mant = fix.[nearest] $scaled_f;
+  $tmp = $mant - MANT_OVERFLOW;
+  goto MantissaReady if $tmp is nonzero;
+  $mant = MANT_UNIT;
+  $exp10 = $exp10 + 1;
+
+  MantissaReady:
+  $digit_ptr = DIGIT_LAST;
+  $digits_left = NUM_DIGITS;
+
+  MantissaDigits:
+  $tmp = $mant / 10;
+  $digit = $rR;
+  $digit = $digit + '0';
+  $OutBuf[$digit_ptr].bu = $digit;
+  $digit_ptr = $digit_ptr - 1;
+  $mant = $tmp;
+  $digits_left = $digits_left - 1;
+  goto MantissaDigits if likely $digits_left is nonzero;
+
+  $tmp = $exp10 + 4;
+  goto ScientificForm if $tmp is neg;
+  $tmp = $exp10 - 16;
+  goto ScientificForm if $tmp is nonneg;
+
+  goto FixedLeadingZero if $exp10 is neg;
+
+  FixedIntegerPart:
+  $copy_idx = DIGIT_START;
+  $digits_left = $exp10 + 1;
+
+  CopyIntegerDigits:
+  $digit = $OutBuf[$copy_idx].bu;
+  $OutBuf[$pos].bu = $digit;
+  $pos = $pos + 1;
+  $copy_idx = $copy_idx + 1;
+  $digits_left = $digits_left - 1;
+  goto CopyIntegerDigits if likely $digits_left is nonzero;
+  $tmp = $exp10 - 15;
+  goto FinishNumericLine if $tmp is zero;
+  $OutBuf[$pos].bu = '.';
+  $pos = $pos + 1;
+
+  CopyFixedFraction:
+  $tmp = $copy_idx - DIGIT_STOP;
+  goto TrimDecimal if unlikely $tmp is zero;
+  $digit = $OutBuf[$copy_idx].bu;
+  $OutBuf[$pos].bu = $digit;
+  $pos = $pos + 1;
+  $copy_idx = $copy_idx + 1;
+  goto CopyFixedFraction;
+
+  FixedLeadingZero:
+  $OutBuf[$pos].bu = '0';
+  $pos = $pos + 1;
+  $OutBuf[$pos].bu = '.';
+  $pos = $pos + 1;
+  $zeros = - $exp10;
+  $zeros = $zeros - 1;
+
+  CopyFixedZeros:
+  goto CopyAllDigits if $zeros is zero;
+  $OutBuf[$pos].bu = '0';
+  $pos = $pos + 1;
+  $zeros = $zeros - 1;
+  goto CopyFixedZeros;
+
+  CopyAllDigits:
+  $copy_idx = DIGIT_START;
+
+  CopyAllDigitsLoop:
+  $tmp = $copy_idx - DIGIT_STOP;
+  goto TrimDecimal if unlikely $tmp is zero;
+  $digit = $OutBuf[$copy_idx].bu;
+  $OutBuf[$pos].bu = $digit;
+  $pos = $pos + 1;
+  $copy_idx = $copy_idx + 1;
+  goto CopyAllDigitsLoop;
+
+  ScientificForm:
+  $digit = $OutBuf[DIGIT_START].bu;
+  $OutBuf[$pos].bu = $digit;
+  $pos = $pos + 1;
+  $OutBuf[$pos].bu = '.';
+  $pos = $pos + 1;
+  $copy_idx = DIGIT_START + 1;
+
+  CopyScientificDigits:
+  $tmp = $copy_idx - DIGIT_STOP;
+  goto TrimDecimal if unlikely $tmp is zero;
+  $digit = $OutBuf[$copy_idx].bu;
+  $OutBuf[$pos].bu = $digit;
+  $pos = $pos + 1;
+  $copy_idx = $copy_idx + 1;
+  goto CopyScientificDigits;
+
+  TrimDecimal:
+  $trim_pos = $pos - 1;
+
+  TrimTrailingZeros:
+  $digit = $OutBuf[$trim_pos].bu;
+  $tmp = $digit - '0';
+  goto TrimPoint if $tmp is nonzero;
+  $pos = $pos - 1;
+  $trim_pos = $trim_pos - 1;
+  goto TrimTrailingZeros;
+
+  TrimPoint:
+  $digit = $OutBuf[$trim_pos].bu;
+  $tmp = $digit - '.';
+  goto FinishNumericLine if $tmp is nonzero;
+  $pos = $pos - 1;
+
+  FinishNumericLine:
+  $tmp = $exp10 + 4;
+  goto WriteExponent if $tmp is neg;    # exp10 < -4
+  $tmp = $exp10 - 16;
+  goto DoneLine if $tmp is neg;         # -4 <= exp10 < 16: fixed form
+
+  WriteExponent:
+  $OutBuf[$pos].bu = 'e';
+  $pos = $pos + 1;
+  goto PositiveExponent if $exp10 is nonneg;
+  $OutBuf[$pos].bu = '-';
+  $pos = $pos + 1;
+  $exp_abs = - $exp10;
+  goto WriteExponentDigits;
+
+  PositiveExponent:
+  $OutBuf[$pos].bu = '+';
+  $pos = $pos + 1;
+  $exp_abs = $exp10;
+
+  WriteExponentDigits:
+  $tmp = $exp_abs / 100;
+  goto ExponentTens if likely $tmp is zero;
+  $digit = $tmp + '0';
+  $OutBuf[$pos].bu = $digit;
+  $pos = $pos + 1;
+  $exp_abs = $rR;
+
+  ExponentTens:
+  $tmp = $exp_abs / 10;
+  $digit = $tmp + '0';
+  $OutBuf[$pos].bu = $digit;
+  $pos = $pos + 1;
+  $digit = $rR;
+  $digit = $digit + '0';
+  $OutBuf[$pos].bu = $digit;
+  $pos = $pos + 1;
+
+  DoneLine:
+  $OutBuf[$pos].bu = '\n';
+  $pos = $pos + 1;
+  $OutBuf[$pos].bu = '\0';
+  return $OutBuf;
+end
+
+@* Build and weave.
+
+The tools are MMIX programs run by the \texttt{mmix} simulator.  Each reads
+its source on standard input (the simulator's \texttt{-f} option), takes
+the source's name as its argument, and writes its result to standard
+output.  To build this program and run it on a file \texttt{values.txt}
+holding the eleven inputs, one per line:
+
+\begin{verbatim}
+$ mmix -ftpk.plw plmmix-tangle.o tpk.plw > tpk.plm
+$ mmix -ftpk.plm plmmix-compiler.o tpk.plm > tpk.mms
+$ mmixal -b 200 -o tpk.mmo tpk.mms
+$ mmix -fvalues.txt tpk.mmo
+\end{verbatim}
+
+The \texttt{-b 200} option lets \texttt{mmixal} read lines longer than
+its default 72 bytes.  To create a typeset version with cross-references
+(run \texttt{pdflatex} twice so that they are resolved):
+
+\begin{verbatim}
+$ mmix -ftpk.plw plmmix-weave.o tpk.plw > tpk.tex
+$ pdflatex tpk.tex
+$ pdflatex tpk.tex
+\end{verbatim}

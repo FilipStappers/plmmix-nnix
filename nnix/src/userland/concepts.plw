@@ -1,0 +1,18 @@
+@* What a userland tool is, in NNIX.
+
+A {\it tool\/} is a program of its own. It has its own entry point, compiles
+to its own executable image in the NNIXMO01 format of {\it Exec loader\/},
+and ends with |exit|. Tools usually call the kernel through the standard
+library. |sync| and |pwd| issue their main calls with PL/MMIX's |syscall|
+statement. Every program has a small |main| that calls |ProgramMain|,
+which does the work and exits. A simulator |Halt| trap after the call stops
+the machine should |ProgramMain| ever return. Most tools report a failure
+by printing |!| and exiting with status~1.
+
+@ The programs come simplest first. |hello| prints a line. |init|, the first
+process, becomes the shell by |exec|. The shell reads command lines and runs
+the programs they name, with pipes, redirection and background jobs. Then come
+the commands, from |echo|, which reads its arguments, to the tools that read
+and change files and directories. The programs that draw on the framebuffer
+belong to the last Part of the book, since none of them makes sense apart from
+the protocol they share; the line editor |edit| comes there too.

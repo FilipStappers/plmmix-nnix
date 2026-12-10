@@ -1,0 +1,400 @@
+@* Debugging aids.
+
+A fault in a kernel seldom shows itself where it begins. A wrong value is
+written in one place, read in another, and does its damage in a third, and by
+the time the machine stops only the last of these is in view. So the kernel
+keeps a record of events as they happen, the {\it trace log\/}@^trace log@>.
+It is a table in kernel data, and any procedure adds an entry to it with
+|DebugTrace|. An entry is a pair of octas: a {\it tag\/} that names the place,
+and a value seen there. After a run the table is read from outside the
+machine, entry by entry. It shows not only what a value finally was but the
+order in which values were seen. Beside it the {\it console log\/} keeps a
+copy of every byte the kernel prints. Both are part of every build. A debug
+build adds two {\it tripwires\/}, which catch kernel data that has been
+overwritten and a trap that keeps coming back.
+
+@ The log lies at |DebugTraceLogAddr| and holds 256 entries of 16 bytes
+each, 4~KB in all. Entry~$i$ lies $16i$ bytes into the log, the tag first
+and the value at offset~8. Just past the log, |DebugTraceCountAddr| holds the
+number of entries written so far, which is also the index of the next.
+
+Once the log holds 256 entries, further calls do nothing, so a run keeps its
+first 256 events rather than its last. The first wrong value of a run usually
+comes long before its consequences, and a log that wrapped round would
+overwrite it with them.
+
+@<Constants@>=
+const DEBUG_TRACE_CAPACITY = 256;          # entries the log holds
+const DEBUG_TRACE_LOG_SIZE = 4096;         # DEBUG_TRACE_CAPACITY entries of 16 bytes
+
+@ The log is a bare reservation, and the count starts at zero in the loaded
+image, so boot does nothing for it.
+
+@<Kernel data@>=
+loc DebugTraceLogAddr;
+reserve DEBUG_TRACE_LOG_SIZE;
+loc DebugTraceCountAddr;
+octa DebugTraceCount 0;
+@<Smoke hook: copies of the trace log's first entries@>
+
+@ |DebugTrace| appends one entry, or does nothing when the log is full. The
+kernel runs one thread of control, so no second caller can come between the
+load of the count and the store of the new one. |DebugTrace| calls nothing,
+and costs its caller one call and a handful of loads and stores.
+
+@<Procedures@>=
+def DebugTrace($tag, $val):
+  register $addr, $count, $cap, $tmp, $base;
+
+  $addr = DebugTraceCountAddr;
+  $count = [$addr].o;
+  $cap = DEBUG_TRACE_CAPACITY;
+  $tmp = $count cmp $cap;
+  goto Full if $tmp is nonneg;
+
+  $tmp = $count << 4;
+  $base = DebugTraceLogAddr;
+  $base = $base + $tmp;
+  [$base].o = $tag;
+  [$base + 8].o = $val;
+
+  $addr = DebugTraceCountAddr;
+  $count = $count + 1;
+  [$addr].o = $count;
+
+  Full:
+  return;
+end
+
+@ A tag is any octa, but each place that traces has a constant of its own
+in the range |#D000| to |#DFFF|, so that a dumped log reads by itself instead
+of as a column of numbers. The second hex digit names the subsystem: exec
+|#D2xx|, the system calls |#DAxx| and the tripwires |#DDxx|. Each exec leaves
+one entry, the new program's entry point under |DEBUG_TAG_EXEC_ENTRY| or the
+negative answer of a failure under |DEBUG_TAG_EXEC_FAIL|.
+
+@<Constants@>=
+const DEBUG_TAG_EXEC_ENTRY    = #D201;
+const DEBUG_TAG_EXEC_FAIL     = #D202;
+
+@ Two tags trace the system calls that return a single value through
+|ProcessReturnScalar|, in {\it Returning to a process\/}. Before it does
+anything else, that procedure offers the log two entries. Under
+|DEBUG_TAG_SYS_NR| goes the call's number, which the trap dispatch leaves in
+|SyscallNumber|. Under |DEBUG_TAG_SYS_RET| goes the value about to be
+delivered to the caller. A dumped log then reads as a list of the form ``call
+$n$ returned $v$'', in order, and a wrong answer can be told apart from a
+right answer delivered wrongly. Three calls leave no pair when they
+succeed. An exit never returns. An exec goes straight to the trap exit. A
+fork hands both processes to the scheduler, which resumes each from its saved
+trap frame.
+
+@<Constants@>=
+const DEBUG_TAG_SYS_NR        = #DAF0;
+const DEBUG_TAG_SYS_RET       = #DAF1;
+
+@ Everything the kernel prints, its own messages and the output of every user
+process alike, leaves through |ConsoleWriteByte| ({\it The console\/}), and
+that procedure hands each byte to |DebugConsoleCapture| as well. The {\it
+console log\/}@^console log@> keeps the copy. A run whose console output goes
+nowhere, as when the simulator discards it, still leaves its text behind in
+memory, and the text can be read back after the run.
+
+@ The console log lies at |DebugConsoleLogAddr| and has 4096 slots of one
+octa each, 32~KB in all. The count of bytes captured sits just past it, at
+|DebugConsoleCountAddr|. Each slot holds one byte in a whole octa, so that the
+slots are read in the same way as the trace log's. Like the trace log, it
+keeps the first 4096 bytes of a run.
+
+@<Constants@>=
+const DEBUG_CONSOLE_CAPACITY  = 4096;
+const DEBUG_CONSOLE_LOG_SIZE = 32768;      # DEBUG_CONSOLE_CAPACITY octabytes
+
+@ The log is a bare reservation and its count starts at zero.
+
+@<Kernel data@>=
+loc DebugConsoleLogAddr;
+reserve DEBUG_CONSOLE_LOG_SIZE;
+loc DebugConsoleCountAddr;
+octa DebugConsoleCount 0;
+
+@ |DebugConsoleCapture| works as |DebugTrace| does, with one octa to an entry
+that holds the low byte of |$byte|. It too does nothing when the log is full,
+and calls nothing.
+
+@<Procedures@>=
+def DebugConsoleCapture($byte):
+  register $addr, $count, $cap, $tmp, $base, $val;
+
+  $addr = DebugConsoleCountAddr;
+  $count = [$addr].o;
+  $cap = DEBUG_CONSOLE_CAPACITY;
+  $tmp = $count cmp $cap;
+  goto Full if $tmp is nonneg;
+
+  $tmp = $count << 3;
+  $base = DebugConsoleLogAddr;
+  $base = $base + $tmp;
+  $val = $byte & #FF;
+  [$base].o = $val;
+
+  $addr = DebugConsoleCountAddr;
+  $count = $count + 1;
+  [$addr].o = $count;
+
+  Full:
+  return;
+end
+
+@ Some faults corrupt the kernel's own data without a sound and show themselves
+much later, somewhere else. A |SAVE|, an |UNSAVE| or a store that runs past
+the end of its region overwrites whatever lies next to it, and a trap that
+the handler cannot explain may be retried without end. A {\it
+tripwire\/}@^tripwire@> is a check that makes such damage visible close to
+its cause.
+
+There are two, and only a debug build has them. {\it Guard
+bands\/}@^guard band@>, stretches of kernel data that correct code never
+touches, are painted with a {\it poison word\/}@^poison word@> and audited at
+each context switch. And a debug build halts on a trap that keeps coming back
+unexplained at the same address.
+
+@ The poison word, |DEBUG_POISON_WORD|, is |#BAD0BAD0BAD0BAD0|: nonzero, so
+that it is never mistaken for a zero, and easy to recognise in a dump.
+
+@<Constants@>=
+@debug
+const DEBUG_POISON_WORD       = #BAD0BAD0BAD0BAD0;
+@end
+
+@ |DebugPoisonRange($addr, $bytes)| stores the poison word in every octa from
+the octa address |$addr| up to |$addr + $bytes|. The count is rounded down to
+a multiple of~8, so that it never paints past the end. A count
+below~8, negative ones included, paints nothing. The procedure calls nothing,
+so it may go anywhere a plain loop of stores may.
+
+@<Procedures@>=
+@debug
+def DebugPoisonRange($addr, $bytes):
+  register $end, $word, $tmp;
+
+  $tmp = $bytes andn 7;
+  $end = $addr + $tmp;
+  $word = DEBUG_POISON_WORD;
+
+  Loop:
+  $tmp = $addr cmp $end;
+  goto Done if $tmp is nonneg;
+  [$addr].o = $word;
+  $addr = $addr + 8;
+  goto Loop;
+
+  Done:
+  return;
+end
+@end
+
+@ The two tripwires of a debug build keep their state in four octas after
+the console log's count. |KernelGuardViolationCount| counts the guard bands
+found overwritten, and stays zero in a clean run; |DebugGuardCursor| is the
+next band to audit. |DebugLastUnexpVaddr| is the address of the last
+unexplained trap, and |DebugUnexpRepeat| counts the traps in a row at that
+address. Both start at zero, so the first trap gets a count of one whatever
+its address.
+
+@<Kernel data@>=
+@debug
+octa KernelGuardViolationCount 0;
+octa DebugGuardCursor 0;
+octa DebugLastUnexpVaddr 0;
+octa DebugUnexpRepeat 0;
+@end
+
+@ A third check guards the global registers. It is switched on separately
+from the other two, and keeps five octas. On a wide entry both trap handlers
+checksum the saved global registers, and keep the checksum and |rG| in
+|DebugGregEntryChecksum| and |DebugGregEntryRg|. The system-call exit
+checksums them again, and on a mismatch records |DEBUG_GREG_GUARD_MISMATCH|
+in |DebugGregGuardCode|, with the two checksums in |DebugGregGuardEntry| and
+|DebugGregGuardExit|, and halts.
+
+@<Constants@>=
+const DEBUG_GREG_GUARD_MISMATCH = #DE02;
+
+@<Kernel data@>=
+@debug(greg-guard)
+octa DebugGregEntryChecksum 0;
+octa DebugGregEntryRg 0;
+octa DebugGregGuardCode 0;
+octa DebugGregGuardEntry 0;
+octa DebugGregGuardExit 0;
+@end
+
+@ The guard bands lie between the regions of the kernel's memory map, and a
+table of them sits at |DebugGuardTableAddr|: |DEBUG_GUARD_COUNT| bands, two
+octas each, the band's lowest address and the address just past its end.
+Each band is reserve slack beside a region that could overflow into it, slack
+that correct operation never touches.
+
+|DebugPoisonKernelGuards| paints every band with the poison word.
+|ProcessInitScheduler| calls it once, when the scheduler starts, after the
+regions exist and before any user process runs.
+
+@<Procedures@>=
+@debug
+def DebugPoisonKernelGuards():
+  register $table, $count, $lo, $hi, $bytes, $tmp;
+  $table = DebugGuardTableAddr;
+  $count = DEBUG_GUARD_COUNT;
+  Loop:
+  goto Done if $count is zero;
+  $lo = [$table].o;
+  $table = $table + 8;
+  $hi = [$table].o;
+  $table = $table + 8;
+  $bytes = $hi - $lo;
+  call DebugPoisonRange($lo, $bytes);
+  $count = $count - 1;
+  goto Loop;
+  Done:
+  return;
+end
+@end
+
+@ |DebugCheckKernelGuards| audits the bands, and |ProcessSwitchToPid| calls
+it at every context switch after charging the outgoing process. A context
+switch must stay cheap, so each call audits one band, taking the bands in
+turn by |DebugGuardCursor|. It reads only the band's lowest octa, its {\it
+sentinel\/}@^sentinel@>. An overrun that grows upward from the region
+below cannot reach any other part of the band without first passing over the
+sentinel, so the one load misses nothing; it only delays the discovery by the
+few switches until the band's turn comes.
+
+When the sentinel no longer holds the poison word, the procedure records the
+sentinel's address under |DEBUG_TAG_GUARD_ADDR| and the value found under
+|DEBUG_TAG_GUARD_VAL|, adds one to |KernelGuardViolationCount|, and paints
+the band again, so that one overrun is counted once and not at every later
+audit.
+
+@<Constants@>=
+@debug
+const DEBUG_TAG_GUARD_ADDR    = #DD00;
+const DEBUG_TAG_GUARD_VAL     = #DD01;
+@end
+
+@ @<Procedures@>=
+@debug
+def DebugCheckKernelGuards():
+  register $table, $count, $cursorAddr, $cursor, $lo, $hi;
+  register $val, $word, $tmp, $tag, $cntAddr, $cnt;
+  $count = DEBUG_GUARD_COUNT;
+  goto Done if $count is zero;
+  $cursorAddr = &DebugGuardCursor;
+  $cursor = [$cursorAddr].o;
+  $tmp = $cursor cmp $count;
+  goto CursorOk if $tmp is neg;
+  $cursor = 0;
+  CursorOk:
+  $tmp = $cursor << 4;
+  $table = DebugGuardTableAddr;
+  $table = $table + $tmp;
+  $cursor = $cursor + 1;
+  $tmp = $cursor cmp $count;
+  goto StoreCursor if $tmp is neg;
+  $cursor = 0;
+  StoreCursor:
+  [$cursorAddr].o = $cursor;
+  $lo = [$table].o;
+  $hi = [$table + 8].o;
+  $word = DEBUG_POISON_WORD;
+  $val = [$lo].o;
+  $tmp = $val cmp $word;
+  goto Done if $tmp is zero;
+  # The sentinel is overwritten: record it and count the band.
+  $tag = DEBUG_TAG_GUARD_ADDR;
+  call DebugTrace($tag, $lo);
+  $tag = DEBUG_TAG_GUARD_VAL;
+  call DebugTrace($tag, $val);
+  $cntAddr = &KernelGuardViolationCount;
+  $cnt = [$cntAddr].o;
+  $cnt = $cnt + 1;
+  [$cntAddr].o = $cnt;
+  # Paint the band again, so the next audit finds it clean.
+  $tmp = $hi - $lo;
+  call DebugPoisonRange($lo, $tmp);
+  Done:
+  return;
+end
+@end
+
+@ The last tripwire stands at the end of the dynamic-trap handler ({\it Faults
+nothing repaired\/}). Two kinds of trap reach that point with nothing to
+repair them: a trap with no known cause and no memory-fault bit, and a
+protection fault raised by kernel code. A release build resumes the faulting
+instruction, since most such traps are transient and the retry clears them. A
+debug build first calls |DebugUnexpectedDynTrap($cause, $bb, $yy)| with the
+trap's cause bits, taken from |rQ|, with |rBB|, and with the faulting address
+in |rYY|.
+
+Halting at the first such trap would stop every program that depends on the
+retry. What marks a real fault is that it persists at one address, so the
+procedure remembers the address of the last trap. A trap at a different
+address starts a new count of one and returns, and the handler resumes as a
+release build does. A trap at the same address adds one to the count, and
+returns while the count is below |DEBUG_UNEXP_REPEAT_LIMIT|. The trap that
+takes it to the limit, the 32nd in a row at one address, records the cause,
+|rBB| and |rYY| under the three |UNEXP| tags if the log has room, and stops
+the machine in the halt loop.
+
+The limit is 32 because the two cases behave so differently. A transient fault
+clears at the first retry, so its count never reaches two; a fault that cannot
+be repaired, such as a register-stack spill to an unmapped address, repeats at
+once and without end. Thirty-two lies far from both.
+
+@<Constants@>=
+@debug
+const DEBUG_TAG_UNEXP_TRAP_Q  = #DD10;
+const DEBUG_TAG_UNEXP_TRAP_BB = #DD11;
+const DEBUG_TAG_UNEXP_TRAP_YY = #DD12;
+@end
+
+@<Constants@>=
+@debug
+const DEBUG_UNEXP_REPEAT_LIMIT = 32;
+@end
+
+@ @<Procedures@>=
+@debug
+def DebugUnexpectedDynTrap($cause, $bb, $yy):
+  register $tag, $addr, $val, $tmp;
+
+  $val = [&DebugLastUnexpVaddr].o;
+  $tmp = $val cmp $yy;
+  goto NewVaddr if $tmp is nonzero;
+
+  $addr = &DebugUnexpRepeat;
+  $val = [$addr].o;
+  $val = $val + 1;
+  [$addr].o = $val;
+  $tmp = DEBUG_UNEXP_REPEAT_LIMIT;
+  $tmp = $val cmp $tmp;
+  goto dutHalt if $tmp is nonneg;
+  return;
+
+  NewVaddr:
+  [&DebugLastUnexpVaddr].o = $yy;
+  $addr = &DebugUnexpRepeat;
+  $val = 1;
+  [$addr].o = $val;
+  return;
+
+  dutHalt:
+  $tag = DEBUG_TAG_UNEXP_TRAP_Q;
+  call DebugTrace($tag, $cause);
+  $tag = DEBUG_TAG_UNEXP_TRAP_BB;
+  call DebugTrace($tag, $bb);
+  $tag = DEBUG_TAG_UNEXP_TRAP_YY;
+  call DebugTrace($tag, $yy);
+  goto KernelHaltLoop;
+end
+@end

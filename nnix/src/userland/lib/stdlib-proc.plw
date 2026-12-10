@@ -1,0 +1,367 @@
+@* nnix stdlib: process and exec helpers.
+
+This module wraps the calls that govern a process's life: replacing its
+program, creating it, waiting for it and signaling it. Beside them stand
+the calls for the working directory and the mounts, for the scheduler and
+the clock, for a process's identity, and for the process groups and
+sessions of job control. Each wrapper makes one call and hands back its
+answer.
+
+@<Program@>=
+@<Declare proc stdlib constants@>
+@<stdlib-proc procedures@>
+
+@ |ExecPath| replaces the caller's program with the one the path names. It
+does not return when it succeeds, since the new program starts at its entry
+point instead. This form passes no argument vector, and the new program gets
+no argument page.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_ExecPath($path, $len) -> $result:
+  $result = syscall SYS_EXECPATH($path, $len, 0, 0);
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_EXECPATH  = 28;
+
+@ |ExecPathArgv| hands the new program an argument vector. |$argv| points at
+an array of |$argc| pairs of octabytes, each the address of an argument's
+bytes in the caller's memory and their length; the kernel copies the bytes
+to the new program's argument page. By convention the first argument is the
+command name.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_ExecPathArgv($path, $len, $argv, $argc) -> $result:
+  $result = syscall SYS_EXECPATH($path, $len, $argv, $argc);
+  return $result;
+end
+
+@ |Chdir| makes the directory the path names the caller's working
+directory, and returns zero.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Chdir($path, $len) -> $result:
+  $result = syscall SYS_CHDIR($path, $len);
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_CHDIR     = 29;
+
+@ Mounting changes the tree every process sees, and only root may do it.
+|Mount| puts a fresh, empty RAMFS on a directory, and |Umount| takes it away
+again with everything written to it. Each answers zero, or a negated error
+code: |ERR_PERM| for a caller that is not root, |ERR_BUSY| for a directory
+that is already a mount, or a mount still in use.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Mount($path, $len) -> $result:
+  $result = syscall SYS_MOUNT($path, $len);
+  return $result;
+end
+
+def StdlibProc_Umount($path, $len) -> $result:
+  $result = syscall SYS_UMOUNT($path, $len);
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_MOUNT     = 72;
+const SYS_UMOUNT    = 73;
+
+@ |Fork| returns twice. The parent gets the child's pid and the child gets
+zero; with no free process slot the parent gets |ERR_AGAIN|.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Fork() -> $result:
+  $result = syscall SYS_FORK();
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_FORK      = 20;
+
+@ |Wait| waits until any child exits, and returns that child's pid, or fails
+with |ERR_CHILD| at once when the caller has no children. The child's exit
+status does not come back.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Wait() -> $result:
+  $result = syscall SYS_WAIT();
+  return $result;
+end
+
+@ |Wait| is system call 18. The child it waits for ends with call 16,
+|SYS_EXIT|, the call behind |Exit|.
+
+@<Declare proc stdlib constants@>=
+const SYS_EXIT      = 16;
+const SYS_WAIT      = 18;
+
+@ |Waitpid| names the child to wait for, or any child with a pid of minus
+one. |WNOHANG| in |$options| turns it into a poll: a return of zero means no
+such child has exited yet, while |ERR_CHILD| means there is no such child at
+all. |WUNTRACED| also returns for a child that has stopped, without reaping
+it.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Waitpid($pid, $options) -> $result:
+  $result = syscall SYS_WAITPID($pid, $options);
+  return $result;
+end
+
+@ |Waitpid| is system call 37, and its two options are separate bits.
+
+@<Declare proc stdlib constants@>=
+const SYS_WAITPID   = 37;
+const WNOHANG       = 1;
+const WUNTRACED     = 2;
+
+@ |GetPid| returns the caller's process id.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_GetPid() -> $result:
+  $result = syscall SYS_GETPID();
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_GETPID    = 17;
+
+@ |Uptime| reads the kernel's tick count. One tick is one timer interrupt,
+every |QUANTUM| cycles; the count only ever advances, and |Sleep| counts in
+the same ticks.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Uptime() -> $result:
+  $result = syscall SYS_UPTIME();
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_UPTIME    = 35;
+
+@ |Sleep| waits until the tick count has advanced by |$ticks|. A count of
+zero or less returns at once.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Sleep($ticks) -> $result:
+  $result = syscall SYS_SLEEP($ticks);
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_SLEEP     = 36;
+
+@ The next four calls read and set the caller's user and group ids. Only
+root, the user of id zero, may set them; anyone else fails with |ERR_PERM|.
+So a process that sets a nonzero user id cannot change it back.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Getuid() -> $result:
+  $result = syscall SYS_GETUID();
+  return $result;
+end
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Getgid() -> $result:
+  $result = syscall SYS_GETGID();
+  return $result;
+end
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Setuid($uid) -> $result:
+  $result = syscall SYS_SETUID($uid);
+  return $result;
+end
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Setgid($gid) -> $result:
+  $result = syscall SYS_SETGID($gid);
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_GETUID    = 38;
+const SYS_GETGID    = 39;
+const SYS_SETUID    = 40;
+const SYS_SETGID    = 41;
+
+@ The remaining calls serve job control. |Setpgid| moves a process into a
+process group. A pid of zero means the caller, and a group of zero makes the
+process the leader of a new group of its own. A pid that names no process
+fails with |ERR_SRCH|.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Setpgid($pid, $pgid) -> $result:
+  $result = syscall SYS_SETPGID($pid, $pgid);
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_SETPGID   = 54;
+
+@ |Getpgid| returns a process's group, with a pid of zero for the caller.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Getpgid($pid) -> $result:
+  $result = syscall SYS_GETPGID($pid);
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_GETPGID   = 55;
+
+@ |Setsid| starts a new session with the caller as its leader, gives it the
+console, and returns the session's id, which is the caller's pid. A process
+that already leads a group cannot start a session, and fails with
+|ERR_PERM|.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Setsid() -> $result:
+  $result = syscall SYS_SETSID();
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_SETSID    = 56;
+
+@ |Tcgetpgrp| and |Tcsetpgrp| read and set the console's foreground process
+group. A job-control shell hands the terminal to a job with them, and takes
+it back.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Tcgetpgrp() -> $result:
+  $result = syscall SYS_TCGETPGRP();
+  return $result;
+end
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Tcsetpgrp($pgid) -> $result:
+  $result = syscall SYS_TCSETPGRP($pgid);
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_TCGETPGRP = 57;
+const SYS_TCSETPGRP = 58;
+
+@ A |WUNTRACED| wait returns a pid either way, and |Waitstopped| tells the
+two apart: one means the child stopped, still alive but not running, and zero
+means it exited and was reaped.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Waitstopped() -> $result:
+  $result = syscall SYS_WAITSTOPPED();
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_WAITSTOPPED = 59;
+
+@ |Halt| stops the machine. Only pid~0 may make the call; for any other
+caller it fails.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Halt():
+  syscall SYS_HALT();
+  return;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_HALT      = 0;
+
+@ |Signal| installs |$handler| as the process's one signal handler. Zero
+restores the default action, which ends the process on delivery, and
+|SIG_IGN| discards signals that would use the pending slot.
+|SIG_TSTP| and |SIG_CONT| go directly to the job-control procedures described
+in {\it Signals\/}. As for |Pipe|, the kernel reads the handler's address
+from a frame, so |Signal| adds a second argument that the kernel ignores,
+and |SigRaise| does the same.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Signal($handler) -> $result:
+  $result = syscall SYS_SIGACTION($handler, 0);
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_SIGACTION = 13;
+const SIG_IGN       = 1;
+
+@ |Kill| sends |$signal| to the process |$pid|. A negative pid names the
+process group $-$pid, and zero the caller's own group.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Kill($pid, $signal) -> $result:
+  $result = syscall SYS_KILL($pid, $signal);
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_KILL      = 19;
+
+@ A handler runs on a register frame of its own, with no call behind it, so
+it cannot return. It ends with |SigReturn|, and the kernel resumes the
+interrupted program, which finds every register as it left it.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_SigReturn():
+  syscall SYS_SIGRETURN();
+  return;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_SIGRETURN = 14;
+
+@ |SigRaise| sends a signal to the caller itself.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_SigRaise($signal) -> $result:
+  $result = syscall SYS_SIGRAISE($signal, 0);
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_SIGRAISE  = 15;
+
+@ |Sync| writes every changed block of the buffer cache to the disk.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Sync() -> $result:
+  $result = syscall SYS_SYNC();
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_SYNC      = 30;
+
+@ |SchedYield| gives up the processor. The caller stays ready and goes back
+on the run queue, where its virtual deadline places it, so it may be chosen
+again at once. A loop that waits for descriptors should not yield but wait
+in |poll|, which takes it off the queue until one of them is ready.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_SchedYield() -> $result:
+  $result = syscall SYS_SCHED_YIELD();
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_SCHED_YIELD = 68;
+
+@ |Nice| adjusts a process's niceness, the one setting the scheduler offers.
+|$incr| is an adjustment, as in POSIX, not a level, and the result is held to
+$-20\ldots19$. A pid of zero means the caller; any other pid must be the
+caller itself or one of its children. A negative increment raises the
+priority, so only root may make one. |Nice| returns the new niceness.
+
+@<stdlib-proc procedures@>=
+def StdlibProc_Nice($pid, $incr) -> $result:
+  $result = syscall SYS_NICE($pid, $incr);
+  return $result;
+end
+
+@ @<Declare proc stdlib constants@>=
+const SYS_NICE      = 70;

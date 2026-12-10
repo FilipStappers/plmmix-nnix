@@ -1,0 +1,36 @@
+@* init: the first process.
+
+Boot loads |/init| into pid~0 and starts it, as {\it Boot entry sequence\/}
+describes. |init| does one thing: it replaces itself with |shell| by
+|exec|, with no arguments, so that pid~0 goes on as the shell. An exec that
+succeeds does not return. If it does return, the shell could not be loaded,
+and |init| prints |!| and exits with status~1.
+
+@<Program@>=
+@<Declare init constants@>
+data $DataBase:
+  @<Reserve init static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-proc.plw";
+@<Define init procedures@>
+
+@<Declare init constants@>=
+const SYS_HALT       = 0;
+const INIT_FAIL_RC   = 1;
+
+@<Reserve init static data@>=
+byte ShellPath "shell", 0;
+byte InitFail  "!\n", 0;
+
+@<Define init procedures@>=
+def ProgramMain():
+  call StdlibProc_ExecPath(&ShellPath, len ShellPath);
+  call StdlibCore_Puts(&InitFail, len InitFail);
+  call StdlibCore_Exit(INIT_FAIL_RC);
+  return;
+end

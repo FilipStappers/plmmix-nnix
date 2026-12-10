@@ -1,0 +1,94 @@
+@* fwrite-hello: a system call with an argument frame.
+
+|fwrite-hello| writes the line |FwHi| to the console and exits. It does
+through |fwrite| what |hello| did through |write|, and the difference is the
+point. |fwrite| takes three arguments, a descriptor, the address of a buffer
+and a length, and three values do not fit in |$255|. So the caller writes
+them as three consecutive octabytes in its own memory, an {\it argument
+frame\/}, and puts the frame's address in |$255|; the kernel reads the frame
+through that address, as {\it System calls: descriptors\/} describes. Nearly
+every system call takes its arguments this way, and the library's wrappers
+build such a frame for every call they make.
+
+The program still has no data of its own. It builds both the message and the
+frame with stores, at fixed addresses in its one page of code, below |main|
+at |#0100|: the five bytes of the message at |#0080| and the frame
+|{1, #0080, 5}| at |#00A0|. Every address is a constant, so every one is an
+immediate operand. Then it traps |fwrite| on descriptor~1, which boot opened
+on the console, and exits with status~0.
+
+@<Program@>=
+@<Declare fwrite-hello constants@>
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+@<Define fwrite-hello procedures@>
+
+@<Declare fwrite-hello constants@>=
+const SYS_HALT   = 0;
+const SYS_FWRITE = 6;
+const SYS_EXIT   = 16;
+const STDOUT_FD  = 1;
+const STR_ADDR   = #0080;
+const STR_LEN    = 5;
+const FRM_ADDR   = #00A0;
+const CH_F  = #46;
+const CH_W  = #77;
+const CH_H  = #48;
+const CH_I  = #69;
+const CH_LF = #0A;
+
+@<Define fwrite-hello procedures@>=
+def ProgramMain():
+  register $sp, $tmp;
+
+  @<Store the five message bytes@>
+  @<Build the argument frame for fwrite@>
+  @<Write the message and then exit@>
+end
+
+@ The message starts at |STR_ADDR| and ends in a linefeed. Each store
+writes one byte, and the fixed address fits in the instruction sequence.
+
+@<Store the five message bytes@>=
+  $sp = STR_ADDR;
+  $tmp = CH_F;
+  [$sp].bu = $tmp;
+  $sp = $sp + 1;
+  $tmp = CH_W;
+  [$sp].bu = $tmp;
+  $sp = $sp + 1;
+  $tmp = CH_H;
+  [$sp].bu = $tmp;
+  $sp = $sp + 1;
+  $tmp = CH_I;
+  [$sp].bu = $tmp;
+  $sp = $sp + 1;
+  $tmp = CH_LF;
+  [$sp].bu = $tmp;
+
+@ At |FRM_ADDR| we store the descriptor, buffer address and byte count in
+three consecutive octabytes.
+
+@<Build the argument frame for fwrite@>=
+  $sp = FRM_ADDR;
+  $tmp = STDOUT_FD;
+  [$sp].o = $tmp;
+  $sp = $sp + 8;
+  $tmp = STR_ADDR;
+  [$sp].o = $tmp;
+  $sp = $sp + 8;
+  $tmp = STR_LEN;
+  [$sp].o = $tmp;
+
+@ The kernel finds the three arguments through |$255|. After the write, the
+exit call takes status~0 directly in that register.
+
+@<Write the message and then exit@>=
+  $255 = FRM_ADDR;
+  trap 1, 0, SYS_FWRITE;
+
+  $255 = 0;
+  trap 1, 0, SYS_EXIT;
+  return;

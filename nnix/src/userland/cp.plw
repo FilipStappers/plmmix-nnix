@@ -1,0 +1,120 @@
+@* cp: copy a file.
+
+|cp| copies the file that |argv[1]| names to the name |argv[2]|. It opens
+the source, stats the open source with |StatFd| and refuses a directory,
+makes the destination an empty file with the library's |Replace|, opens it,
+and copies 32 bytes at a time until a read answers zero. A failed read, a
+short write, or any open, create or close that fails prints |!| and exits
+with status~1.
+
+Emptying the destination would empty the source if the two were one file,
+so |cp| first asks |SameObject|; copying a file onto itself fails and leaves
+it as it was.
+
+@<Program@>=
+@<Declare cp constants@>
+data $DataBase:
+  @<Reserve cp static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-argv.plw";
+include "lib/stdlib-dir.plw";
+@<Define cp procedures@>
+
+@<Declare cp constants@>=
+const SYS_HALT    = 0;
+const CP_RC_OK    = 0;
+const CP_RC_FAIL  = 1;
+const CP_BUF_LEN  = 32;
+
+@<Reserve cp static data@>=
+byte FailText "!\n", 0;
+reserve CpBuf CP_BUF_LEN;
+octa CpSourceStat 0, 0, 0;
+
+@<Define cp procedures@>=
+def ProgramMain():
+  register $argc, $srcPath, $srcLen, $dstPath, $dstLen, $srcFd, $dstFd, $count, $tmp;
+
+  @<Read the two paths and avoid copying a file onto itself@>
+  @<Open the source and create a fresh destination@>
+  @<Transfer the file a buffer at a time@>
+  @<Close the files and report the result of the copy@>
+end
+
+@ The check for one file under two names comes before anything is opened.
+
+@<Read the two paths and avoid copying a file onto itself@>=
+  $argc = call StdlibArgv_Argc();
+  $tmp = $argc cmp 3;
+  goto Fail if $tmp is neg;
+
+  $srcPath = call StdlibArgv_Argv(1);
+  $srcLen = call StdlibArgv_ArgvLen(1);
+  $dstPath = call StdlibArgv_Argv(2);
+  $dstLen = call StdlibArgv_ArgvLen(2);
+
+  $tmp = call StdlibDir_SameObject($srcPath, $srcLen, $dstPath, $dstLen);
+  goto Fail if $tmp is nonzero;
+
+@ The source must be a readable file. Once it is open, a replacement at the
+destination lets us copy over an old file without changing its other links.
+
+@<Open the source and create a fresh destination@>=
+  $srcFd = call StdlibFile_OpenPath($srcPath, $srcLen, OPEN_R);
+  goto Fail if $srcFd is neg;
+  $tmp = call StdlibDir_StatFd($srcFd, &CpSourceStat);
+  goto CloseSrcFail if $tmp is neg;
+  $tmp = [&CpSourceStat + DIR_STAT_MODE_OFF].o;
+  $tmp = $tmp cmp DIR_MODE_DIR;
+  goto CloseSrcFail if $tmp is zero;
+
+  $count = call StdlibFile_Replace($dstPath, $dstLen);
+  goto CloseSrcFail if $count is neg;
+
+  $dstFd = call StdlibFile_OpenPath($dstPath, $dstLen, OPEN_W);
+  goto CloseSrcFail if $dstFd is neg;
+
+@ A zero read means end of file. A negative read or a write shorter than the
+read is a failure.
+
+@<Transfer the file a buffer at a time@>=
+  Loop:
+  $count = call StdlibFile_Read($srcFd, &CpBuf, CP_BUF_LEN);
+  goto CloseBothFail if $count is neg;
+  goto Done if $count is zero;
+
+  $tmp = call StdlibFile_Write($dstFd, &CpBuf, $count);
+  $tmp = $tmp cmp $count;
+  goto CloseBothFail if $tmp is nonzero;
+  goto Loop;
+
+@ |Close| releases a descriptor and reports |ERR_BADF| if it was invalid.
+Dirty blocks are written back by the buffer cache, and |sync| can report a
+failure to flush them. Each failure path closes the descriptors still open
+before reporting the error.
+
+@<Close the files and report the result of the copy@>=
+  Done:
+  $count = call StdlibFile_Close($dstFd);
+  goto CloseSrcFail if $count is neg;
+  $count = call StdlibFile_Close($srcFd);
+  goto Fail if $count is neg;
+  call StdlibCore_Exit(CP_RC_OK);
+  return;
+
+  CloseBothFail:
+  $count = call StdlibFile_Close($dstFd);
+
+  CloseSrcFail:
+  $count = call StdlibFile_Close($srcFd);
+
+  Fail:
+  call StdlibCore_Puts(&FailText, len FailText);
+  call StdlibCore_Exit(CP_RC_FAIL);
+  return;

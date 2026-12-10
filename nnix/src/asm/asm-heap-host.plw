@@ -1,0 +1,61 @@
+@* Heap backend: host (bare \.{mmix.exe}). This file is concatenated onto
+|plmmix-asm.plw| by the differential host build. It supplies
+the simulator argument scan and the host form of |HeapInit|: a fixed |greg|
+arena baked into the data segment, since the bare simulator has no kernel and
+so no |SYS_SBRK|. The data segment is large (\~15 MB), but |mmix.exe| does not
+care, and the differential oracle is unaffected --- the emitted dump depends
+only on the assembler's logic, not on where its buffers live. See the
+``|@* The heap allocator.|'' section of |plmmix-asm.plw|.
+
+@<Heap arena storage@>=
+greg $FixedArena[HEAP_ARENA_BYTES];
+
+@ |HeapInit| (host) --- point the bump cursor at the fixed arena.
+
+@<Procedures@>=
+def HeapInit():
+  $heap_next = $FixedArena;
+  return;
+end
+
+@ The simulator supplies an array of pointers to terminated strings. Skip
+the program name and look for the literal executable-output flag.
+
+@<Procedures@>=
+def ScanNnixmoMode($argc, $argv):
+  register $idx, $argp, $eq, $o;
+  $nnixmo_mode = 0;
+  $idx = 1;
+  while $idx < $argc:
+    $o = $idx << 3;
+    $argp = $argv + $o;
+    $argp = [$argp].o;
+    if $argp is nonzero:
+      $eq = call StrEqZ($argp, &StrNnixmoFlag);
+      if $eq is nonzero:
+        $nnixmo_mode = 1;
+      end
+    end
+    $idx = $idx + 1;
+  end
+  return;
+end
+
+def StrEqZ($a, $b) -> $r:
+  register $ca, $cb, $t;
+  loop:
+    $ca = [$a].bu;
+    $cb = [$b].bu;
+    $t = $ca cmp $cb;
+    if $t is nonzero:
+      $r = 0;
+      return $r;
+    end
+    if $ca is zero:
+      $r = 1;
+      return $r;
+    end
+    $a = $a + 1;
+    $b = $b + 1;
+  end
+end

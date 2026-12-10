@@ -1,0 +1,37 @@
+@* What the userland standard library is, and why it is split up.
+
+A program reaches the kernel through its system calls and through nothing
+else. Making one by hand takes several instructions: put the arguments where
+the kernel looks for them, execute |TRAP 1,0,n| with the call's number |n|,
+and take the answer from |$255|. The programs of the next two Parts make many
+such calls, and this library writes each of them once, as a procedure.
+
+There is no linker and no shared library. A program is one source, and it
+pulls in a module of this library with |include|, which compiles the module's
+constants, data and procedures into the program as if they were written
+there. Each procedure carries its module's name, as |StdlibFile_Read| does,
+so that modules and programs cannot collide; within its own module's chapter
+it goes by the short name, |Read|. A program includes the core module for the
+shared syscall frame and error codes, then adds the modules whose procedures
+it calls. Everything an included module declares becomes part of the
+program, so a family of calls it never uses can stay out of its image.
+
+@ Every wrapper has the same shape, the convention that {\it The forced-trap
+handler\/} states for every system call. A call with one argument passes it
+in |$255|, which the kernel reads as |rBB|; a call with two or more stores
+them in order in a small frame of octabytes and passes the frame's address in
+|$255| instead. The kernel's answer comes back in |$255|: zero or more for
+success, a negated error code for failure.
+
+The wrappers do not spell this out. They use PL/MMIX's |syscall| statement,
+|$r = syscall SYS_X(a, b, c)|, which marshals the arguments by that rule,
+executes the |TRAP|, and copies the answer into |$r|. The frame it fills is
+one cell of the program's data, which the core module declares in a data
+block that must stand before the first |syscall|. So a program that uses the
+library includes the core module first, and every other module assumes it.
+
+The modules follow in the order a program meets their calls: output and exit,
+the argument page, copying and filling bytes, files, the heap, names,
+directories, processes, and last the sockets and the mutex of programs that
+work together. No module calls another; what they share is the core module's
+frame and its error codes.

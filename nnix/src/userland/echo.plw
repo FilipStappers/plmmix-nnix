@@ -1,0 +1,81 @@
+@* echo: print the arguments.
+
+|echo| prints its arguments, |argv[1]| to |argv[argc-1]|, separated by single
+spaces and followed by one newline; with no arguments it prints the newline
+alone. It is the first command, and the first program to read the argument
+vector: the shell splits the line into words, the kernel copies them into
+the new program's argument page, and the library's |Argc|, |Argv| and
+|ArgvLen| read them from there. |echo| joins the words in a buffer of its own
+and writes the line with one |Puts|. A failure writing the line
+gives status~1.
+
+@<Program@>=
+@<Declare echo constants@>
+data $DataBase:
+  @<Reserve echo static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-bytes.plw";
+include "lib/stdlib-argv.plw";
+@<Define echo procedures@>
+
+@<Declare echo constants@>=
+const SYS_HALT     = 0;
+const ECHO_RC      = 0;
+const ECHO_SPACE   = #20;
+const ECHO_NEWLINE = #0A;
+const ECHO_OUT_CAP = 64;
+
+@<Reserve echo static data@>=
+reserve EchoOutBuf ECHO_OUT_CAP;
+
+@ For each argument |ProgramMain| appends a space, except before the first,
+and then the argument's bytes. Every append stops at |ECHO_OUT_CAP-1| bytes,
+so an over-long line is cut short and the newline still fits.
+
+@<Define echo procedures@>=
+def ProgramMain():
+  register $argc, $i, $len, $ptr, $out, $byte, $addr;
+  register $base, $tmp, $cap, $room;
+  $argc = call StdlibArgv_Argc();
+  $base = &EchoOutBuf;
+  $cap  = ECHO_OUT_CAP - 1;
+  $out  = 0;
+  $i    = 1;
+  Arg:
+  $tmp = $i cmp $argc;
+  goto Done if $tmp is nonneg;
+  # Separator space before every arg except the first one printed.
+  $tmp = $i cmp 1;
+  goto NoSep if $tmp is zero;
+  $tmp = $out cmp $cap;
+  goto NoSep if $tmp is nonneg;
+  $addr = $base + $out;
+  $byte = ECHO_SPACE;
+  [$addr].bu = $byte;
+  $out = $out + 1;
+  NoSep:
+  $ptr = call StdlibArgv_Argv($i);
+  $len = call StdlibArgv_ArgvLen($i);
+  $room = $cap - $out;
+  $tmp = $len cmp $room;
+  $len = $room if $tmp is pos;
+  $addr = $base + $out;
+  call StdlibBytes_Copy($addr, $ptr, $len);
+  $out = $out + $len;
+  $i = $i + 1;
+  goto Arg;
+  Done:
+  $addr = $base + $out;
+  $byte = ECHO_NEWLINE;
+  [$addr].bu = $byte;
+  $out = $out + 1;
+  $tmp = call StdlibCore_Puts(&EchoOutBuf, $out);
+  call StdlibCore_Exit(1) if $tmp is neg;
+  call StdlibCore_Exit(ECHO_RC);
+  return;
+end

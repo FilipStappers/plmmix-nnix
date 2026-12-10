@@ -1,0 +1,163 @@
+@* malloc-test: the heap allocator at work.
+
+A first-fit free list can give a freed block straight back to its next
+caller. |malloc-test| shows that reuse with two allocations and a free,
+then uses |Calloc| to get the same block with zeroed contents. It also
+shows |Realloc| growing a block and preserving the old bytes, and makes
+requests too large to express to show what happens at the arithmetic
+limits. The program prints |Y| when the sequence completes and |N| if
+an allocation or its contents differ from what the example expects.
+
+Like |rsgrow|, it traps |write| and |exit| itself.
+
+@<Program@>=
+@<Declare malloc-test constants@>
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-mem.plw";
+@<Define malloc-test procedures@>
+
+@<Declare malloc-test constants@>=
+const SYS_HALT  = 0;
+const SYS_WRITE = 1;
+const SYS_EXIT  = 16;
+const BLK_A_LEN = 16;
+const BLK_B_LEN = 24;
+const BLK_BIG_LEN = 32;
+const PAT_A     = #A1A1A1A1A1A1A1A1;
+const PAT_B     = #B2B2B2B2B2B2B2B2;
+# Requests that wrap: negative; the rounding addition overflows; the header
+# addition overflows; the largest size; 2^61+1 elements of 8 bytes.
+const BAD_NEG   = #FFFFFFFFFFFFFFFF;
+const BAD_ROUND = #7FFFFFFFFFFFFFFC;
+const BAD_HDR   = #7FFFFFFFFFFFFFF0;
+const BAD_MAX   = #7FFFFFFFFFFFFFFF;
+const BAD_COUNT = #2000000000000001;
+const MARK_OK   = #59;
+const MARK_BAD  = #4E;
+
+@ The first two requests leave two live blocks. We store a different
+octabyte in each and read them back to see that the writes are independent.
+
+@<Define malloc-test procedures@>=
+def ProgramMain():
+  register $a, $b, $c, $d, $e, $f, $va, $vb, $t;
+
+  @<Allocate and fill two live blocks@>
+  @<Reuse a freed block and zero it with calloc@>
+  @<Grow a block and read its old contents@>
+  @<Try requests whose sizes cannot be represented@>
+end
+
+@ Each live block keeps its own pattern as long as both blocks are held.
+
+@<Allocate and fill two live blocks@>=
+  $a = call StdlibMem_Malloc(BLK_A_LEN);
+  goto mtBad if $a is zero;
+  $b = call StdlibMem_Malloc(BLK_B_LEN);
+  goto mtBad if $b is zero;
+
+  # Two live blocks have different addresses.
+  $t = $a cmp $b;
+  goto mtBad if $t is zero;
+
+  # Write a distinct pattern into each block (first touch faults the page in).
+  $va = PAT_A;
+  [$a].o = $va;
+  $vb = PAT_B;
+  [$b].o = $vb;
+
+  # Read both back; the B write must not have disturbed A.
+  $t = [$a].o;
+  $t = $t cmp $va;
+  goto mtBad if $t is nonzero;
+  $t = [$b].o;
+  $t = $t cmp $vb;
+  goto mtBad if $t is nonzero;
+  $t = [$a].o;
+  $t = $t cmp $va;
+  goto mtBad if $t is nonzero;
+
+@ The next request of the same size reuses the first block. |Calloc| reuses
+it again and clears the two octabytes before returning it.
+
+@<Reuse a freed block and zero it with calloc@>=
+  call StdlibMem_Free($a);
+  $c = call StdlibMem_Malloc(BLK_A_LEN);
+  goto mtBad if $c is zero;
+  $t = $c cmp $a;
+  goto mtBad if $t is nonzero;
+
+  call StdlibMem_Free($c);
+  $d = call StdlibMem_Calloc(2, 8);
+  goto mtBad if $d is zero;
+  $t = $d cmp $a;
+  goto mtBad if $t is nonzero;
+  $t = [$d].o;
+  goto mtBad if $t is nonzero;
+  $va = $d + 8;
+  $t = [$va].o;
+  goto mtBad if $t is nonzero;
+
+@ A larger block can move. Its first octabyte still holds the pattern written
+through the old pointer.
+
+@<Grow a block and read its old contents@>=
+  $e = call StdlibMem_Malloc(BLK_A_LEN);
+  goto mtBad if $e is zero;
+  $vb = PAT_B;
+  [$e].o = $vb;
+  $f = call StdlibMem_Realloc($e, BLK_BIG_LEN);
+  goto mtBad if $f is zero;
+  # A larger block could not fit in place, so a fresh one was carved.
+  $t = $f cmp $e;
+  goto mtBad if $t is zero;
+  # The first octa (PAT_B) must have been copied across.
+  $t = [$f].o;
+  $t = $t cmp $vb;
+  goto mtBad if $t is nonzero;
+
+@ The allocator refuses sizes that overflow when rounded, combined with the
+header, or computed as a product. A failed |Realloc| leaves the old block
+usable, and the allocator can still serve an ordinary request.
+
+@<Try requests whose sizes cannot be represented@>=
+  $t = call StdlibMem_Malloc(BAD_NEG);
+  goto mtBad if $t is nonzero;
+  $t = call StdlibMem_Malloc(BAD_ROUND);
+  goto mtBad if $t is nonzero;
+  $t = call StdlibMem_Malloc(BAD_HDR);
+  goto mtBad if $t is nonzero;
+  $t = call StdlibMem_Malloc(BAD_MAX);
+  goto mtBad if $t is nonzero;
+  $t = call StdlibMem_Calloc(BAD_COUNT, 8);
+  goto mtBad if $t is nonzero;
+  $t = call StdlibMem_Calloc(8, BAD_COUNT);
+  goto mtBad if $t is nonzero;
+  $t = call StdlibMem_Calloc(BAD_NEG, 1);
+  goto mtBad if $t is nonzero;
+  # A failed realloc leaves the old block usable.
+  $t = call StdlibMem_Realloc($f, BAD_NEG);
+  goto mtBad if $t is nonzero;
+  $t = [$f].o;
+  $t = $t cmp $vb;
+  goto mtBad if $t is nonzero;
+  # The break still serves an ordinary request.
+  $t = call StdlibMem_Malloc(BLK_A_LEN);
+  goto mtBad if $t is zero;
+
+  $255 = MARK_OK;
+  trap 1, 0, SYS_WRITE;
+  $255 = 0;
+  trap 1, 0, SYS_EXIT;
+  return;
+
+mtBad:
+  $255 = MARK_BAD;
+  trap 1, 0, SYS_WRITE;
+  $255 = 1;
+  trap 1, 0, SYS_EXIT;
+  return;

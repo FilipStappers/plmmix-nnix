@@ -1,0 +1,47 @@
+@* rsoverflow: a recursion that never ends.
+
+|rsoverflow| shows the far end of register-stack growth. |Deep| calls
+itself without a base case, so its register stack grows page by page through
+the window from |USER_RS_GROW_LO| to |USER_RS_GROW_HI|, and the first spill
+above the window ends the process with the status of an illegal access
+({\it Step one: growing the user register stack\/}). Since |Deep| has no base
+case, no recursive frame reaches its return.
+
+Like |rsgrow|, the image is one page of code with no global registers.
+
+@<Program@>=
+@<Declare rsoverflow constants@>
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+@<Define rsoverflow procedures@>
+
+@<Declare rsoverflow constants@>=
+const SYS_HALT = 0;
+const SYS_EXIT = 16;
+
+@ Each frame keeps a few locals live across the recursive call, so the
+register ring fills and spills quickly.
+
+@<Define rsoverflow procedures@>=
+def Deep($n) -> $r:
+  register $a, $b, $c, $rec;
+  $a = $n + 1;
+  $b = $n + 2;
+  $c = $n + 3;
+  $rec = call Deep($a);
+  $r = $rec + $a;
+  $r = $r + $b;
+  $r = $r + $c;
+  return $r;
+end
+
+def ProgramMain():
+  register $n, $sum;
+  $n = 0;
+  $sum = call Deep($n);
+  $255 = 1;
+  trap 1, 0, SYS_EXIT;
+  return;
+end

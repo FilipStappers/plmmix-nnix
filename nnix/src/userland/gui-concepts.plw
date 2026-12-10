@@ -1,0 +1,27 @@
+@* What the GUI stack is, and its two independent tracks.
+
+This Part puts more on the screen than lines of text, in two ways that do not
+depend on each other. The {\it text-mode\/} track draws on the terminal the
+user already has. It switches the console to the raw mode of {\it Cooked tty
+discipline\/}, so that every key reaches the program at once and unechoed, and
+it draws with escape sequences, the byte strings a terminal obeys to move its
+cursor and to clear its screen. The {\it pixel-mode\/} track draws on the
+framebuffer of {\it GUI framebuffer and input devices\/}: it writes pixel
+bytes into |/dev/fb|, asks the device to present the frame, and reads key and
+pointer events from |/dev/input|.
+
+There is no window, font or key binding in the kernel; all of that is here.
+The text-mode track needs from the kernel only one |ioctl| to change the
+console's mode and |poll| to look ahead at its input. The pixel-mode track
+joins a window server to its client with a socket of {\it Loopback
+sockets\/}, and its terminal emulator joins itself to the shell with two pipes
+of {\it Anonymous pipes\/}.
+
+@ Each library comes before every program that includes it. The font,
+|curses| and |gfx| come first, then the programs that draw with them alone:
+|gfxdemo|, the title screen |splash|, and the file manager |fm|. The window
+system follows: the protocol, the server |nwm|, a client with a fixed script,
+and the terminal emulator |nterm|, which runs the shell of the tools Part in a
+window. The Part ends with the line editor |edit|, which uses neither track:
+it leaves the terminal in cooked mode and reads its commands a line at a time,
+as the shell does.

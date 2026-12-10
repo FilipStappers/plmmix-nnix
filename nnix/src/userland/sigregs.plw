@@ -1,0 +1,168 @@
+@* sigregs — a handler leaves the interrupted registers as it found them.
+
+The |sigreturn-registers| smoke's program. A handler runs between two of the
+program's instructions, and |sigreturn| must give the program back every
+register it had there. The handler here works hard to disturb them: it
+fills locals of its own, calls procedures, and makes a system call whose
+answer is not zero. The program checks two boundaries, in this order:
+
+\item{1.} A system call's return: |sigraise| delivers its signal on the way
+back, and the program must still receive the call's own answer, 0, with the
+locals of the procedure that made the call intact.
+\item{2.} A timer interrupt's return: a loop keeps eight locals live, with
+values it can check, while it waits for an alarm's handler to end it; after
+the handler they must hold what they held before.
+
+The program prints a line naming the first check that failed, or saying that
+both held.
+
+@<Program@>=
+@<Declare sigregs constants@>
+data $DataBase:
+  @<Reserve sigregs static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, RG_SIM_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-proc.plw";
+@<Define sigregs procedures@>
+
+@ @<Declare sigregs constants@>=
+const RG_SIM_HALT  = 0;
+const SYS_ALARM    = 53;
+const RG_SIG_USR   = 10;
+const RG_TICKS     = 2;
+
+@<Reserve sigregs static data@>=
+octa RgHandled 0;
+octa RgSink 0;
+byte RgOk "regs ok", 10, 0;
+byte RgBad "regs ?", 10, 0;
+
+@ The handler fills eight locals with values of its own, calls a procedure
+and asks the kernel for the tick count, which is never zero by now; then it
+counts its run and resumes the program.
+
+@<Define sigregs procedures@>=
+def RgHandler():
+  register $a, $b, $c, $d, $e, $f, $g, $h, $tmp;
+  $a = 911;
+  $b = 922;
+  $c = 933;
+  $d = 944;
+  $e = 955;
+  $f = 966;
+  $g = 977;
+  $h = 988;
+  $tmp = call StdlibProc_Uptime();
+  $tmp = $tmp + $a;
+  $tmp = $tmp + $h;
+  [&RgSink].o = $tmp;
+  $tmp = [&RgHandled].o;
+  $tmp = $tmp + 1;
+  [&RgHandled].o = $tmp;
+  call StdlibProc_SigReturn();
+  return;
+end
+
+@ The raise is made from a procedure that holds locals of its own across the
+trap, and the procedure checks them and the answer itself: 1 for a clean
+return, 0 for anything disturbed.
+
+@<Define sigregs procedures@>=
+def RgRaise($sig) -> $clean:
+  register $x, $y, $rc;
+  $x = 4321;
+  $y = 8765;
+  $rc = syscall SYS_SIGRAISE($sig, 0);
+  $clean = 0;
+  goto Done if $rc is nonzero;
+  $rc = $x cmp 4321;
+  goto Done if $rc is nonzero;
+  $rc = $y cmp 8765;
+  goto Done if $rc is nonzero;
+  $clean = 1;
+  Done:
+  return $clean;
+end
+
+@ @<Define sigregs procedures@>=
+def RgAlarm($ticks) -> $left:
+  $left = syscall SYS_ALARM($ticks);
+  return $left;
+end
+
+@ The loop keeps eight locals live. Seven are constants, and |$i| and |$j|
+advance together, so that |$j| is always three times |$i|. The handler's
+store to |RgHandled| ends the loop.
+
+@<Define sigregs procedures@>=
+def RgSpin() -> $clean:
+  register $a, $b, $c, $d, $e, $f, $i, $j, $tmp;
+  $a = 11;
+  $b = 22;
+  $c = 33;
+  $d = 44;
+  $e = 55;
+  $f = 66;
+  $i = 0;
+  $j = 0;
+  Spin:
+  $i = $i + 1;
+  $j = $j + 3;
+  $tmp = [&RgHandled].o;
+  $tmp = $tmp cmp 1;
+  goto Spin if $tmp is nonpos;
+
+  $clean = 0;
+  $tmp = $a + $b;
+  $tmp = $tmp + $c;
+  $tmp = $tmp + $d;
+  $tmp = $tmp + $e;
+  $tmp = $tmp + $f;
+  $tmp = $tmp cmp 231;
+  goto Done if $tmp is nonzero;
+  $tmp = $a cmp 11;
+  goto Done if $tmp is nonzero;
+  $tmp = $f cmp 66;
+  goto Done if $tmp is nonzero;
+  $tmp = $i * 3;
+  $tmp = $tmp cmp $j;
+  goto Done if $tmp is nonzero;
+  $clean = 1;
+  Done:
+  return $clean;
+end
+
+@ @<Define sigregs procedures@>=
+def ProgramMain():
+  register $step, $tmp;
+
+  $tmp = call StdlibProc_Signal(&RgHandler);
+
+  $step = 1;
+  $tmp = call RgRaise(RG_SIG_USR);
+  goto Bad if $tmp is zero;
+  $tmp = [&RgHandled].o;
+  $tmp = $tmp cmp 1;
+  goto Bad if $tmp is nonzero;
+
+  $step = 2;
+  $tmp = call RgAlarm(RG_TICKS);
+  $tmp = call RgSpin();
+  goto Bad if $tmp is zero;
+
+  call StdlibCore_Puts(&RgOk, len RgOk);
+  call StdlibCore_Exit(0);
+  return;
+
+  Bad:
+  $step = $step + '0';
+  $tmp = &RgBad;
+  [$tmp + 5].bu = $step;
+  call StdlibCore_Puts(&RgBad, len RgBad);
+  call StdlibCore_Exit(1);
+  return;
+end

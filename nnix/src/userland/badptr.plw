@@ -1,0 +1,159 @@
+@* badptr, where a system call refuses memory its caller could not touch.
+
+A test program for the kernel's check on the pointers a system call is
+handed. The kernel copies to and from a caller's buffers with its own
+privilege, so every buffer, frame, path and argument string must be memory
+the caller could read, or write, itself; anything else fails the call with
+|ERR_FAULT| before a byte moves. Each check below makes one call the kernel
+must refuse and writes its letter when the call failed with |ERR_FAULT|, or
+|'x'| when it did not.
+
+The program first makes a pipe and puts |"hi"| in it. Then it reads from the
+pipe into a kernel address, |'A'|, and writes from one to the console, |'B'|;
+the address is the kernel's boot message, which the test harness reads back
+afterwards to see that it is unchanged. It reads with a length no buffer can
+have, |'C'|, into an address nothing maps, |'D'|, and into a page it made
+read-only with |mprotect|, |'E'|. It hands |fread| a frame that runs off the
+end of its last mapped page, |'F'|, asks |pipe| to store its descriptors in
+the kernel, |'G'|, and opens a path that lies there, |'H'|. Two |exec| calls
+name |/init|, one with an argument string in the kernel, |'I'|, one with the
+argument array itself there, |'J'|; either would restart this program if it
+went through. A read of no bytes into the kernel is refused just the same,
+|'K'|. Finally a plain read must still find the pipe's first byte, |'h'|,
+since none of the refused reads took it, |'L'|. The console therefore reads
+|"ABCDEFGHIJKL"| when every pointer was refused.
+
+@<Program@>=
+@<Declare badptr constants@>
+data $DataBase:
+  @<Reserve badptr static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, BP_SIM_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-proc.plw";
+include "lib/stdlib-mem.plw";
+@<Define badptr procedures@>
+
+@ |BP_KERNEL| is the kernel's boot message, five bytes of text at the start
+of a 32-byte field, 32 bytes into the kernel's data, and |BP_UNMAPPED|, 6 GB,
+lies above anything this program maps and outside every zero-fill range.
+
+@<Declare badptr constants@>=
+const BP_SIM_HALT  = 0;
+const SYS_WRITE    = 1;
+const SYS_MPROTECT = 62;
+const BP_KERNEL    = #8000000090000020;
+const BP_KERNEL_LEN = 5;
+const BP_UNMAPPED  = #0000000180000000;
+const BP_HUGE      = #7FFFFFFFFFFFFFFF;
+const BP_PAGE      = 8192;
+const BP_PROT_R    = 4;
+const CH_h = #68;
+const CH_x = #78;
+
+@<Reserve badptr static data@>=
+octa BpFds 0, 0;
+octa BpBuf 0;
+octa BpArgv BP_KERNEL, BP_KERNEL_LEN;
+byte BpInit "/init", 0;
+byte BpHi "hi", 0;
+
+@ The checks run in the order the letters name them. The page for |'E'| and
+|'F'| is mapped writable, given the pipe's read descriptor in its last
+octabyte, which becomes the first word of the stray frame, and then made
+read-only; the page after it is never mapped.
+
+@<Define badptr procedures@>=
+def ProgramMain():
+  register $rfd, $page, $frame, $rc;
+
+  $rc = call StdlibFile_Pipe(&BpFds);
+  $frame = &BpFds;
+  $rfd = [$frame].o;
+  $rc = [$frame + 8].o;
+  $rc = call StdlibFile_Write($rc, &BpHi, len BpHi);
+
+  $rc = call StdlibFile_Read($rfd, BP_KERNEL, 1);
+  call BpExpectRefused($rc, #41);
+  $rc = call StdlibFile_Write(STDOUT_FD, BP_KERNEL, BP_KERNEL_LEN);
+  call BpExpectRefused($rc, #42);
+  $rc = call StdlibFile_Read($rfd, &BpBuf, BP_HUGE);
+  call BpExpectRefused($rc, #43);
+  $rc = call StdlibFile_Read($rfd, BP_UNMAPPED, 1);
+  call BpExpectRefused($rc, #44);
+
+  $page = call StdlibMem_Mmap(BP_PAGE);
+  $frame = $page + BP_PAGE;
+  $frame = $frame - 8;
+  [$frame].o = $rfd;
+  $rc = call BpMprotect($page, BP_PAGE, BP_PROT_R);
+  $rc = call StdlibFile_Read($rfd, $page, 1);
+  call BpExpectRefused($rc, #45);
+  $rc = call BpRawRead($frame);
+  call BpExpectRefused($rc, #46);
+
+  $rc = call StdlibFile_Pipe(BP_KERNEL);
+  call BpExpectRefused($rc, #47);
+  $rc = call StdlibFile_OpenPath(BP_KERNEL, BP_KERNEL_LEN, OPEN_R);
+  call BpExpectRefused($rc, #48);
+  $rc = call StdlibProc_ExecPathArgv(&BpInit, len BpInit, &BpArgv, 1);
+  call BpExpectRefused($rc, #49);
+  $rc = call StdlibProc_ExecPathArgv(&BpInit, len BpInit, BP_KERNEL, 1);
+  call BpExpectRefused($rc, #4A);
+  $rc = call StdlibFile_Read($rfd, BP_KERNEL, 0);
+  call BpExpectRefused($rc, #4B);
+
+  $rc = call StdlibFile_Read($rfd, &BpBuf, 8);
+  $rc = $rc - 1;
+  goto bpLost if $rc is nonzero;
+  $rc = [&BpBuf].bu;
+  $rc = $rc - CH_h;
+  goto bpLost if $rc is nonzero;
+  call BpPut(#4C);
+  call StdlibCore_Exit(0);
+  return;
+
+  bpLost:
+  call BpPut(CH_x);
+  call StdlibCore_Exit(1);
+  return;
+end
+
+@ A refused call fails with |ERR_FAULT|; anything else is a failed check.
+
+@<Define badptr procedures@>=
+def BpExpectRefused($rc, $letter):
+  $rc = $rc + ERR_FAULT;
+  goto Ok if $rc is zero;
+  $letter = CH_x;
+  Ok:
+  call BpPut($letter);
+  return;
+end
+
+@ The stray frame needs a |TRAP| of its own, with |$255| pointing at it, and
+|mprotect| and the console byte each get a procedure, so that no trap can
+disturb the caller's live registers.
+
+@<Define badptr procedures@>=
+def BpRawRead($frame) -> $result:
+  $255 = $frame;
+  trap 1, 0, SYS_FREAD;
+  $result = $255;
+  return $result;
+end
+
+def BpMprotect($addr, $len, $prot) -> $result:
+  $result = syscall SYS_MPROTECT($addr, $len, $prot);
+  return $result;
+end
+
+def BpPut($byte):
+  $255 = $byte;
+  trap 1, 0, SYS_WRITE;
+  return;
+end

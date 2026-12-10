@@ -1,0 +1,2631 @@
+@* Open files.
+
+A program names everything it has opened, a file, a device, a pipe or a
+socket, by a descriptor, and every later call on it passes that number. {\it
+Files and directories\/} gave the kinds of descriptor and the open-file
+descriptions behind them. This chapter builds the rest: the table of
+descriptors each process holds, and every call that acts on a descriptor, to
+open, copy, close, read, write, poll, seek or stat.
+
+@ Each process keeps its descriptors in a {\it slice\/}@^descriptor slice@>
+of 256 entries, |FS_MAX_FDS|, and a descriptor is the index of its entry
+there. A {\it descriptor entry\/}@^descriptor entry@> is five octas: whether
+the slot is in use, the object, the address of the open-file description, the
+kind, and the descriptor's own flags. A slice therefore takes
+|FS_FD_TABLE_SIZE| bytes. The object field is named for an inode,
+|FS_FD_INUM_OFF|, but it holds whatever the kind names: an inode number, a
+RAMFS slot, the mount of a RAMFS directory, a pipe, a socket, or 0 for a
+device. The three descriptors a process starts with, on the console, have no
+description, and their entries hold 0 in place of its address. The one flag
+an entry keeps is {\it close-on-exec\/}: an exec that replaces the program
+closes a descriptor that has it.
+
+@<Constants@>=
+const FS_MAX_FDS = 256;
+const FS_FD_INUSE_OFF = 0;
+const FS_FD_INUM_OFF = 8;
+const FS_FD_OPEN_OFF = 16;
+const FS_FD_KIND_OFF = 24;
+const FS_FD_FLAGS_OFF = 32;
+const FS_FD_ENTRY_SIZE = 40;
+const FS_FD_TABLE_SIZE = 10240;
+
+@ Reading, writing, |poll|, seek and stat each do different work for each
+kind. Rather than test the kind in every call, the kernel keeps a table of
+kinds as data. |FsKinds| gives each kind a row of five octabytes, the row of
+kind~$k$ starting |FD_ROW_SIZE| times $k$ bytes in, and every call whose work
+depends on the kind fetches the row and goes where it says. The first four
+octabytes name procedures that take the descriptor's entry: the one that
+reads, the one that writes, the one that says whether |poll| would find the
+descriptor ready, and the one that fills the status record of |FsStat|. The
+fifth is 1 for a kind whose description holds a position that a seek may
+set, and 0 for a stream. So each of these calls finds its code with one load
+and calls it through a register, whatever the kind. Where a kind cannot be
+read or written the row names |FsRefused|, which answers $-$|ERR_BADF|.
+|FsAtEnd| answers 0, end of file, for |/dev/null| and |/dev/fb|, and
+|FsRefusedDir| refuses a RAMFS directory's bytes with |ERR_ISDIR|.
+
+The rows name procedures defined further on, with reading, writing and
+status. The table has a fixed address of its own in the kernel address map,
+|FsKindsAddr|, and the code reaches it by that address.
+
+@<Constants@>=
+const FD_ROW_READ = 0;
+const FD_ROW_WRITE = 8;
+const FD_ROW_POLL = 16;
+const FD_ROW_STAT = 24;
+const FD_ROW_SEEK = 32;
+const FD_ROW_SIZE = 40;
+
+@ @<Procedures@>=
+data = FsKindsAddr:
+octa FsKinds
+  FsReadFile,    FsWriteFile,    FsPollAlways,    FsStatInode,    1, # 0 file
+  FsReadPipe,    FsRefused,      FsPollPipeRead,  FsStatPipe,     0, # 1 pipe read
+  FsRefused,     FsWritePipe,    FsPollPipeWrite, FsStatPipe,     0, # 2 pipe write
+  FsReadConsole, FsRefused,      FsPollConsoleIn, FsStatDevice,   0, # 3 console in
+  FsRefused,     FsWriteConsole, FsPollAlways,    FsStatDevice,   0, # 4 console out
+  FsAtEnd,       FsWriteSink,    FsPollAlways,    FsStatDevice,   0, # 5 null
+  FsReadZero,    FsWriteSink,    FsPollAlways,    FsStatDevice,   0, # 6 zero
+  FsReadRamfs,   FsWriteRamfs,   FsPollAlways,    FsStatRamfs,    1, # 7 RAMFS file
+  FsRefusedDir,  FsRefused,      FsPollAlways,    FsStatRamfsDir, 1, # 8 RAMFS dir
+  FsAtEnd,       FsWriteFb,      FsPollFb,        FsStatDevice,   1, # 9 fb
+  FsReadInput,   FsRefused,      FsPollInput,     FsStatDevice,   0, # 10 input
+  FsReadSocket,  FsWriteSocket,  FsPollSocket,    FsStatSocket,   0, # 11 socket
+  FsReadConsole, FsWriteConsole, FsPollConsole,   FsStatDevice,   0; # 12 console
+end
+
+@ The slices of all |MAX_PROCS| processes lie end to end from
+|FsFdTableAddr|, in order of pid. That is some 10 megabytes, too large to fit
+between the kernel's other fixed data, so the kernel address map ({\it
+Appendix: the kernel address map and machine configuration\/}) gives the
+table a region of its own, above the process table.
+
+The open-file descriptions of {\it Files and directories\/} come next, in a
+region of their own, and the names of DEVFS follow them there.
+
+@<Kernel data@>=
+loc FsFdTableAddr;
+reserve FS_FD_TABLE_SIZE * MAX_PROCS;
+@<Open-file description table@>
+@<DEVFS names@>
+
+@ A few rules hold for every call that follows.
+
+A call answers a number that is at least 0, or a negated error code. An
+error code named below as a call's answer is meant negated: a call that
+fails with |ERR_MFILE| answers $-19$. A read or a write answers a byte count,
+with 0 for end of file; an open or a |dup| answers a descriptor. Only the
+helpers for the stock simulator's I/O calls, |FsSimGets|, |FsSimOpen| and
+|FsSimSeek|, answer $-1$ for a failure instead, as the simulator does.
+
+A descriptor is {\it valid\/} when it is at least 0, below |FS_MAX_FDS|, and
+in use in the caller's slice. |FsFdEntry| decides that for every call, and a
+descriptor that is not valid fails with |ERR_BADF|.
+
+A descriptor with the non-blocking flag set never parks: a read or write
+that would wait fails with |ERR_AGAIN| instead.
+
+@* The descriptor table.
+
+Every call on a descriptor must first find the caller's slice and the entry
+in it, and every open must find two free things: a slot in the slice, which
+becomes the descriptor, and an open-file description. The procedures of this
+group do that, and check each descriptor a call is given.
+
+@ |FsFdSlice| answers the address of a process's slice, and
+|FsCurrentFdBase| that of the caller's. When no process is running,
+|CurrentPid| is negative and the kernel uses pid~0's slice, so descriptor
+calls work at boot, before the first process exists.
+
+@<Procedures@>=
+def FsFdSlice($pid) -> $base:
+  $base = $pid * FS_FD_TABLE_SIZE;
+  $base = $base + FsFdTableAddr;
+  return $base;
+end
+
+def FsCurrentFdBase() -> $base:
+  register $pid;
+
+  $pid = [&CurrentPid].o;
+  goto Running if $pid is nonneg;
+  $pid = 0;
+  Running:
+  $base = call FsFdSlice($pid);
+  return $base;
+end
+
+@ Four procedures walk every slot of a slice: the boot step that clears
+pid~0's, the close-on-exec sweep, the fork's count of what the child shares,
+and the release at exit. All four walk it the same way. |$entry| steps by
+|FS_FD_ENTRY_SIZE| from the slice's start to |$end|, |FS_FD_TABLE_SIZE|
+bytes on, and those that act on open descriptors pass over a slot whose
+in-use word is 0.
+
+@ |FsInitFdTableForPid| marks every slot of one slice free. Only pid~0's
+slice is prepared this way, at boot. A forked child's slice is a copy of its
+parent's, and the sweep at exit leaves every slot of an ended process free
+for the next process with that pid, so no other slice ever needs it. A loop
+at boot over all |MAX_PROCS| slices would clear a quarter of a million
+entries, of which only pid~0's 256 are in use.
+
+Only the in-use word is cleared. A claim stamps the rest of the slot, and
+every reader looks at the in-use word first.
+
+@<Procedures@>=
+def FsInitFdTableForPid($pid):
+  register $entry, $end, $tmp;
+
+  $entry = call FsFdSlice($pid);
+  $end = $entry + FS_FD_TABLE_SIZE;
+  Loop:
+  [$entry + FS_FD_INUSE_OFF].o = 0;
+  $entry = $entry + FS_FD_ENTRY_SIZE;
+  $tmp = $entry cmp $end;
+  goto Loop if $tmp is nonzero;
+  return;
+end
+
+@ |FsInit| is the boot call for what a descriptor can lead to: pid~0's
+slice, the mount table and the RAMFS arena. The description table needs no
+call, since |FsOpenHigh| starts at 0, nor do the pipe pool and the socket
+table, which are zero in the loaded image.
+
+@<Procedures@>=
+def FsInit():
+  call FsInitFdTableForPid(0);
+  call VfsInit();
+  call RamfsInit();
+  return;
+end
+
+@ |FsFdClaimKind| claims the lowest free slot of the caller's slice for an
+object of kind |$kind|, and answers its index, the new descriptor, or
+|ERR_MFILE| when all 256 are taken. The slot gets no description and no
+flags. The flags word must be cleared here: the slot's last holder may have
+left the close-on-exec bit set, and the slice was prepared, if at all, with
+only its in-use words cleared. A slot claimed this way gets its description
+from the caller, as |FsFdClaimOpen| below does.
+
+Taking the lowest free number is what the shell relies on to move a
+descriptor: it closes standard output, fd~1, and the next descriptor it makes
+can only be fd~1.
+
+@<Procedures@>=
+def FsFdClaimKind($inum, $kind) -> $fd:
+  register $i, $addr, $inUse, $tmp, $base;
+
+  $base = call FsCurrentFdBase();
+  $i = 0;
+  Scan:
+  $tmp = $i cmp FS_MAX_FDS;
+  goto Full if $tmp is zero;
+
+  $addr = $i * FS_FD_ENTRY_SIZE;
+  $addr = $addr + $base;
+  $addr = $addr + FS_FD_INUSE_OFF;
+  $inUse = [$addr].o;
+  goto Got if $inUse is zero;
+
+  $i = $i + 1;
+  goto Scan;
+
+  Got:
+  $addr = $i * FS_FD_ENTRY_SIZE;
+  $addr = $addr + $base;
+  $tmp = $addr + FS_FD_INUSE_OFF;
+  $inUse = 1;
+  [$tmp].o = $inUse;
+  $tmp = $addr + FS_FD_INUM_OFF;
+  [$tmp].o = $inum;
+  [$addr + FS_FD_OPEN_OFF].o = 0;
+  [$addr + FS_FD_KIND_OFF].o = $kind;
+
+  $tmp = $addr + FS_FD_FLAGS_OFF;
+  $inUse = 0;
+  [$tmp].o = $inUse;
+
+  $fd = $i;
+  return $fd;
+
+  Full:
+  $fd = -ERR_MFILE;
+  return $fd;
+end
+
+@ The first process expects descriptors 0, 1 and 2 to be open already:
+standard input reads the cooked tty, and standard output and standard error
+write the console. Boot calls |FsSeedStdioFds| once, after |FsInit|, and every
+later process inherits the three through fork. They have no object and no
+description. The slice is empty when boot calls it, so the three claims get
+descriptors 0, 1 and 2 by the lowest-free rule.
+
+@<Constants@>=
+const STDIN_FD  = 0;
+const STDOUT_FD = 1;
+const STDERR_FD = 2;
+
+@<Procedures@>=
+def FsSeedStdioFds():
+  register $fd;
+
+  $fd = call FsFdClaimKind(0, FD_KIND_CONSOLE_IN);
+  $fd = call FsFdClaimKind(0, FD_KIND_CONSOLE_OUT);
+  $fd = call FsFdClaimKind(0, FD_KIND_CONSOLE_OUT);
+  return;
+end
+
+@ |FsFdEntry| is the validity test. It answers the address of
+descriptor |$fd|'s entry in the caller's slice, or 0 when the descriptor is not
+valid. A negative descriptor is refused like one that is too large; it would
+otherwise reach below the slice, into another process's. The address stays
+good for the whole call, since the table never moves. A call that parks runs
+again from the start when it wakes, so it never resumes with an address
+taken before.
+
+@<Procedures@>=
+def FsFdEntry($fd) -> $addr:
+  register $base, $tmp;
+
+  $addr = 0;
+  goto Done if $fd is neg;
+  $tmp = $fd cmp FS_MAX_FDS;
+  goto Done if $tmp is nonneg;
+
+  $base = call FsCurrentFdBase();
+  $addr = $fd * FS_FD_ENTRY_SIZE;
+  $addr = $addr + $base;
+  $tmp = [$addr + FS_FD_INUSE_OFF].o;
+  goto Done if $tmp is nonzero;
+  $addr = 0;
+
+  Done:
+  return $addr;
+end
+
+@ |FsFdKind| answers a descriptor's kind, for a caller that branches on it
+before it does anything else. A descriptor that is not valid answers
+$-$|ERR_BADF|, which is no kind, so such a caller tests the sign first.
+
+@<Procedures@>=
+def FsFdKind($fd) -> $kind:
+  register $addr;
+
+  $kind = -ERR_BADF;
+  $addr = call FsFdEntry($fd);
+  goto Done if $addr is zero;
+  $kind = [$addr + FS_FD_KIND_OFF].o;
+
+  Done:
+  return $kind;
+end
+
+@ |FsFdRow| answers the address of the row of |FsKinds| for the kind of the
+entry at |$entry|. Every entry in use holds one of the thirteen kinds, so the
+row is always in the table.
+
+@<Procedures@>=
+def FsFdRow($entry) -> $row:
+  $row = [$entry + FS_FD_KIND_OFF].o;
+  $row = $row * FD_ROW_SIZE;
+  $row = $row + FsKindsAddr;
+  return $row;
+end
+
+@ Two flags exist. |FD_FLAG_CLOEXEC|, close-on-exec, lives in the entry's
+flags word, which a claim clears. |FD_FLAG_NONBLOCK| lives in the
+description's flags, where the copies made by |dup| and fork share it.
+|FsFdNonblock| answers the non-blocking flag of the entry at |$entry|, and 0
+for a descriptor without a description; the read and write paths ask it before
+they park.
+
+@<Constants@>=
+const FD_FLAG_NONBLOCK = 1;
+const FD_FLAG_CLOEXEC = 2;
+
+@<Procedures@>=
+def FsFdNonblock($entry) -> $flag:
+  $flag = [$entry + FS_FD_OPEN_OFF].o;
+  goto Done if $flag is zero;
+  $flag = [$flag + OPEN_FLAGS_OFF].o;
+  Done:
+  return $flag;
+end
+
+@ |FsOpenAlloc| hands out an open-file description. It takes the lowest free
+entry below |FsOpenHigh|, or failing that the entry at |FsOpenHigh|, which it
+then moves up by one. The entry starts with one reference, for the
+descriptor its caller is about to claim, and grants the access |$access|.
+The call answers the entry's address, or 0 when the table is full.
+
+@<Procedures@>=
+def FsOpenAlloc($kind, $object, $access) -> $open:
+  register $end, $tmp;
+
+  $open = FsOpenTableAddr;
+  $end = [&FsOpenHigh].o;
+  $end = $end * OPEN_ENTRY_SIZE;
+  $end = $end + FsOpenTableAddr;
+  Scan:
+  $tmp = $open cmp $end;
+  goto Grow if $tmp is zero;
+  $tmp = [$open + OPEN_REFS_OFF].o;
+  goto Claim if $tmp is zero;
+  $open = $open + OPEN_ENTRY_SIZE;
+  goto Scan;
+
+  Grow:
+  $tmp = [&FsOpenHigh].o;
+  $tmp = $tmp cmp FS_MAX_OPEN;
+  goto Full if $tmp is zero;
+  $tmp = [&FsOpenHigh].o;
+  $tmp = $tmp + 1;
+  [&FsOpenHigh].o = $tmp;
+
+  Claim:
+  $tmp = 1;
+  [$open + OPEN_REFS_OFF].o = $tmp;
+  [$open + OPEN_OFFSET_OFF].o = 0;
+  [$open + OPEN_KIND_OFF].o = $kind;
+  [$open + OPEN_OBJECT_OFF].o = $object;
+  [$open + OPEN_ACCESS_OFF].o = $access;
+  [$open + OPEN_FLAGS_OFF].o = 0;
+  return $open;
+
+  Full:
+  $open = 0;
+  return $open;
+end
+
+@ |FsOpenRelease| drops one descriptor's reference to the description at
+|$open|, and the last reference frees the entry. If that was the last open of
+a file whose names are all gone, the file goes with it. An NNFS inode with no
+links goes through |FsInodeDrop|, in a transaction of its own; a RAMFS slot
+marked unlinked is cleared. An unlinked inode still open when the machine
+stops stays allocated on the disk until the next mount frees it.
+
+@<Procedures@>=
+def FsOpenRelease($open):
+  register $kind, $object, $slot, $inUse, $count, $tmp;
+
+  $tmp = [$open + OPEN_REFS_OFF].o;
+  $tmp = $tmp - 1;
+  [$open + OPEN_REFS_OFF].o = $tmp;
+  goto Done if $tmp is nonzero;
+  $kind = [$open + OPEN_KIND_OFF].o;
+  $object = [$open + OPEN_OBJECT_OFF].o;
+  $tmp = $kind cmp FD_KIND_RAMFS;
+  goto Ramfs if $tmp is zero;
+  $tmp = $kind cmp FD_KIND_FILE;
+  goto Done if $tmp is nonzero;
+
+  $tmp = call NnfsInodeAddr($object);
+  $tmp = [$tmp + NNFS_INODE_NLINK_OFF].o;
+  goto Done if $tmp is nonzero;
+  call NnfsTxnBegin();
+  call FsInodeDrop($object);
+  $tmp = call NnfsTxnCommit();
+  goto Done;
+
+  Ramfs:
+  $slot = call RamfsSlotAddr($object);
+  $inUse = [$slot + RAMFS_INUSE_OFF].o;
+  $tmp = $inUse cmp RAMFS_SLOT_UNLINKED;
+  goto Done if $tmp is nonzero;
+  $count = call FsOpenCount(FD_KIND_RAMFS, $object);
+  goto Done if $count is nonzero;
+  [$slot + RAMFS_INUSE_OFF].o = 0;
+  Done:
+  return;
+end
+
+@ |FsFdClaimOpen| claims a descriptor of kind |$kind| on |$object| and gives
+it a fresh description granting |$access|. Either can run out, and either way
+the call fails with |ERR_MFILE|. When the slice is the one that is full, the
+description goes straight back.
+
+@<Procedures@>=
+def FsFdClaimOpen($object, $kind, $access) -> $fd:
+  register $open, $addr;
+
+  $fd = -ERR_MFILE;
+  $open = call FsOpenAlloc($kind, $object, $access);
+  goto Done if $open is zero;
+  $fd = call FsFdClaimKind($object, $kind);
+  $addr = call FsFdEntry($fd);
+  goto NoFd if $addr is zero;
+  [$addr + FS_FD_OPEN_OFF].o = $open;
+  goto Done;
+
+  NoFd:
+  call FsOpenRelease($open);
+  Done:
+  return $fd;
+end
+
+@* Opening a path.
+
+Opening turns a path into a descriptor. The path's mount decides what the
+descriptor names: on NNFS an inode, found by the path walk and checked
+against its permission bits; on DEVFS a device, known by its name alone; on
+RAMFS a slot of the arena, or the mount's directory itself. In each case the
+open ends in |FsFdClaimOpen|, with the kind, the object and the access the
+description is to grant.
+
+@ |FsOpenInode| opens inode |$inum|, and its description grants every access
+the file's mode allows the caller: read if |FsCheckPerm| allows it, and write
+as well, on anything but a directory. Only when neither is allowed does the
+open fail, with |ERR_ACCES|. The calls that open for a process then cut the
+description down to the access they asked for, with |FsOpenNarrow| below. A
+directory is never opened for writing: its blocks hold entries, and only the
+calls of {\it The name tree\/} change them.
+
+@<Procedures@>=
+def FsOpenInode($inum) -> $fd:
+  register $inode, $access, $tmp;
+
+  $fd = -ERR_ACCES;
+  $access = 0;
+  $inode = call NnfsInodeAddr($inum);
+  $tmp = call FsCheckPerm($inode, FS_PERM_R);
+  goto Write if $tmp is nonzero;
+  $access = FS_PERM_R;
+  Write:
+  $tmp = [$inode + NNFS_INODE_MODE_OFF].o;
+  $tmp = $tmp cmp FS_MODE_DIR;
+  goto Claim if $tmp is zero;
+  $tmp = call FsCheckPerm($inode, FS_PERM_W);
+  goto Claim if $tmp is nonzero;
+  $access = $access | FS_PERM_W;
+  Claim:
+  goto Done if $access is zero;
+  $fd = call FsFdClaimOpen($inum, FD_KIND_FILE, $access);
+  Done:
+  return $fd;
+end
+
+@ The kernel also serves the I/O calls of the stock MMIX simulator, so that a
+program written for the simulator runs unchanged (see {\it The simulator's
+I/O traps\/}). Three of them, |Fgets|, |Fopen| and |Fseek|, need help from
+this chapter.
+
+|FsSimGets| serves |Fgets|. It reads up to a linefeed, or up to the last
+byte that leaves room for the terminating zero. A read may park, and the call
+then runs again from the start, so the PCB keeps the number of bytes already
+read. The procedure answers the byte count, or $-1$ on an error or on end of
+file before the first byte.
+
+@<Procedures@>=
+def FsSimGets($fd, $buf, $size) -> $count:
+  register $pid, $saved, $tmp, $addr, $n;
+  $pid = [&CurrentPid].o;
+  $saved = 0;
+  $count = 0;
+  goto Loop if $pid is neg;
+  $saved = call ProcessPcbAddr($pid);
+  $saved = $saved + PCB_SIM_FGETS_COUNT_OFF;
+  $count = [$saved].o;
+  Loop:
+  $tmp = $size - 1;
+  $tmp = $count cmp $tmp;
+  goto Terminate if $tmp is nonneg;
+  goto Read if $saved is zero;
+  [$saved].o = $count;
+  Read:
+  $addr = $buf + $count;
+  $n = call FsRead($fd, $addr, 1);
+  goto Error if $n is neg;
+  goto Eof if $n is zero;
+  $count = $count + 1;
+  $tmp = [$addr].bu;
+  $tmp = $tmp cmp #0A;
+  goto Loop if $tmp is nonzero;
+  Terminate:
+  $addr = $buf + $count;
+  [$addr].bu = 0;
+  goto Done;
+  Eof:
+  goto Terminate if $count is nonzero;
+  Error:
+  $count = -1;
+  Done:
+  goto Return if $saved is zero;
+  [$saved].o = 0;
+  Return:
+  return $count;
+end
+
+@ The count is the last field of the PCB. A signal that ends the wait, and a
+fork, set it to zero.
+
+@<Constants@>=
+const PCB_SIM_FGETS_COUNT_OFF = 360;  # prefix retained across a parked simulator Fgets
+
+@ |FsSimOpenAccess| answers the access an |Fopen| mode asks for: |FS_PERM_R|
+for the two reading modes, |FS_PERM_RW| for the one that reads and writes,
+and |FS_PERM_W| for the rest. The pledge check on |Fopen| and |FsSimOpen|
+both decode the mode through it.
+
+@<Procedures@>=
+def FsSimOpenAccess($mode) -> $access:
+  register $tmp;
+  $access = FS_PERM_R;
+  $tmp = $mode cmp SIM_FOPEN_MODE_TEXTREAD;
+  return $access if $tmp is zero;
+  $tmp = $mode cmp SIM_FOPEN_MODE_BINREAD;
+  return $access if $tmp is zero;
+  $access = FS_PERM_RW;
+  $tmp = $mode cmp SIM_FOPEN_MODE_BINRW;
+  return $access if $tmp is zero;
+  $access = FS_PERM_W;
+  return $access;
+end
+
+@ |FsSimOpen| serves |Fopen|. It binds the file named by a zero-terminated
+string to the handle |$handle| that the program chose. A simulator handle is
+a descriptor number, so the file is opened as a descriptor, after whatever
+the handle held is closed, and moved onto the handle with |FsDup2| unless it
+landed there already. A writing mode creates a missing file or truncates an
+existing one. The simulator expects 0 for success and $-1$ for failure.
+
+The file is found by |FsOpen|, which opens a bare name in the root
+directory, found by |FsLookup|, and answers |ERR_NOENT| when there is none.
+The description it returns grants all that |FsOpenInode| allows. |FsSimOpen|
+cuts it down to the access of the mode with |FsOpenNarrow|, and the |open|
+system call cuts it down to reading.
+
+@<Procedures@>=
+def FsSimOpen($path, $mode, $handle) -> $ret:
+  register $len, $addr, $tmp, $fd, $access;
+  $ret = -1;
+  goto Done if $mode is neg;
+  $tmp = $mode cmp SIM_FOPEN_MODE_BINRW;
+  goto Done if $tmp is pos;
+  goto Done if $handle is neg;
+  $tmp = $handle cmp FS_MAX_FDS;
+  goto Done if $tmp is nonneg;
+  $len = 0;
+  Scan:
+  $tmp = $len cmp FS_NAME_MAX;
+  goto Done if $tmp is pos;
+  $addr = $path + $len;
+  $tmp = call VmUserBufferReady($addr, 1, 0);
+  goto Done if $tmp is zero;
+  $tmp = [$addr].bu;
+  goto Open if $tmp is zero;
+  $len = $len + 1;
+  goto Scan;
+  Open:
+  $access = call FsSimOpenAccess($mode);
+  $tmp = call FsClose($handle);
+  $fd = call FsOpen($path, $len);
+  goto HaveFile if $fd is nonneg;
+  $tmp = $access & FS_PERM_W;
+  goto Done if $tmp is zero;
+  $tmp = call FsCreate($path, $len);
+  goto Done if $tmp is neg;
+  $fd = call FsOpen($path, $len);
+  goto Done if $fd is neg;
+  HaveFile:
+  $fd = call FsOpenNarrow($fd, $access);
+  goto Done if $fd is neg;
+  $tmp = $access & FS_PERM_W;
+  goto Bind if $tmp is zero;
+  $tmp = call FsTruncate($fd);
+  goto CloseFail if $tmp is neg;
+  Bind:
+  $tmp = $fd cmp $handle;
+  goto Success if $tmp is zero;
+  $tmp = call FsDup2($fd, $handle);
+  goto CloseFail if $tmp is neg;
+  $tmp = call FsClose($fd);
+  Success:
+  $ret = 0;
+  Done:
+  return $ret;
+  CloseFail:
+  $tmp = call FsClose($fd);
+  return $ret;
+end
+
+def FsOpen($nameAddr, $nameLen) -> $fd:
+  register $inum;
+
+  $fd = -ERR_NOENT;
+  $inum = call FsLookup($nameAddr, $nameLen);
+  goto Done if $inum is zero;
+  $fd = $inum;
+  goto Done if $inum is neg;
+  $fd = call FsOpenInode($inum);
+  Done:
+  return $fd;
+end
+
+@ |FsOpenPath| opens the file, directory or device that a path names. Like
+every call that takes a path, it begins by asking |VfsResolveMount| for the
+path's mount, and the filesystem type it answers picks one of three ways to
+open. A path that names nothing fails with |ERR_NOENT|, on every mount, and
+an NNFS path that runs through a file with |ERR_NOTDIR|.
+
+The caller says what it wants the descriptor for: |$want| is |FS_PERM_R|,
+|FS_PERM_W| or both, and anything else fails with |ERR_INVAL|.
+|FsOpenPathObject| does the work that depends on the filesystem and finds
+what the file's mode grants this caller. If that does not cover all of
+|$want|, the open fails with |ERR_ACCES|. Otherwise the description keeps
+exactly |$want|, so a file opened for reading cannot be written through its
+descriptor, whoever owns it. Before the call arrives here, the system call
+has already held the same |$want| against the caller's pledge and its
+unveiled paths.
+
+|FsOpenNarrow| is that last step, and the |open| system call and the
+simulator's |Fopen| end in it too. It passes a failed open through
+unchanged; it closes a descriptor whose description does not grant all of
+|$want| and answers |ERR_ACCES|; and it leaves any other descriptor's
+description granting |$want| and nothing more. Every descriptor a process
+opens on a file therefore holds just the access its call asked for, which
+its pledge and its unveiled paths allowed.
+
+@<Procedures@>=
+def FsOpenPath($pathAddr, $pathLen, $want) -> $fd:
+  register $access;
+  $fd = -ERR_INVAL;
+  goto Done if $want is zero;
+  $access = $want andn FS_PERM_RW;
+  goto Done if $access is nonzero;
+  $fd = call FsOpenPathObject($pathAddr, $pathLen);
+  $fd = call FsOpenNarrow($fd, $want);
+  Done:
+  return $fd;
+end
+
+def FsOpenNarrow($fd, $want) -> $ret:
+  register $open, $access, $err, $tmp;
+  $ret = $fd;
+  goto Done if $fd is neg;
+  $open = call FsFdEntry($fd);
+  $open = [$open + FS_FD_OPEN_OFF].o;
+  $access = [$open + OPEN_ACCESS_OFF].o;
+  $access = $access & $want;
+  $tmp = $access cmp $want;
+  goto Refused if $tmp is nonzero;
+  [$open + OPEN_ACCESS_OFF].o = $want;
+  Done:
+  return $ret;
+  Refused:
+  $err = call FsClose($fd);
+  $ret = -ERR_ACCES;
+  return $ret;
+end
+
+def FsOpenPathObject($pathAddr, $pathLen) -> $fd:
+  register $inum, $tmp, $devKind, $fsType, $relAddr, $relLen, $ramfsIdx, $mount;
+
+  @<Find the path's mount and branch on its filesystem@>
+  @<Open a file on NNFS, checking its permission bits@>
+  @<Open a device by its DEVFS name@>
+  @<Open a RAMFS file or a RAMFS directory@>
+
+  Miss:
+  $fd = -ERR_NOENT;
+  return $fd;
+end
+
+@<Find the path's mount and branch on its filesystem@>=
+$fsType = call VfsResolveMount($pathAddr, $pathLen);
+$tmp = $fsType cmp VFS_FS_DEVFS;
+goto Devfs if $tmp is zero;
+$tmp = $fsType cmp VFS_FS_RAMFS;
+goto Ramfs if $tmp is zero;
+
+@ On NNFS the path walk finds the inode, and |FsOpenInode| checks and records
+the access. The inode may be a directory as readily as a file; a directory
+descriptor is what |FsReadDirFd| reads.
+
+@<Open a file on NNFS, checking its permission bits@>=
+$inum = call FsLookupPath($pathAddr, $pathLen);
+$fd = $inum;
+goto NnfsOut if $inum is neg;
+$fd = call FsOpenInode($inum);
+NnfsOut:
+return $fd;
+
+@ A device has no inode and no permission bits. Its descriptor's object is 0,
+and its description grants read and write both; a device that cannot be read
+or written refuses the call itself, as the table of kinds shows. The two
+devices backed by memory-mapped hardware, the framebuffer and the input
+device, are probed first. Each has a probe register that reads a magic octa
+when the device is there, as the disk has. When the probe finds no device,
+the open fails as for a name that does not exist, so the kernel runs
+unchanged on a simulator that has neither.
+
+@<Open a device by its DEVFS name@>=
+Devfs:
+$relAddr = [&VfsResolveRelAddr].o;
+$relLen = [&VfsResolveRelLen].o;
+$devKind = call DevfsLookupKind($relAddr, $relLen);
+goto Miss if $devKind is neg;
+
+$tmp = $devKind cmp FD_KIND_FB;
+goto CheckFbProbe if $tmp is zero;
+$tmp = $devKind cmp FD_KIND_INPUT;
+goto CheckInputProbe if $tmp is zero;
+goto DevfsClaim;
+
+CheckFbProbe:
+$tmp = call DeviceProbe(FbProbeAddr, FB_PROBE_MAGIC);
+goto Miss if $tmp is zero;
+goto DevfsClaim;
+
+CheckInputProbe:
+$tmp = call DeviceProbe(InputProbeAddr, INPUT_PROBE_MAGIC);
+goto Miss if $tmp is zero;
+
+DevfsClaim:
+$fd = call FsFdClaimOpen(0, $devKind, FS_PERM_RW);
+return $fd;
+
+@ On RAMFS an empty remainder names the mount's directory, |/tmp| itself for
+the boot mount, and any other remainder a slot of that mount, found by
+|RamfsFindSlot|. The directory's descriptor keeps the mount's index as its
+object, so that a listing shows that mount's files alone. RAMFS keeps no
+permission bits either, so its descriptions too grant read and write.
+
+@<Open a RAMFS file or a RAMFS directory@>=
+Ramfs:
+$relAddr = [&VfsResolveRelAddr].o;
+$relLen = [&VfsResolveRelLen].o;
+$mount = [&VfsResolveMountIdx].o;
+goto RamfsDir if $relLen is zero;
+$ramfsIdx = call RamfsFindSlot($mount, $relAddr, $relLen);
+goto Miss if $ramfsIdx is neg;
+$fd = call FsFdClaimOpen($ramfsIdx, FD_KIND_RAMFS, FS_PERM_RW);
+return $fd;
+
+RamfsDir:
+$fd = call FsFdClaimOpen($mount, FD_KIND_RAMFS_DIR, FS_PERM_RW);
+return $fd;
+
+@* Copying and releasing descriptors.
+
+A shell sets up a pipeline by copying descriptors and closing them, and a
+fork hands a child copies of all its parent's. What a descriptor holds, its
+description and its pipe end or socket, must outlive every copy and go when
+the last one does. A descriptor is copied by |dup| and |dup2|, and a whole
+slice by fork. It is released by close, by the close-on-exec sweep of exec,
+and by the sweep at exit. A copy adds one reference to each thing the
+descriptor holds, and a release drops one. The last reference lets the thing
+go.
+
+@ Three things count the references to them: an open-file description, a pipe
+end and a socket. A pipe end's count says how many descriptors hold it, and a
+pipe whose write end has no holder left is at end of file for its readers, so
+the counts must come out right on every path that copies or closes a
+descriptor. A connected socket holds one reference to each of its two pipes,
+however many descriptors name it, and counts those descriptors itself.
+
+|FsFdAddRef| adds the references that one more copy of the entry at |$entry|
+brings: one to its description, if it has one, and one to its pipe end or
+socket. |FsFdRelease| is the inverse. It drops the same references and frees
+the slot.
+
+@<Procedures@>=
+def FsFdAddRef($entry):
+  register $kind, $object, $tmp;
+
+  $tmp = [$entry + FS_FD_OPEN_OFF].o;
+  goto Kind if $tmp is zero;
+  $kind = [$tmp + OPEN_REFS_OFF].o;
+  $kind = $kind + 1;
+  [$tmp + OPEN_REFS_OFF].o = $kind;
+
+  Kind:
+  $kind = [$entry + FS_FD_KIND_OFF].o;
+  $object = [$entry + FS_FD_INUM_OFF].o;
+  $tmp = $kind cmp FD_KIND_PIPE_RD;
+  goto Pipe if $tmp is zero;
+  $tmp = $kind cmp FD_KIND_PIPE_WR;
+  goto Pipe if $tmp is zero;
+  $tmp = $kind cmp FD_KIND_SOCKET;
+  goto Done if $tmp is nonzero;
+  call SocketAddRef($object);
+  goto Done;
+
+  Pipe:
+  call PipeAddRef($object, $kind);
+
+  Done:
+  return;
+end
+
+def FsFdRelease($entry):
+  register $kind, $object, $tmp;
+
+  $tmp = [$entry + FS_FD_OPEN_OFF].o;
+  goto Kind if $tmp is zero;
+  call FsOpenRelease($tmp);
+
+  Kind:
+  $kind = [$entry + FS_FD_KIND_OFF].o;
+  $object = [$entry + FS_FD_INUM_OFF].o;
+  $tmp = $kind cmp FD_KIND_PIPE_RD;
+  goto Pipe if $tmp is zero;
+  $tmp = $kind cmp FD_KIND_PIPE_WR;
+  goto Pipe if $tmp is zero;
+  $tmp = $kind cmp FD_KIND_SOCKET;
+  goto Free if $tmp is nonzero;
+  call SocketRelease($object);
+  goto Free;
+
+  Pipe:
+  call PipeReleaseFd($object, $kind);
+
+  Free:
+  [$entry + FS_FD_INUSE_OFF].o = 0;
+  return;
+end
+
+@ |FsClose| releases one valid descriptor through |FsFdRelease| and answers
+0. Only the last reference lets go of what it holds: a description frees its
+entry, as |FsOpenRelease| showed; a pipe end frees the pipe once neither end
+has a holder; a socket gives up its two pipe ends, its backlog or its port,
+as {\it Loopback sockets\/} tells. A broken connection needs no code of its
+own, because releasing the last write end wakes a peer parked in a read,
+exactly as for a plain pipe.
+
+@<Procedures@>=
+def FsClose($fd) -> $err:
+  register $addr;
+
+  $err = -ERR_BADF;
+  $addr = call FsFdEntry($fd);
+  goto Done if $addr is zero;
+  call FsFdRelease($addr);
+  $err = 0;
+  Done:
+  return $err;
+end
+
+@ A successful exec closes every descriptor marked close-on-exec, through
+|FsCloseCloexecFds|. The process keeps its pid and its slice across the new
+image, so the sweep is a plain walk over the caller's slice that closes each
+marked descriptor in turn, releasing it as a close does.
+
+@<Procedures@>=
+def FsCloseCloexecFds():
+  register $entry, $end, $tmp;
+
+  $entry = call FsCurrentFdBase();
+  $end = $entry + FS_FD_TABLE_SIZE;
+  Loop:
+  $tmp = [$entry + FS_FD_INUSE_OFF].o;
+  goto Next if $tmp is zero;
+  $tmp = [$entry + FS_FD_FLAGS_OFF].o;
+  $tmp = $tmp & FD_FLAG_CLOEXEC;
+  goto Next if $tmp is zero;
+  call FsFdRelease($entry);
+  Next:
+  $entry = $entry + FS_FD_ENTRY_SIZE;
+  $tmp = $entry cmp $end;
+  goto Loop if $tmp is nonzero;
+  return;
+end
+
+@ |FsDup| copies a descriptor onto the lowest free slot. A pipe's two
+descriptors come back with whatever numbers were free, and a shell that wants
+the write end as a child's standard output closes fd~1 first; the copy then
+has nowhere to go but fd~1.
+
+The copy has the source's object, kind and description, so a read or a seek
+through either moves the one offset both see, and |FsFdAddRef| adds the
+references it brings. It has no flags: a claim clears them. A source that is
+not valid fails with |ERR_BADF|, and a full slice with |ERR_MFILE|, as an
+open does.
+
+@<Procedures@>=
+def FsDup($fd) -> $new:
+  register $addr, $inum, $open, $kind, $tmp;
+
+  $new = -ERR_BADF;
+  $addr = call FsFdEntry($fd);
+  goto Done if $addr is zero;
+  $inum = [$addr + FS_FD_INUM_OFF].o;
+  $open = [$addr + FS_FD_OPEN_OFF].o;
+  $kind = [$addr + FS_FD_KIND_OFF].o;
+
+  $new = call FsFdClaimKind($inum, $kind);
+  $addr = call FsFdEntry($new);
+  goto Done if $addr is zero;
+  [$addr + FS_FD_OPEN_OFF].o = $open;
+  call FsFdAddRef($addr);
+  Done:
+  return $new;
+end
+
+@ |FsDup2| copies descriptor |$old| onto the number |$new| that the caller
+chooses. It spares the shell the close and the copy: one call closes whatever
+standard output held and puts the copy there, and there is no moment in
+between with no standard output at all. The rules are POSIX's. A source that
+is not valid, or a destination outside $[0, 256)$, fails with |ERR_BADF|.
+When |$old| and |$new| are the same descriptor, nothing changes and the call
+answers |$new|. Otherwise |$new| is closed if it is open, the copy is put in
+its slot, and the call answers |$new|.
+
+@<Procedures@>=
+def FsDup2($old, $new) -> $ret:
+  register $addr, $inUse, $inum, $open, $kind, $base, $tmp;
+  @<Check the source and destination descriptors@>
+  @<Close the destination and put the copy in its slot@>
+
+  Same:
+  $ret = $new;
+  return $ret;
+
+  Bad:
+  $ret = -ERR_BADF;
+  return $ret;
+end
+
+@<Check the source and destination descriptors@>=
+$addr = call FsFdEntry($old);
+goto Bad if $addr is zero;
+
+goto Bad if $new is neg;
+$tmp = $new cmp FS_MAX_FDS;
+goto Bad if $tmp is nonneg;
+
+$tmp = $old cmp $new;
+goto Same if $tmp is zero;
+
+@ The source's fields are read before the close. Closing a free slot does
+nothing, so the close needs no test of its own, and a destination that shares
+the source's description cannot free it, since the source still holds its
+own reference. The copy is written straight into the slot rather than claimed,
+so its flags word must be cleared here; otherwise a close-on-exec bit left by
+the slot's last holder would pass to the copy.
+
+@<Close the destination and put the copy in its slot@>=
+$inum = [$addr + FS_FD_INUM_OFF].o;
+$open = [$addr + FS_FD_OPEN_OFF].o;
+$kind = [$addr + FS_FD_KIND_OFF].o;
+
+$tmp = call FsClose($new);
+
+$base = call FsCurrentFdBase();
+$addr = $new * FS_FD_ENTRY_SIZE;
+$addr = $addr + $base;
+$inUse = 1;
+[$addr + FS_FD_INUSE_OFF].o = $inUse;
+[$addr + FS_FD_INUM_OFF].o = $inum;
+[$addr + FS_FD_OPEN_OFF].o = $open;
+[$addr + FS_FD_KIND_OFF].o = $kind;
+[$addr + FS_FD_FLAGS_OFF].o = 0;
+
+call FsFdAddRef($addr);
+$ret = $new;
+return $ret;
+
+@ A fork gives the child everything its parent has open: |FsCloneFdTable|
+copies the parent's whole slice over the child's with |MemCopyOctas|.
+
+@<Procedures@>=
+def FsCloneFdTable($child, $parent):
+  register $src, $entry, $end, $tmp;
+  @<Copy the parent's slice verbatim@>
+  @<Add a reference for every shared description, pipe or socket@>
+end
+
+@<Copy the parent's slice verbatim@>=
+$src = call FsFdSlice($parent);
+$entry = call FsFdSlice($child);
+call MemCopyOctas($entry, $src, FS_FD_TABLE_SIZE);
+
+@ The copy counts nothing, yet every descriptor it makes shares a
+description, pipe end or socket with the parent's. So each open descriptor in
+the child's slice gets the references it brings, since there are now two
+holders where the counts record one. Without them the first close would let
+go of a pipe, or a description, that the other holder still uses. The walk
+starts where the copy left |$entry|, at the child's slice.
+
+@<Add a reference for every shared description, pipe or socket@>=
+$end = $entry + FS_FD_TABLE_SIZE;
+Loop:
+$tmp = [$entry + FS_FD_INUSE_OFF].o;
+goto Next if $tmp is zero;
+call FsFdAddRef($entry);
+Next:
+$entry = $entry + FS_FD_ENTRY_SIZE;
+$tmp = $entry cmp $end;
+goto Loop if $tmp is nonzero;
+return;
+
+@ A process may end with descriptors still open, and the writer of a pipeline
+usually does: its standard output is the pipe's write end. |ProcessReleaseFds|
+releases every open descriptor of slice |$pid|, as a close would. The exit
+path calls it, and so does a fork that fails after the child's slice was
+copied.
+
+The release wakes a reader parked on a pipe that has lost its last writer, so
+this sweep is what lets the next command of a pipeline see end of file once
+the one before it ends. A socket needs it as much. A forked child inherits its
+parent's sockets, and a program it runs, a shell say, never learns that the
+descriptor exists, so only this sweep drops that reference. Without it the
+peer of a connection would never see end of file, and a listener whose last
+holder ended would keep its port and its queued connections. A listener that
+its parent still holds loses one holder and nothing more; only the last
+holder's exit releases the port and the backlog, whose queued clients then see
+end of file.
+
+@<Procedures@>=
+def ProcessReleaseFds($pid):
+  register $entry, $end, $tmp;
+
+  $entry = call FsFdSlice($pid);
+  $end = $entry + FS_FD_TABLE_SIZE;
+  Loop:
+  $tmp = [$entry + FS_FD_INUSE_OFF].o;
+  goto Next if $tmp is zero;
+  call FsFdRelease($entry);
+  Next:
+  $entry = $entry + FS_FD_ENTRY_SIZE;
+  $tmp = $entry cmp $end;
+  goto Loop if $tmp is nonzero;
+  return;
+end
+
+@* Reading.
+
+A read moves bytes from a file, a device or a pipe into the calling
+program's memory. |FsRead| reads through a descriptor of any kind, and
+|FsReadDirFd| reads a directory one entry at a time. Both store into a buffer
+of the caller's, and such stores need care, so we take them first.
+
+@ The kernel stores into a caller's buffer through the buffer's user address.
+As {\it Mapping and unmapping on request\/} explains, a fault the kernel
+takes on a user address is not repaired: the store is dropped and nothing
+records the loss. Two kinds of page drop it. A page that is not mapped yet,
+in heap that |sbrk| has granted but the program has not touched, drops the
+store. The program's first touch later maps a blank frame there, so the read
+reports its full count while the buffer stays empty. A page that a fork left
+shared copy-on-write is read-only, and drops the store too: a write fault
+there ends the share only when the program itself takes it.
+
+So a reader first hands its destination to |FsFaultInUserBuffer|, which asks
+|VmPrepareBuffer| to prepare it for writing: untouched pages are backed, and
+copy-on-write pages get copies of their own. The system call has already
+checked the range with |VmUserBufferOk|. If preparation fails, the read fails
+with |ERR_NOMEM| before it consumes any input.
+
+@<Procedures@>=
+def FsFaultInUserBuffer($addr, $len) -> $ok:
+  $ok = call VmPrepareBuffer($addr, $len, 1);
+  return $ok;
+end
+
+@ |FsRead| reads up to |$nbytes| bytes through descriptor |$fd| into
+|$bufAddr| and answers how many it read, 0 at end of file. A descriptor that
+is not valid fails with |ERR_BADF|, and so does one whose description was not
+granted read, as a write-only file's is. A negative count fails with
+|ERR_INVAL| before the kind is consulted, so that no reader can make a
+negative copy length of it or move an offset backwards. Then the read column
+of the kind's row does the work: it receives the entry, the buffer and a
+count of at least 0, and answers as |FsRead| does.
+
+@<Procedures@>=
+def FsRead($fd, $bufAddr, $nbytes) -> $count:
+  register $entry, $tmp;
+
+  $count = -ERR_BADF;
+  $entry = call FsFdEntry($fd);
+  goto Done if $entry is zero;
+  $count = -ERR_INVAL;
+  goto Done if $nbytes is neg;
+  $count = -ERR_BADF;
+  $tmp = [$entry + FS_FD_OPEN_OFF].o;
+  goto Read if $tmp is zero;
+  $tmp = [$tmp + OPEN_ACCESS_OFF].o;
+  $tmp = $tmp & FS_PERM_R;
+  goto Done if $tmp is zero;
+
+  Read:
+  $tmp = call FsFdRow($entry);
+  $tmp = [$tmp + FD_ROW_READ].o;
+  $count = call [$tmp]($entry, $bufAddr, $nbytes);
+  Done:
+  return $count;
+end
+
+@ Three small procedures fill the rows of kinds with nothing to read.
+|FsRefused| answers $-$|ERR_BADF| for a direction the kind does not have; it
+stands in the write column too. |FsAtEnd| answers 0, the end of file that
+|/dev/null| and |/dev/fb| always read as. |FsRefusedDir| answers
+$-$|ERR_ISDIR| for a RAMFS directory, whose entries are read with
+|FsReadDirFd|, never as bytes.
+
+@<Procedures@>=
+def FsRefused($entry, $bufAddr, $nbytes) -> $count:
+  $count = -ERR_BADF;
+  return $count;
+end
+
+def FsAtEnd($entry, $bufAddr, $nbytes) -> $count:
+  $count = 0;
+  return $count;
+end
+
+def FsRefusedDir($entry, $bufAddr, $nbytes) -> $count:
+  $count = -ERR_ISDIR;
+  return $count;
+end
+
+@ |FsReadFile| reads a file on NNFS from its description's offset and moves
+the offset past the bytes read. The descriptor may name a directory, an inode
+of mode |FS_MODE_DIR|; reading one fails with |ERR_ISDIR|, as for a RAMFS
+directory. Otherwise the bytes left before the end of the file are counted: at
+end of file the read answers 0, and otherwise it reads the smaller of that
+count and |$nbytes|.
+
+@<Procedures@>=
+def FsReadFile($entry, $bufAddr, $nbytes) -> $count:
+  register $inum, $open, $offset, $inodeAddr, $avail, $tmp;
+  register $block, $buf, $blockOff, $limit, $i, $bufPtr, $remaining, $total;
+
+  @<Count the bytes the file can give@>
+  @<Read the file block by block@>
+
+  IsDir:
+  $count = -ERR_ISDIR;
+  Done:
+  return $count;
+end
+
+@ @<Count the bytes the file can give@>=
+$inum = [$entry + FS_FD_INUM_OFF].o;
+$open = [$entry + FS_FD_OPEN_OFF].o;
+$offset = [$open + OPEN_OFFSET_OFF].o;
+
+[&BufCacheError].o = 0;
+$inodeAddr = call NnfsInodeAddr($inum);
+$tmp = [&BufCacheError].o;
+goto IoError if $tmp is nonzero;
+$tmp = [$inodeAddr + NNFS_INODE_MODE_OFF].o;
+$tmp = $tmp cmp FS_MODE_DIR;
+goto IsDir if $tmp is zero;
+$avail = [$inodeAddr + NNFS_INODE_SIZE_OFF].o;
+$avail = $avail - $offset;
+$count = 0;
+goto Done if $avail is nonpos;
+$tmp = $avail cmp $nbytes;
+$avail = $nbytes if $tmp is pos;
+
+@ A file is read a block at a time, after |FsFaultInUserBuffer| has backed the
+whole destination. |FsResolveBlock| maps the offset to its block without
+allocating; within the block the copy starts at the offset's place and stops
+at the block's end or at the count. A block of 0 is a hole, which reads as
+zeros.
+
+A block the cache could not deliver must not pass for file data, and an
+indirect block it could not deliver would make its data blocks look like
+holes. So the loop watches the cache's error flag, cleared before the inode
+was fetched, and stops at the first failure. The bytes copied before it are
+answered as a short read; a failure before the first byte answers |ERR_IO|.
+The description's offset moves by the bytes read.
+
+@<Read the file block by block@>=
+$count = -ERR_NOMEM;
+$tmp = call FsFaultInUserBuffer($bufAddr, $avail);
+goto Done if $tmp is zero;
+
+$bufPtr = $bufAddr;
+$remaining = $avail;
+$total = 0;
+
+Loop:
+goto Stop if $remaining is zero;
+
+$block = call FsResolveBlock($inum, $offset, 0);
+$tmp = [&BufCacheError].o;
+goto IoStop if $tmp is nonzero;
+
+$tmp = $offset >> NNFS_BLOCK_SIZE_SHIFT;
+$tmp = $tmp << NNFS_BLOCK_SIZE_SHIFT;
+$blockOff = $offset - $tmp;
+
+$limit = BLOCK_SIZE - $blockOff;
+$tmp = $limit cmp $remaining;
+$limit = $remaining if $tmp is pos;
+
+goto Sparse if $block is zero;
+$buf = call BufCacheGet($block);
+$tmp = [&BufCacheError].o;
+goto IoStop if $tmp is nonzero;
+$tmp = $buf + $blockOff;
+call FsCopyBytes($bufPtr, $tmp, $limit);
+
+Copied:
+$offset = $offset + $limit;
+$bufPtr = $bufPtr + $limit;
+$remaining = $remaining - $limit;
+$total = $total + $limit;
+goto Loop;
+
+Sparse:
+$i = 0;
+SparseLoop:
+$tmp = $i cmp $limit;
+goto Copied if $tmp is zero;
+$tmp = $bufPtr + $i;
+[$tmp].bu = 0;
+$i = $i + 1;
+goto SparseLoop;
+
+Stop:
+[$open + OPEN_OFFSET_OFF].o = $offset;
+$count = $total;
+goto Done;
+
+IoStop:
+goto Stop if $total is nonzero;
+IoError:
+$count = -ERR_IO;
+goto Done;
+
+@ A pipe read takes one byte, and a socket read, which reads its read-side
+pipe, takes as many buffered bytes as fit. |FsReadPipe| and |FsReadSocket|
+find the pipe, and |FsReadRing| reads it, taking every buffered byte that
+fits when |$many| is nonzero and one byte otherwise.
+
+A read of no bytes answers 0 at once and leaves the ring alone. When the ring
+is empty and no write end has a holder left, it is end of file and the read
+answers 0. When the ring is empty but a writer remains, a non-blocking
+descriptor fails with |ERR_AGAIN|, and any other parks in |PipeReadOrBlock|
+until a byte arrives. A reader that parks before the last writer closes is
+woken by that close, runs its read again from the start, and finds end of
+file here. The destination is backed first: a reader that forked and never
+ran exec may hold its buffer on a page still shared copy-on-write.
+
+@<Procedures@>=
+def FsReadPipe($entry, $bufAddr, $nbytes) -> $count:
+  register $pipeId;
+
+  $pipeId = [$entry + FS_FD_INUM_OFF].o;
+  $count = call FsReadRing($entry, $pipeId, $bufAddr, $nbytes, 0);
+  return $count;
+end
+
+def FsReadRing($entry, $pipeId, $bufAddr, $nbytes, $many) -> $count:
+  register $avail, $i, $byte, $tmp;
+
+  $count = 0;
+  goto Done if $nbytes is zero;
+  $avail = call PipeReadReady($pipeId);
+  goto Take if $avail is pos;
+  goto Done if $avail is neg;
+  $tmp = call FsFdNonblock($entry);
+  $count = -ERR_AGAIN;
+  goto Done if $tmp is nonzero;
+
+  Take:
+  $count = -ERR_NOMEM;
+  goto One if $many is zero;
+  goto One if $avail is nonpos;
+  $tmp = $nbytes cmp $avail;
+  $avail = $nbytes if $tmp is neg;
+  $tmp = call FsFaultInUserBuffer($bufAddr, $avail);
+  goto Done if $tmp is zero;
+  $i = 0;
+  Copy:
+  $byte = call PipeGetByte($pipeId);
+  [$bufAddr + $i].bu = $byte;
+  $i = $i + 1;
+  $tmp = $i cmp $avail;
+  goto Copy if $tmp is neg;
+  $count = $avail;
+  goto Done;
+
+  One:
+  $tmp = call FsFaultInUserBuffer($bufAddr, 1);
+  goto Done if $tmp is zero;
+  $byte = call PipeReadOrBlock($pipeId);
+  [$bufAddr].bu = $byte;
+  $count = 1;
+  Done:
+  return $count;
+end
+
+@ A connected socket reads its read-side pipe, with the same end-of-file
+test and the same non-blocking check as a pipe: an empty socket whose peer
+still holds its end fails with |ERR_AGAIN| when the flag is set, and parks
+when it is not. A read of no bytes answers 0 without touching the socket.
+|FsSocketPipe| answers the pipe on side |$side| of the socket behind the
+entry, |SOCKET_RD_PIPE_OFF| or |SOCKET_WR_PIPE_OFF|. A socket that is not
+connected has no pipe, and for it |FsSocketPipe| answers $-$|ERR_NOTCONN|
+instead; a pipe's number is never negative.
+
+@<Procedures@>=
+def FsReadSocket($entry, $bufAddr, $nbytes) -> $count:
+  register $pipeId;
+
+  $count = 0;
+  goto Done if $nbytes is zero;
+  $pipeId = call FsSocketPipe($entry, SOCKET_RD_PIPE_OFF);
+  $count = $pipeId;
+  goto Done if $pipeId is neg;
+  $count = call FsReadRing($entry, $pipeId, $bufAddr, $nbytes, 1);
+  Done:
+  return $count;
+end
+
+def FsSocketPipe($entry, $side) -> $pipeId:
+  register $sock, $tmp;
+
+  $sock = [$entry + FS_FD_INUM_OFF].o;
+  $sock = call SocketEntryAddr($sock);
+  $pipeId = -ERR_NOTCONN;
+  $tmp = [$sock + SOCKET_STATE_OFF].o;
+  $tmp = $tmp cmp SOCK_CONNECTED;
+  goto Done if $tmp is nonzero;
+  $pipeId = [$sock + $side].o;
+  Done:
+  return $pipeId;
+end
+
+@ |ERR_NOTCONN| says the socket is not connected.
+
+@<Constants@>=
+const ERR_NOTCONN = 26;     # the socket is not connected
+
+@ The console reads one byte of cooked input, parking in |TtyReadOrBlock|
+until it has one to give. An empty non-blocking descriptor answers
+|ERR_AGAIN|. A read of no bytes answers 0 at once.
+
+@<Procedures@>=
+def FsReadConsole($entry, $bufAddr, $nbytes) -> $count:
+  register $tmp;
+
+  $count = 0;
+  goto Done if $nbytes is zero;
+  $tmp = call FsFdNonblock($entry);
+  goto Wait if $tmp is zero;
+  $tmp = call TtyReadable();
+  $count = -ERR_AGAIN;
+  goto Done if $tmp is nonpos;
+  Wait:
+  $count = -ERR_NOMEM;
+  $tmp = call FsFaultInUserBuffer($bufAddr, 1);
+  goto Done if $tmp is zero;
+  $tmp = call TtyReadOrBlock();
+  [$bufAddr].bu = $tmp;
+  $count = 1;
+  Done:
+  return $count;
+end
+
+@ |/dev/zero| has no end: it fills the whole request with zeros, after
+backing the destination as a file read does.
+
+@<Procedures@>=
+def FsReadZero($entry, $bufAddr, $nbytes) -> $count:
+  register $i, $tmp;
+
+  $count = -ERR_NOMEM;
+  $tmp = call FsFaultInUserBuffer($bufAddr, $nbytes);
+  goto Done if $tmp is zero;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $nbytes;
+  goto Filled if $tmp is nonneg;
+  $tmp = $bufAddr + $i;
+  [$tmp].bu = 0;
+  $i = $i + 1;
+  goto Loop;
+  Filled:
+  $count = $nbytes;
+  Done:
+  return $count;
+end
+
+@ |/dev/input| reads one 8-byte event per call, parking in |InputReadOrBlock|
+while the ring is empty, as {\it GUI framebuffer and input devices\/}
+describes. The event is stored as one octabyte, so an unaligned destination
+fails with |ERR_INVAL| first. A request for less than an event then answers
+0, and a non-blocking descriptor with an empty ring fails with |ERR_AGAIN|,
+as a pipe does.
+
+@<Procedures@>=
+def FsReadInput($entry, $bufAddr, $nbytes) -> $count:
+  register $tmp;
+
+  $count = -ERR_INVAL;
+  $tmp = $bufAddr & 7;
+  goto Done if $tmp is nonzero;
+  $count = 0;
+  $tmp = $nbytes cmp 8;
+  goto Done if $tmp is neg;
+  $tmp = call FsFdNonblock($entry);
+  goto Wait if $tmp is zero;
+  $tmp = call InputRingHasEvents();
+  $count = -ERR_AGAIN;
+  goto Done if $tmp is zero;
+  Wait:
+  $count = -ERR_NOMEM;
+  $tmp = call FsFaultInUserBuffer($bufAddr, 8);
+  goto Done if $tmp is zero;
+  $tmp = call InputReadOrBlock();
+  [$bufAddr].o = $tmp;
+  $count = 8;
+  Done:
+  return $count;
+end
+
+@ A RAMFS file holds its bytes in its slot, so the read is one copy: the
+smaller of the count and the bytes left before the slot's data length, from
+the description's offset, after backing the destination. At or past the end
+it answers 0.
+
+@<Procedures@>=
+def FsReadRamfs($entry, $bufAddr, $nbytes) -> $count:
+  register $open, $offset, $slot, $avail, $tmp;
+
+  $open = [$entry + FS_FD_OPEN_OFF].o;
+  $offset = [$open + OPEN_OFFSET_OFF].o;
+  $slot = [$entry + FS_FD_INUM_OFF].o;
+  $slot = call RamfsSlotAddr($slot);
+  $avail = [$slot + RAMFS_DATALEN_OFF].o;
+  $avail = $avail - $offset;
+  $count = 0;
+  goto Done if $avail is nonpos;
+  $tmp = $avail cmp $nbytes;
+  $avail = $nbytes if $tmp is pos;
+
+  $count = -ERR_NOMEM;
+  $tmp = call FsFaultInUserBuffer($bufAddr, $avail);
+  goto Done if $tmp is zero;
+  $tmp = $slot + RAMFS_DATA_OFF;
+  $tmp = $tmp + $offset;
+  call FsCopyBytes($bufAddr, $tmp, $avail);
+  $offset = $offset + $avail;
+  [$open + OPEN_OFFSET_OFF].o = $offset;
+  $count = $avail;
+  Done:
+  return $count;
+end
+
+@ |FsReadDirFd| reads a directory through a descriptor, one entry per call.
+The description's offset is the cursor: the index of the next entry slot to
+look at, counted across the directory's blocks. The call copies the next
+occupied entry to |$bufAddr| in the layout of a directory entry: the inode
+number in the first octa, and the name after it through its NUL. It moves the
+cursor past the entry and answers the inode number. At the end of the
+directory it answers 0 and leaves the cursor past the end, so later calls
+answer 0 again. Since
+the cursor lives in the description, two opens of one directory list it
+independently, and the caller keeps no position of its own.
+
+A descriptor that is not valid, or one of a kind with no directory behind it,
+fails with |ERR_BADF|; one on a regular file, whose bytes are not entries,
+fails with |ERR_NOTDIR|. A failure to read an inode, a pointer block or a
+directory block gives |ERR_IO| and leaves the cursor where it was, so a retry
+sees the unread entry. The NNFS scan clears the cache's error flag before its
+first read, so that an earlier failure does not count against this call, and
+tests it after each read. The system call has backed the buffer already.
+
+@<Procedures@>=
+def FsReadDirFd($fd, $bufAddr) -> $inum:
+  register $entry, $open, $dirInum, $inodeAddr, $dirBlock, $buf, $cursor, $src, $k, $tmp, $blockIdx, $slotIdx;
+  register $kind, $ramfsIdx, $ramfsSlot, $ramfsInUse, $ramfsLen, $j;
+
+  @<Find the directory behind the descriptor@>
+  @<Advance the cursor to the next occupied entry@>
+  @<Copy the entry's name to the buffer@>
+  @<Advance the cursor over the RAMFS arena@>
+
+  End:
+  [$open + OPEN_OFFSET_OFF].o = $cursor;
+  $inum = 0;
+  return $inum;
+
+  Bad:
+  $inum = -ERR_BADF;
+  return $inum;
+
+  NotDir:
+  $inum = -ERR_NOTDIR;
+  return $inum;
+
+  IoError:
+  $inum = -ERR_IO;
+  return $inum;
+end
+
+@ A RAMFS directory has a scan of its own. Any other directory is an NNFS
+inode of mode |FS_MODE_DIR| behind a descriptor of kind |FD_KIND_FILE|. From
+here on |$entry| is the descriptor's entry and |$open| its description, whose
+offset is the cursor.
+
+@<Find the directory behind the descriptor@>=
+$entry = call FsFdEntry($fd);
+goto Bad if $entry is zero;
+
+$kind = [$entry + FS_FD_KIND_OFF].o;
+$tmp = $kind cmp FD_KIND_RAMFS_DIR;
+goto RamfsScan if $tmp is zero;
+
+$tmp = $kind cmp FD_KIND_FILE;
+goto Bad if $tmp is nonzero;
+
+$dirInum = [$entry + FS_FD_INUM_OFF].o;
+[&BufCacheError].o = 0;
+$inodeAddr = call NnfsInodeAddr($dirInum);
+$tmp = [&BufCacheError].o;
+goto IoError if $tmp is nonzero;
+$tmp = [$inodeAddr + NNFS_INODE_MODE_OFF].o;
+$tmp = $tmp cmp FS_MODE_DIR;
+goto NotDir if $tmp is nonzero;
+$open = [$entry + FS_FD_OPEN_OFF].o;
+$cursor = [$open + OPEN_OFFSET_OFF].o;
+
+Scan:
+
+@ The cursor splits into a block of the directory and a slot within it, at
+|FS_DIR_ENTRIES_PER_BLOCK| entries to a block, and |FsDirResolveBlock| finds
+the block without growing the directory. A block of 0 lies past the
+directory's last block, and the listing is over. An entry whose inode number
+is 0 is a free slot and is passed over.
+
+@<Advance the cursor to the next occupied entry@>=
+$blockIdx = $cursor / FS_DIR_ENTRIES_PER_BLOCK;
+$slotIdx = $blockIdx * FS_DIR_ENTRIES_PER_BLOCK;
+$slotIdx = $cursor - $slotIdx;
+$dirBlock = call FsDirResolveBlock($dirInum, $blockIdx, 0);
+$tmp = [&BufCacheError].o;
+goto IoError if $tmp is nonzero;
+goto End if $dirBlock is zero;
+$buf = call BufCacheGet($dirBlock);
+$tmp = [&BufCacheError].o;
+goto IoError if $tmp is nonzero;
+$src = call FsDirEntry($buf, $slotIdx);
+$inum = [$src].o;
+$cursor = $cursor + 1;
+goto Found if $inum is nonzero;
+goto Scan;
+
+Found:
+[$bufAddr].o = $inum;
+
+@ The name and its NUL, |FS_NAME_MAX| bytes and the NUL at most, go to the
+same offset in the buffer that they have in the entry.
+
+@<Copy the entry's name to the buffer@>=
+$src = $src + FS_DIR_ENTRY_NAME_OFF;
+$k = call FsNameLen($src);
+$j = $bufAddr + FS_DIR_ENTRY_NAME_OFF;
+call FsCopyName($j, $src, $k);
+
+[$open + OPEN_OFFSET_OFF].o = $cursor;
+return $inum;
+
+@ RAMFS has no directory blocks, only the arena, so its cursor is a slot
+index, and the scan moves it to the next slot in use by a file of the
+descriptor's mount; a slot unlinked but still open is passed over. A RAMFS
+file has no inode, so the call answers the slot index plus
+|RAMFS_FILE_ID_BASE|. That number is apart from every NNFS inode number, and
+it stays the same while the file exists. The slot keeps its name as a length
+and bytes, so the copy adds the NUL, and the buffer gets the layout the NNFS
+scan gives it.
+
+@<Advance the cursor over the RAMFS arena@>=
+RamfsScan:
+$dirInum = [$entry + FS_FD_INUM_OFF].o;
+$open = [$entry + FS_FD_OPEN_OFF].o;
+$ramfsIdx = [$open + OPEN_OFFSET_OFF].o;
+
+RamfsLoop:
+$tmp = $ramfsIdx cmp RAMFS_MAX_FILES;
+goto RamfsEnd if $tmp is nonneg;
+$ramfsSlot = call RamfsSlotAddr($ramfsIdx);
+$tmp = $ramfsSlot + RAMFS_INUSE_OFF;
+$ramfsInUse = [$tmp].o;
+$tmp = $ramfsInUse cmp 1;
+goto RamfsSkip if $tmp is nonzero;
+$tmp = [$ramfsSlot + RAMFS_MOUNT_OFF].o;
+$tmp = $tmp cmp $dirInum;
+goto RamfsFound if $tmp is zero;
+RamfsSkip:
+$ramfsIdx = $ramfsIdx + 1;
+goto RamfsLoop;
+
+RamfsFound:
+$inum = RAMFS_FILE_ID_BASE;
+$inum = $inum + $ramfsIdx;
+[$bufAddr].o = $inum;
+$tmp = $ramfsSlot + RAMFS_NAMELEN_OFF;
+$ramfsLen = [$tmp].o;
+
+$src = $ramfsSlot + RAMFS_NAME_OFF;
+$j = $bufAddr + FS_DIR_ENTRY_NAME_OFF;
+call FsCopyName($j, $src, $ramfsLen);
+
+$ramfsIdx = $ramfsIdx + 1;
+[$open + OPEN_OFFSET_OFF].o = $ramfsIdx;
+return $inum;
+
+RamfsEnd:
+[$open + OPEN_OFFSET_OFF].o = $ramfsIdx;
+$inum = 0;
+return $inum;
+
+@* Writing.
+
+A write moves bytes the other way, from the calling program's memory to a
+file, a device or a pipe. |FsWrite| writes through a descriptor of any kind,
+and |FsTruncate| empties a file in place. Writing only loads from the
+caller's buffer. But a kernel load from a page the program has been granted
+and not yet touched faults as a store does, and is not repaired either. So
+every writer that reads the source first backs it with |VmPrepareBuffer| for
+reading. That backs untouched pages and leaves copy-on-write pages shared. A
+sink, which never reads the source, and a kind that refuses the write leave
+the source alone.
+
+@ |FsWrite| writes up to |$nbytes| bytes from |$bufAddr| through descriptor
+|$fd| and answers how many it wrote. Its checks mirror reading's. A
+descriptor that is not valid fails with |ERR_BADF|, and so does one whose
+description was not granted write, as a pipe's read end's is. A negative
+count fails with |ERR_INVAL| before the kind is consulted. Then the write
+column of the kind's row does the work, with a count of at least 0. A kind
+that cannot be written, the console input, |/dev/input| or a RAMFS
+directory, has |FsRefused| there and fails with |ERR_BADF|.
+
+@<Procedures@>=
+def FsWrite($fd, $bufAddr, $nbytes) -> $count:
+  register $entry, $tmp;
+
+  $count = -ERR_BADF;
+  $entry = call FsFdEntry($fd);
+  goto Done if $entry is zero;
+  $count = -ERR_INVAL;
+  goto Done if $nbytes is neg;
+  $count = -ERR_BADF;
+  $tmp = [$entry + FS_FD_OPEN_OFF].o;
+  goto Write if $tmp is zero;
+  $tmp = [$tmp + OPEN_ACCESS_OFF].o;
+  $tmp = $tmp & FS_PERM_W;
+  goto Done if $tmp is zero;
+
+  Write:
+  $tmp = call FsFdRow($entry);
+  $tmp = [$tmp + FD_ROW_WRITE].o;
+  $count = call [$tmp]($entry, $bufAddr, $nbytes);
+  Done:
+  return $count;
+end
+
+@ This is how a writer that reads the source begins.
+
+@<Back the source, or fail with |ERR_NOMEM|@>=
+$count = -ERR_NOMEM;
+$tmp = call VmPrepareBuffer($bufAddr, $nbytes, 0);
+goto Done if $tmp is zero;
+
+@ |FsWriteFile| writes a file on NNFS at its description's offset, which
+moves past the bytes written, and the file grows as needed. The count is
+short when the write reaches |NNFS_MAX_FILE_SIZE| or the disk has no block
+left, and when not one byte fits the call fails with |ERR_NOSPC| instead, as
+POSIX has it. A directory never reaches here: no open grants write access
+to one.
+
+@<Procedures@>=
+def FsWriteFile($entry, $bufAddr, $nbytes) -> $count:
+  register $inum, $open, $offset, $inodeAddr, $size, $tmp;
+  register $block, $buf, $blockOff, $limit, $alloc, $bufPtr, $remaining, $total;
+  register $start, $done, $cap, $more;
+
+  @<Back the source, or fail with |ERR_NOMEM|@>
+  @<Write the file under one transaction@>
+  Done:
+  return $count;
+end
+
+@ A write to a regular file can claim bitmap bits, allocate pointer blocks at
+any of three depths, and change the inode's size, and those must land
+together, so they go in a transaction, which is committed on every way out.
+The file data itself stays out of the journal. A block the write claims goes
+on the transaction's ordered list, zeroed, as {\it Mapping an offset to a
+block\/} explains. The commit writes it home before the record that links it
+into the file, so the bytes its last owner left in it never show in the
+file, not even after a crash. A write into a block the file already has goes
+through the cache alone. Under the failure model of {\it The journal\/},
+recovery preserves committed metadata, but file data still waiting in the
+cache can be lost when the machine stops.
+
+Each block goes as a read's do. |FsResolveBlock|, allocating this time, maps
+the offset to its block, and a block of 0 means the disk is full. The copy
+runs from the offset's place to the block's end or the count. When the copy
+covers the whole block, the map is told so with |FS_ALLOC_WHOLE|, and a block
+it claims for it is not zeroed first. A long write puts every data block it
+claims on the ordered list, and needs a pointer block for every 512 of them,
+so one transaction cannot hold it all. Before each block the loop looks at how
+many blocks the transaction holds. At |NNFS_TXN_SOFT_LIMIT| journalled blocks,
+or |NNFS_TXN_ORDERED_MAX| ordered ones, it {\it settles\/}: it stores the
+offset, grows the size, commits, and carries on in a fresh transaction, with
+|$more| set to say that it comes back. |$start| and |$done| keep the offset
+and the byte count of the last commit that succeeded; |$done| starts as
+$-$|ERR_IO|, the answer if the first commit fails. A loop that stops with
+bytes still to write and none written, the disk full or the file at its
+limit, answers $-$|ERR_NOSPC|.
+
+A write of zero bytes answers 0 at once, before the transaction begins. The
+settling step would otherwise grow the size to the offset, and a seek may
+leave the offset anywhere past the end of the file, even past
+|NNFS_MAX_FILE_SIZE|; writing nothing must change neither the file nor its
+offset. A nonempty write that starts at or beyond the limit fails with
+|ERR_NOSPC| before a transaction begins. A transaction that copies no bytes
+leaves the inode size alone.
+
+@<Write the file under one transaction@>=
+$count = 0;
+goto Done if $nbytes is zero;
+$open = [$entry + FS_FD_OPEN_OFF].o;
+$offset = [$open + OPEN_OFFSET_OFF].o;
+$tmp = $offset cmp NNFS_MAX_FILE_SIZE;
+$count = -ERR_NOSPC;
+goto Done if $tmp is nonneg;
+call NnfsTxnBegin();
+$inum = [$entry + FS_FD_INUM_OFF].o;
+$start = $offset;
+$done = -ERR_IO;
+
+$bufPtr = $bufAddr;
+$remaining = $nbytes;
+$total = 0;
+
+Loop:
+goto Stop if $remaining is zero;
+$tmp = $offset cmp NNFS_MAX_FILE_SIZE;
+goto Stop if $tmp is nonneg;
+$tmp = [&NnfsTxnBlockCount].o;
+$cap = NNFS_TXN_SOFT_LIMIT;
+@<Smoke hook: a lowered soft limit@>
+$tmp = $tmp cmp $cap;
+goto Full if $tmp is nonneg;
+$tmp = [&NnfsTxnOrderedCount].o;
+$cap = NNFS_TXN_ORDERED_MAX;
+@<Smoke hook: a lowered ordered limit@>
+$tmp = $tmp cmp $cap;
+goto Full if $tmp is nonneg;
+
+$tmp = $offset >> NNFS_BLOCK_SIZE_SHIFT;
+$tmp = $tmp << NNFS_BLOCK_SIZE_SHIFT;
+$blockOff = $offset - $tmp;
+$alloc = 1;
+goto Resolve if $blockOff is nonzero;
+$tmp = $remaining cmp BLOCK_SIZE;
+goto Resolve if $tmp is neg;
+$alloc = FS_ALLOC_WHOLE;
+
+Resolve:
+$block = call FsResolveBlock($inum, $offset, $alloc);
+goto Stop if $block is zero;
+
+$limit = BLOCK_SIZE - $blockOff;
+$tmp = $limit cmp $remaining;
+$limit = $remaining if $tmp is pos;
+
+$buf = call BufCacheGet($block);
+$tmp = $buf + $blockOff;
+call FsCopyBytes($tmp, $bufPtr, $limit);
+call BufCacheMarkDirty($block);
+
+$offset = $offset + $limit;
+$bufPtr = $bufPtr + $limit;
+$remaining = $remaining - $limit;
+$total = $total + $limit;
+goto Loop;
+
+Full:
+$more = 1;
+goto Settle;
+Stop:
+$more = 0;
+Settle:
+[$open + OPEN_OFFSET_OFF].o = $offset;
+$tmp = $offset cmp $start;
+goto SizeOk if $tmp is zero;
+
+$inodeAddr = call NnfsInodeAddr($inum);
+$size = [$inodeAddr + NNFS_INODE_SIZE_OFF].o;
+$tmp = $size cmp $offset;
+goto SizeOk if $tmp is nonneg;
+[$inodeAddr + NNFS_INODE_SIZE_OFF].o = $offset;
+call NnfsInodeMarkDirty($inum);
+
+SizeOk:
+$tmp = call NnfsTxnCommit();
+goto CommitFailed if $tmp is nonzero;
+$start = $offset;
+$done = $total;
+goto Finished if $more is zero;
+call NnfsTxnBegin();
+goto Loop;
+
+Finished:
+$count = $total;
+goto Done if $total is nonzero;
+goto Done if $remaining is zero;
+$count = -ERR_NOSPC;
+goto Done;
+
+@ The soft limit leaves room for one more block. Mapping a block of a file
+changes at most eight metadata blocks, |NNFS_TXN_STEP_BLOCKS|: the inode's
+table block, the three pointer blocks of the triple-indirect path, and the
+bitmap blocks of the four blocks it may claim on the way, three pointer
+blocks and the data block. The data block itself goes on the ordered list,
+which has its own bound. So a write that settles once its transaction holds
+56 blocks, |NNFS_TXN_SOFT_LIMIT|, one step short of the journal's
+|NNFS_JOURNAL_MAX_BLOCKS|, always fits its next block.
+
+@<Constants@>=
+const NNFS_TXN_STEP_BLOCKS = 8;
+const NNFS_TXN_SOFT_LIMIT = NNFS_JOURNAL_MAX_BLOCKS - NNFS_TXN_STEP_BLOCKS;
+
+@ A commit that fails has abandoned its transaction, so the blocks it linked
+into the file and the size it set are gone again, and the bytes copied into
+those blocks belong to no file. The offset goes back to where the last
+successful commit left it, and the call answers the bytes that commit made
+durable: a short count, or $-$|ERR_IO| when there were none.
+
+@<Write the file under one transaction@>=
+CommitFailed:
+[$open + OPEN_OFFSET_OFF].o = $start;
+$count = $done;
+
+@ The console takes the bytes one at a time through |ConsoleWriteByte|,
+and all of them. A sink, |/dev/null| or |/dev/zero|, never reads the source:
+it discards the bytes and answers the full count.
+
+@<Procedures@>=
+def FsWriteConsole($entry, $bufAddr, $nbytes) -> $count:
+  register $i, $byte, $tmp;
+
+  @<Back the source, or fail with |ERR_NOMEM|@>
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $nbytes;
+  goto Written if $tmp is nonneg;
+  $byte = [$bufAddr + $i].bu;
+  call ConsoleWriteByte($byte);
+  $i = $i + 1;
+  goto Loop;
+  Written:
+  $count = $nbytes;
+  Done:
+  return $count;
+end
+
+def FsWriteSink($entry, $bufAddr, $nbytes) -> $count:
+  $count = $nbytes;
+  return $count;
+end
+
+@ |PipeWrite| does the whole of a pipe write: it writes, parks the caller
+until there is room, or fails, as {\it Anonymous pipes\/} describes. A write
+of at most |PIPE_BUF_SIZE| bytes waits until the whole of it fits; a larger one
+takes what fits and answers that count. |FsWritePipe| supplies the pipe and
+the descriptor's non-blocking flag. A connected socket writes its write-side
+pipe the same way, the non-blocking flag included: with the flag set, a
+write that a blocking one would wait on fails with |ERR_AGAIN| instead of
+parking. A socket that is not connected has no pipe, and the write fails
+with |ERR_NOTCONN|.
+
+@<Procedures@>=
+def FsWritePipe($entry, $bufAddr, $nbytes) -> $count:
+  register $pipeId, $tmp;
+
+  @<Back the source, or fail with |ERR_NOMEM|@>
+  $pipeId = [$entry + FS_FD_INUM_OFF].o;
+  $tmp = call FsFdNonblock($entry);
+  $count = call PipeWrite($pipeId, $bufAddr, $nbytes, $tmp);
+  Done:
+  return $count;
+end
+
+def FsWriteSocket($entry, $bufAddr, $nbytes) -> $count:
+  register $pipeId, $tmp;
+
+  @<Back the source, or fail with |ERR_NOMEM|@>
+  $pipeId = call FsSocketPipe($entry, SOCKET_WR_PIPE_OFF);
+  $count = $pipeId;
+  goto Done if $pipeId is neg;
+  $tmp = call FsFdNonblock($entry);
+  $count = call PipeWrite($pipeId, $bufAddr, $nbytes, $tmp);
+  Done:
+  return $count;
+end
+
+@ |/dev/fb| writes pixels into the aperture at the description's offset,
+which moves past them. The aperture holds |FB_MAX_BYTES|, so a write that
+would run past its end is cut short there, and one that starts at the end
+answers 0.
+
+@<Procedures@>=
+def FsWriteFb($entry, $bufAddr, $nbytes) -> $count:
+  register $open, $offset, $limit, $tmp;
+
+  @<Back the source, or fail with |ERR_NOMEM|@>
+  $open = [$entry + FS_FD_OPEN_OFF].o;
+  $offset = [$open + OPEN_OFFSET_OFF].o;
+  $count = 0;
+  $limit = FB_MAX_BYTES - $offset;
+  goto Done if $limit is nonpos;
+  $tmp = $limit cmp $nbytes;
+  $limit = $nbytes if $tmp is pos;
+
+  $tmp = FbPixelsAddr;
+  $tmp = $tmp + $offset;
+  call FsCopyBytes($tmp, $bufAddr, $limit);
+  $offset = $offset + $limit;
+  [$open + OPEN_OFFSET_OFF].o = $offset;
+  $count = $limit;
+  Done:
+  return $count;
+end
+
+@ A RAMFS file has a fixed data area of |RAMFS_FILE_MAX| bytes in its slot,
+and never grows past it. The write copies the smaller of the count and the
+room left after the offset; when there is no room it fails with |ERR_NOSPC|,
+as a full disk does. The slot's data length grows when the write ends past
+it, as an inode's size does. A write of zero bytes answers 0 at once and
+changes nothing: a seek may leave the offset past the data length, and
+writing nothing there must not lengthen the file.
+
+The data area keeps whatever an earlier file of the slot, or the file itself
+before it was truncated, left there, since neither a create nor a truncation
+clears more than the length. So a write that starts past the data length
+first zeroes the bytes between; only a write that skips bytes pays for it,
+one store a byte.
+
+@<Procedures@>=
+def FsWriteRamfs($entry, $bufAddr, $nbytes) -> $count:
+  register $open, $offset, $slot, $size, $limit, $tmp;
+
+  @<Back the source, or fail with |ERR_NOMEM|@>
+  $count = 0;
+  goto Done if $nbytes is zero;
+  $open = [$entry + FS_FD_OPEN_OFF].o;
+  $offset = [$open + OPEN_OFFSET_OFF].o;
+  $slot = [$entry + FS_FD_INUM_OFF].o;
+  $slot = call RamfsSlotAddr($slot);
+
+  $count = -ERR_NOSPC;
+  $limit = RAMFS_FILE_MAX - $offset;
+  goto Done if $limit is nonpos;
+  $tmp = $limit cmp $nbytes;
+  $limit = $nbytes if $tmp is pos;
+
+  $size = [$slot + RAMFS_DATALEN_OFF].o;
+  Gap:
+  $tmp = $size cmp $offset;
+  goto Copy if $tmp is nonneg;
+  $tmp = $slot + RAMFS_DATA_OFF;
+  $tmp = $tmp + $size;
+  [$tmp].bu = 0;
+  $size = $size + 1;
+  goto Gap;
+
+  Copy:
+  $tmp = $slot + RAMFS_DATA_OFF;
+  $tmp = $tmp + $offset;
+  call FsCopyBytes($tmp, $bufAddr, $limit);
+  $offset = $offset + $limit;
+  $size = [$slot + RAMFS_DATALEN_OFF].o;
+  $tmp = $size cmp $offset;
+  goto Moved if $tmp is nonneg;
+  [$slot + RAMFS_DATALEN_OFF].o = $offset;
+  Moved:
+  [$open + OPEN_OFFSET_OFF].o = $offset;
+  $count = $limit;
+  Done:
+  return $count;
+end
+
+@ |FsTruncate| empties a file in place, through a descriptor granted write.
+The inode stays, so every name of the file and every description open on it
+sees the empty file, and the owner and mode stay as they were. A description
+whose offset lies past the new end reads end of file there. Freeing the
+file's blocks and clearing its pointers and size are one transaction. A RAMFS
+file has only its data length to clear.
+
+A descriptor that is not valid, or has no description or no write access,
+fails with |ERR_BADF|. A directory never holds write access, and a device,
+pipe or socket has nothing to empty, so those that do hold it fail with
+|ERR_INVAL|. A commit that fails answers |ERR_IO|.
+
+@<Procedures@>=
+def FsTruncate($fd) -> $err:
+  register $open, $object, $tmp;
+
+  $err = -ERR_BADF;
+  $open = call FsFdEntry($fd);
+  goto Done if $open is zero;
+  $open = [$open + FS_FD_OPEN_OFF].o;
+  goto Done if $open is zero;
+  $tmp = [$open + OPEN_ACCESS_OFF].o;
+  $tmp = $tmp & FS_PERM_W;
+  goto Done if $tmp is zero;
+  $err = -ERR_INVAL;
+  $object = [$open + OPEN_OBJECT_OFF].o;
+  $open = [$open + OPEN_KIND_OFF].o;
+  $tmp = $open cmp FD_KIND_RAMFS;
+  goto Ramfs if $tmp is zero;
+  $tmp = $open cmp FD_KIND_FILE;
+  goto Done if $tmp is nonzero;
+  $err = -ERR_IO;
+
+  call NnfsTxnBegin();
+  call FsFreeInodeDataBlocks($object);
+  $tmp = call NnfsInodeAddr($object);
+  [$tmp + NNFS_INODE_SIZE_OFF].o = 0;
+  [$tmp + NNFS_INODE_DIRECT0_OFF].o = 0;
+  [$tmp + NNFS_INODE_INDIRECT_OFF].o = 0;
+  [$tmp + NNFS_INODE_DOUBLE_INDIRECT_OFF].o = 0;
+  [$tmp + NNFS_INODE_TRIPLE_INDIRECT_OFF].o = 0;
+  call NnfsInodeMarkDirty($object);
+  $tmp = call NnfsTxnCommit();
+  goto Done if $tmp is nonzero;
+  $err = 0;
+  goto Done;
+
+  Ramfs:
+  $tmp = call RamfsSlotAddr($object);
+  [$tmp + RAMFS_DATALEN_OFF].o = 0;
+  $err = 0;
+  Done:
+  return $err;
+end
+
+@* Readiness, flags, position, and status.
+
+A program needs to know more about a descriptor than its bytes: whether a
+read or a write would wait, how it behaves, where it stands, and what it
+names. The calls of this group report whether the descriptor is ready, read
+and set its two flags and its offset, and give the status of the file behind
+it.
+
+@ |FsPollReady| answers whether descriptor |$fd| is ready, as the bits
+|POLLIN|, readable without waiting, and |POLLOUT|, writable without waiting;
+|poll| is built on it. The poll column of the kind's row answers for the
+entry, and each kind answers with the test that its own read or write
+consults before it parks, so the two cannot disagree. A descriptor that is
+not valid is reported as not ready rather than as an error. The values of
+the bits and of the |fcntl| commands below are POSIX's, so that a program
+written for this kernel reads as ordinary Unix.
+
+@<Constants@>=
+const POLLIN = 1;
+const POLLOUT = 4;
+
+@<Procedures@>=
+def FsPollReady($fd) -> $revents:
+  register $entry, $tmp;
+
+  $revents = 0;
+  $entry = call FsFdEntry($fd);
+  goto Done if $entry is zero;
+  $tmp = call FsFdRow($entry);
+  $tmp = [$tmp + FD_ROW_POLL].o;
+  $revents = call [$tmp]($entry);
+  Done:
+  return $revents;
+end
+
+@ A file, the console output, |/dev/null|, |/dev/zero| and the RAMFS kinds
+never wait, block I/O being synchronous, so they are ready both ways.
+|/dev/fb| holds nothing to read and never waits to be written, so it reports
+itself writable only.
+
+@<Procedures@>=
+def FsPollAlways($entry) -> $revents:
+  $revents = POLLIN + POLLOUT;
+  return $revents;
+end
+
+def FsPollFb($entry) -> $revents:
+  $revents = POLLOUT;
+  return $revents;
+end
+
+@ A pipe's read end is readable when |PipeReadReady| answers anything but 0:
+its ring holds a byte, or no write end has a holder left, since a read then
+answers end of file at once, as POSIX has |poll| report. A write end is
+writable when its ring has room.
+
+@<Procedures@>=
+def FsPollPipeRead($entry) -> $revents:
+  register $tmp;
+
+  $revents = 0;
+  $tmp = [$entry + FS_FD_INUM_OFF].o;
+  $tmp = call PipeReadReady($tmp);
+  goto Done if $tmp is zero;
+  $revents = POLLIN;
+  Done:
+  return $revents;
+end
+
+def FsPollPipeWrite($entry) -> $revents:
+  register $tmp;
+
+  $revents = 0;
+  $tmp = [$entry + FS_FD_INUM_OFF].o;
+  $tmp = call PipeHasSpace($tmp);
+  goto Done if $tmp is nonpos;
+  $revents = POLLOUT;
+  Done:
+  return $revents;
+end
+
+@ The console input asks |TtyReadable|, and |/dev/input| its ring.
+|/dev/console| asks |TtyReadable| too, and is always writable.
+
+@<Procedures@>=
+def FsPollConsoleIn($entry) -> $revents:
+  register $tmp;
+
+  $revents = 0;
+  $tmp = call TtyReadable();
+  goto Done if $tmp is zero;
+  $revents = POLLIN;
+  Done:
+  return $revents;
+end
+
+def FsPollConsole($entry) -> $revents:
+  register $tmp;
+
+  $revents = POLLOUT;
+  $tmp = call TtyReadable();
+  goto Done if $tmp is zero;
+  $revents = POLLIN + POLLOUT;
+  Done:
+  return $revents;
+end
+
+def FsPollInput($entry) -> $revents:
+  register $tmp;
+
+  $revents = 0;
+  $tmp = call InputRingHasEvents();
+  goto Done if $tmp is zero;
+  $revents = POLLIN;
+  Done:
+  return $revents;
+end
+
+@ A socket answers by its state. A connected socket is a pipe pair, so it asks
+its write-side pipe what a pipe's write end asks and its read-side pipe what
+a read end asks, end of file included. A listener is readable when a
+connection waits on its backlog, which is when |accept| would not park. A
+socket in any other state reports nothing. A graphical program, such as a
+window manager or a terminal, polls a socket alongside |/dev/input|, so the
+answer must be exact: a socket that always claimed to be ready would starve
+the other descriptor, and one that claimed room it lacked would park its
+caller in the next write.
+
+@<Procedures@>=
+def FsPollSocket($entry) -> $revents:
+  register $sock, $state, $tail, $tmp;
+
+  $revents = 0;
+  $sock = [$entry + FS_FD_INUM_OFF].o;
+  $sock = call SocketEntryAddr($sock);
+  $state = [$sock + SOCKET_STATE_OFF].o;
+  $tmp = $state cmp SOCK_LISTENING;
+  goto Listening if $tmp is zero;
+  $tmp = $state cmp SOCK_CONNECTED;
+  goto Done if $tmp is nonzero;
+
+  $tmp = [$sock + SOCKET_WR_PIPE_OFF].o;
+  $tmp = call PipeHasSpace($tmp);
+  goto Read if $tmp is nonpos;
+  $revents = POLLOUT;
+  Read:
+  $tmp = [$sock + SOCKET_RD_PIPE_OFF].o;
+  $tmp = call PipeReadReady($tmp);
+  goto Done if $tmp is zero;
+  $revents = $revents | POLLIN;
+  goto Done;
+
+  Listening:
+  $tmp = [$sock + SOCKET_BACKLOG_HEAD_OFF].o;
+  $tail = [$sock + SOCKET_BACKLOG_TAIL_OFF].o;
+  $tmp = $tmp cmp $tail;
+  goto Done if $tmp is zero;
+  $revents = POLLIN;
+  Done:
+  return $revents;
+end
+
+@ |FsPollScan| makes one pass over the caller's array of |$nfds| entries at
+|$ptr|, each three octas: a descriptor, the events wanted and the events
+found. It writes each entry's events found, the wanted ones that |FsPollReady|
+reports, and answers how many entries found any. The scan itself never waits;
+waiting belongs to |FsPollOrBlock|, below. An unaligned array, or a count
+outside 0 through |FS_MAX_FDS|, fails with |ERR_INVAL| before the array is
+touched. The scan stops only when its index equals the count, so a negative
+count would never end, and the bound keeps the array's length from wrapping.
+The array is backed before the first store.
+
+@<Procedures@>=
+def FsPollScan($ptr, $nfds) -> $ready:
+  register $i, $entry, $fd, $events, $revents, $len, $tmp;
+
+  $ready = -ERR_INVAL;
+  $tmp = $ptr & 7;
+  goto ScanDone if $tmp is nonzero;
+  goto ScanDone if $nfds is neg;
+  $tmp = $nfds cmp FS_MAX_FDS;
+  goto ScanDone if $tmp is pos;
+
+  $len = $nfds * 24;
+  $tmp = call FsFaultInUserBuffer($ptr, $len);
+  $ready = -ERR_NOMEM;
+  goto ScanDone if $tmp is zero;
+
+  $ready = 0;
+  $i = 0;
+  Scan:
+  $tmp = $i cmp $nfds;
+  goto ScanDone if $tmp is zero;
+
+  $entry = $i * 24;
+  $entry = $entry + $ptr;
+  $fd = [$entry].o;
+  $tmp = $entry + 8;
+  $events = [$tmp].o;
+
+  $revents = call FsPollReady($fd);
+  $revents = $revents & $events;
+  $tmp = $entry + 16;
+  [$tmp].o = $revents;
+
+  goto ScanNext if $revents is zero;
+  $ready = $ready + 1;
+
+  ScanNext:
+  $i = $i + 1;
+  goto Scan;
+
+  ScanDone:
+  return $ready;
+end
+
+@ A program that serves several descriptors, like a window manager or a
+terminal, has nothing to do until one of them is ready, and should not hold
+the CPU while it waits. So |poll| can wait. A timeout of 0 asks for one pass
+and an answer at once; a negative timeout asks to wait until some entry is
+ready. A positive timeout, a wait bounded in ticks, is not offered and fails
+with |ERR_INVAL|.
+
+Waiting needs no list of waiters per descriptor. Every caller that finds
+nothing ready parks on one wait channel, |PollWaiters|, which counts them,
+and everything that can make a descriptor ready wakes them all: a byte put
+into a pipe or taken out of one, a pipe end closed, a connection queued on a
+listener, a line or a raw byte made readable on the terminal, an event queued
+on |/dev/input|. Sockets are pipe pairs, so the pipe's events cover them.
+Each woken caller runs its |poll| again from the top, exactly as a parked
+pipe reader runs its read again, and one that still finds nothing parks
+again. A wake that concerns none of its descriptors costs it one more scan,
+which is cheap next to keeping the CPU busy.
+
+@<Kernel data@>=
+octa PollWaiters 0;
+
+@<Procedures@>=
+def FsPollOrBlock($ptr, $nfds, $timeout) -> $ready:
+
+  $ready = -ERR_INVAL;
+  goto Done if $timeout is pos;
+  $ready = call FsPollScan($ptr, $nfds);
+  goto Done if $ready is nonzero;
+  goto Done if $timeout is zero;
+
+  call ProcessParkRunAgain(&PollWaiters);
+
+  Done:
+  return $ready;
+end
+
+@ |FsFcntl| reads and writes the two flags. |F_GETFD| answers the
+close-on-exec bit of the descriptor and |F_SETFD| sets it from |$arg|;
+|F_GETFL| answers the non-blocking bit of the description and |F_SETFL| sets
+it from |$arg|. A setting answers 0. A descriptor that is not valid fails with
+|ERR_BADF|, and an unknown command with |ERR_INVAL|; so do |F_GETFL| and
+|F_SETFL| on a console descriptor, which has no description to hold the bit.
+
+@<Constants@>=
+const F_GETFD = 1;
+const F_SETFD = 2;
+const F_GETFL = 3;
+const F_SETFL = 4;
+
+@<Procedures@>=
+def FsFcntl($fd, $cmd, $arg) -> $ret:
+  register $addr, $flagsAddr, $flags, $open, $tmp;
+
+  $ret = -ERR_BADF;
+  $addr = call FsFdEntry($fd);
+  goto Done if $addr is zero;
+  $ret = -ERR_INVAL;
+
+  $flagsAddr = $addr + FS_FD_FLAGS_OFF;
+  $flags = [$flagsAddr].o;
+  $open = [$addr + FS_FD_OPEN_OFF].o;
+
+  $tmp = $cmd cmp F_GETFD;
+  goto GetFd if $tmp is zero;
+  $tmp = $cmd cmp F_SETFD;
+  goto SetFd if $tmp is zero;
+  $tmp = $cmd cmp F_GETFL;
+  goto GetFl if $tmp is zero;
+  $tmp = $cmd cmp F_SETFL;
+  goto SetFl if $tmp is zero;
+  goto Done;
+
+  GetFd:
+  $ret = $flags & FD_FLAG_CLOEXEC;
+  goto Done;
+
+  SetFd:
+  $tmp = $arg & FD_FLAG_CLOEXEC;
+  goto SetFdClear if $tmp is zero;
+  $flags = $flags | FD_FLAG_CLOEXEC;
+  goto SetFdStore;
+  SetFdClear:
+  $flags = $flags andn FD_FLAG_CLOEXEC;
+  SetFdStore:
+  [$flagsAddr].o = $flags;
+  $ret = 0;
+  goto Done;
+
+  GetFl:
+  goto Done if $open is zero;
+  $ret = [$open + OPEN_FLAGS_OFF].o;
+  goto Done;
+
+  SetFl:
+  goto Done if $open is zero;
+  $tmp = $arg & FD_FLAG_NONBLOCK;
+  [$open + OPEN_FLAGS_OFF].o = $tmp;
+  $ret = 0;
+
+  Done:
+  return $ret;
+end
+
+@ |FsSeek| sets the offset of a descriptor's description to |$newOff| and
+answers the new offset. Only four kinds have a position: a file or directory,
+a RAMFS file, a RAMFS directory and |/dev/fb|. A directory's offset is the
+cursor of |FsReadDirFd|, so a seek to 0 lists it again from the start. Every
+other kind reads and writes as a stream, |/dev/null| and |/dev/zero| among
+them, and never looks at an offset, so the call fails for it with
+|ERR_SPIPE|, as for the console descriptors, which have no description.
+|FsFdPosition| makes that test with the seek column of the kind's row: it
+answers the description of the entry at |$entry| when the kind has a
+position, and 0 when it has none.
+
+The offset may lie past the end of the file. A read there answers 0, and a
+write there grows the file to reach it. The bytes skipped read as zeros: on
+NNFS they are a hole, and in a RAMFS file the write zeroes them. The call
+changes nothing else and checks no size. A descriptor that is not valid fails
+with |ERR_BADF|, and a negative offset with |ERR_INVAL|.
+
+@<Procedures@>=
+def FsFdPosition($entry) -> $open:
+  register $seek;
+
+  $open = [$entry + FS_FD_OPEN_OFF].o;
+  goto Done if $open is zero;
+  $seek = call FsFdRow($entry);
+  $seek = [$seek + FD_ROW_SEEK].o;
+  goto Done if $seek is nonzero;
+  $open = 0;
+  Done:
+  return $open;
+end
+
+def FsSeek($fd, $newOff) -> $ret:
+  register $addr, $tmp;
+
+  $ret = -ERR_BADF;
+  $addr = call FsFdEntry($fd);
+  goto Done if $addr is zero;
+  $ret = -ERR_SPIPE;
+  $addr = call FsFdPosition($addr);
+  goto Done if $addr is zero;
+  $ret = -ERR_INVAL;
+  goto Done if $newOff is neg;
+
+  [$addr + OPEN_OFFSET_OFF].o = $newOff;
+  $ret = $newOff;
+  Done:
+  return $ret;
+end
+
+@ |ERR_SPIPE| says the descriptor has no position to seek.
+
+@<Constants@>=
+const ERR_SPIPE = 27;       # the descriptor has no position to seek
+
+@ |FsSimSeek| serves |Fseek|. It turns the simulator's offset into an
+absolute position and passes it to |FsSeek|. For a file on NNFS or RAMFS,
+$-1$ means the end of the file and more negative offsets step back from
+there; any other kind refuses a negative offset. It answers 0 on success or
+$-1$ on failure, as the simulator expects.
+
+@<Procedures@>=
+def FsSimSeek($fd, $offset) -> $ret:
+  register $addr, $kind, $inum, $size, $tmp;
+  $ret = -1;
+  $addr = call FsFdEntry($fd);
+  goto Done if $addr is zero;
+  goto Absolute if $offset is nonneg;
+  $kind = [$addr + FS_FD_KIND_OFF].o;
+  $inum = [$addr + FS_FD_INUM_OFF].o;
+  $tmp = $kind cmp FD_KIND_FILE;
+  goto File if $tmp is zero;
+  $tmp = $kind cmp FD_KIND_RAMFS;
+  goto Done if $tmp is nonzero;
+  $addr = call RamfsSlotAddr($inum);
+  $size = [$addr + RAMFS_DATALEN_OFF].o;
+  goto Relative;
+  File:
+  $addr = call NnfsInodeAddr($inum);
+  $size = [$addr + NNFS_INODE_SIZE_OFF].o;
+  Relative:
+  $offset = $offset + 1;
+  $offset = $offset + $size;
+  goto Done if $offset is neg;
+  Absolute:
+  $tmp = call FsSeek($fd, $offset);
+  goto Done if $tmp is neg;
+  $ret = 0;
+  Done:
+  return $ret;
+end
+
+@ |FsTell| returns the offset that |FsSeek| sets. It fails with |ERR_BADF|
+for an invalid descriptor or |ERR_SPIPE| for an object with no position.
+
+@<Procedures@>=
+def FsTell($fd) -> $ret:
+  register $addr;
+
+  $ret = -ERR_BADF;
+  $addr = call FsFdEntry($fd);
+  goto Done if $addr is zero;
+  $ret = -ERR_SPIPE;
+  $addr = call FsFdPosition($addr);
+  goto Done if $addr is zero;
+  $ret = [$addr + OPEN_OFFSET_OFF].o;
+  Done:
+  return $ret;
+end
+
+@ |FsStat| writes at |$statAddr| a status record for what descriptor |$fd|
+names, and answers 0. The record is that of |FsStatPath|, three octas:
+inode number, mode and size. The system call has backed the buffer already.
+A descriptor that is not valid
+fails with |ERR_BADF|. Otherwise the stat column of the kind's row writes the
+record and answers for the call. Each of its procedures ends in
+|FsStatRecord|, which writes the three octas and answers 0.
+
+@<Constants@>=
+const FS_MODE_PIPE = 2;
+const FS_MODE_SOCKET = 3;
+const FS_MODE_DEV = 4;
+
+@<Procedures@>=
+def FsStat($fd, $statAddr) -> $err:
+  register $entry, $tmp;
+
+  $err = -ERR_BADF;
+  $entry = call FsFdEntry($fd);
+  goto Done if $entry is zero;
+  $tmp = call FsFdRow($entry);
+  $tmp = [$tmp + FD_ROW_STAT].o;
+  $err = call [$tmp]($entry, $statAddr);
+  Done:
+  return $err;
+end
+
+def FsStatRecord($statAddr, $inum, $mode, $size) -> $err:
+  [$statAddr].o = $inum;
+  [$statAddr + 8].o = $mode;
+  [$statAddr + 16].o = $size;
+  $err = 0;
+  return $err;
+end
+
+@ A file or directory on NNFS gives its inode's number, mode and size. An
+inode that cannot be read answers |ERR_IO| before the record is written.
+
+@<Procedures@>=
+def FsStatInode($entry, $statAddr) -> $err:
+  register $inum, $addr, $mode, $size, $tmp;
+
+  $inum = [$entry + FS_FD_INUM_OFF].o;
+  [&BufCacheError].o = 0;
+  $addr = call NnfsInodeAddr($inum);
+  $err = -ERR_IO;
+  $tmp = [&BufCacheError].o;
+  goto Done if $tmp is nonzero;
+  $mode = [$addr + NNFS_INODE_MODE_OFF].o;
+  $size = [$addr + NNFS_INODE_SIZE_OFF].o;
+  $err = call FsStatRecord($statAddr, $inum, $mode, $size);
+  Done:
+  return $err;
+end
+
+@ A RAMFS file gives its slot plus |RAMFS_FILE_ID_BASE|, the number
+|FsReadDirFd| lists it by, |FS_MODE_FILE| and its data length. A RAMFS
+directory gives |RAMFS_DIR_ID_BASE| plus its mount index, |FS_MODE_DIR| and,
+as an NNFS directory does, the count of its files, those whose mount is the
+descriptor's object.
+
+@<Procedures@>=
+def FsStatRamfs($entry, $statAddr) -> $err:
+  register $slot, $inum, $size;
+
+  $slot = [$entry + FS_FD_INUM_OFF].o;
+  $inum = $slot + RAMFS_FILE_ID_BASE;
+  $slot = call RamfsSlotAddr($slot);
+  $size = [$slot + RAMFS_DATALEN_OFF].o;
+  $err = call FsStatRecord($statAddr, $inum, FS_MODE_FILE, $size);
+  return $err;
+end
+
+def FsStatRamfsDir($entry, $statAddr) -> $err:
+  register $mount, $count, $i, $slot, $tmp;
+
+  $mount = [$entry + FS_FD_INUM_OFF].o;
+  $count = 0;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp RAMFS_MAX_FILES;
+  goto Counted if $tmp is nonneg;
+  $slot = call RamfsSlotAddr($i);
+  $i = $i + 1;
+  $tmp = [$slot + RAMFS_INUSE_OFF].o;
+  $tmp = $tmp cmp 1;
+  goto Loop if $tmp is nonzero;
+  $tmp = [$slot + RAMFS_MOUNT_OFF].o;
+  $tmp = $tmp cmp $mount;
+  goto Loop if $tmp is nonzero;
+  $count = $count + 1;
+  goto Loop;
+  Counted:
+  $tmp = $mount + RAMFS_DIR_ID_BASE;
+  $err = call FsStatRecord($statAddr, $tmp, FS_MODE_DIR, $count);
+  return $err;
+end
+
+@ Nothing else has an inode, so it gives inode number 0, which no inode has,
+and size 0, and its mode names the kind: a pipe's end |FS_MODE_PIPE|, a
+socket |FS_MODE_SOCKET|, and the console and the devices of DEVFS
+|FS_MODE_DEV|. These three modes are never stored in an inode.
+
+@<Procedures@>=
+def FsStatPipe($entry, $statAddr) -> $err:
+  $err = call FsStatRecord($statAddr, 0, FS_MODE_PIPE, 0);
+  return $err;
+end
+
+def FsStatSocket($entry, $statAddr) -> $err:
+  $err = call FsStatRecord($statAddr, 0, FS_MODE_SOCKET, 0);
+  return $err;
+end
+
+def FsStatDevice($entry, $statAddr) -> $err:
+  $err = call FsStatRecord($statAddr, 0, FS_MODE_DEV, 0);
+  return $err;
+end

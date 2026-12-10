@@ -1,0 +1,145 @@
+@* faulttest, where an access the page tables refuse ends the process.
+
+A test program for the kernel's last word on a user fault. Three children
+each make one data access that neither copy-on-write nor zero-fill can repair.
+The first reads an address nothing maps, and the second writes a page it has
+just made read-only with |mprotect|. The third makes the second's write with
+some two hundred live local registers: the trap's entry then saves so many
+that the interval timer runs out on the way in, and the fault reaches the
+handler together with a timer tick, which must not let it be resumed. Retrying
+any of the accesses would fault again forever, so each child must die at the
+access. A child that lives past it writes |'X'| and exits with status 1.
+
+The parent waits for each child in turn and writes a letter after each one,
+|'A'|, |'B'| and |'C'|, then exits 0. The console therefore reads |"ABC"|
+only if every child died where it should.
+
+The address of the first read, 6 GB, lies in the mapped-region window but
+above anything this program maps, and outside every zero-fill range. The
+page of the second write comes from |mmap|, which is not a zero-fill range
+either, so nothing can back it afresh.
+
+Like |malloc-test| it includes |stdlib-core| and |stdlib-mem|, so it carries a
+data segment and loads as a GREG image. A syscall does not preserve the
+caller's scratch registers, so each one is wrapped in a procedure of its own,
+whose call hides the caller's live registers across the trap.
+
+@<Program@>=
+@<Declare faulttest constants@>
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-mem.plw";
+@<Define faulttest procedures@>
+
+@<Declare faulttest constants@>=
+const SYS_HALT     = 0;
+const SYS_WRITE    = 1;
+const SYS_EXIT     = 16;
+const SYS_WAIT     = 18;
+const SYS_FORK     = 20;
+const SYS_MPROTECT = 62;
+const FT_PAGE      = 8192;
+const FT_PROT_R    = 4;
+const FT_UNMAPPED  = #0000000180000000;
+const CH_A = #41;
+const CH_B = #42;
+const CH_C = #43;
+const CH_X = #58;
+
+@ The parent forks three times, waiting for each child before it forks the
+next, so the letters come out in order whatever the children do.
+
+@<Define faulttest procedures@>=
+def ProgramMain():
+  register $pid, $base, $rc, $v;
+
+  $pid = call FtFork();
+  goto ChildRead if $pid is zero;
+  call FtWait();
+  $255 = CH_A;
+  trap 1, 0, SYS_WRITE;
+
+  $pid = call FtFork();
+  goto ChildWrite if $pid is zero;
+  call FtWait();
+  $255 = CH_B;
+  trap 1, 0, SYS_WRITE;
+
+  $pid = call FtFork();
+  goto ChildWideWrite if $pid is zero;
+  call FtWait();
+  $255 = CH_C;
+  trap 1, 0, SYS_WRITE;
+
+  $255 = 0;
+  trap 1, 0, SYS_EXIT;
+  return;
+
+@ The first child reads the unmapped address.
+
+@<Define faulttest procedures@>=
+ChildRead:
+  $base = FT_UNMAPPED;
+  $v = [$base].o;
+  goto Survived;
+
+@ The second child maps a page, writes it once while it is still writable,
+makes it read-only, and writes it again. A refused |mprotect| also counts as
+surviving, since the test would then prove nothing.
+
+@<Define faulttest procedures@>=
+ChildWrite:
+  $base = call StdlibMem_Mmap(FT_PAGE);
+  $v = 7;
+  [$base].o = $v;
+  $rc = call FtMprotect($base, FT_PAGE, FT_PROT_R);
+  goto Survived if $rc is nonzero;
+  [$base].o = $v;
+  goto Survived;
+
+@ The third child repeats the second's write after a store to |$200|, which
+makes every register up to it a live local.
+
+@<Define faulttest procedures@>=
+ChildWideWrite:
+  $base = call StdlibMem_Mmap(FT_PAGE);
+  $v = 7;
+  [$base].o = $v;
+  $rc = call FtMprotect($base, FT_PAGE, FT_PROT_R);
+  goto Survived if $rc is nonzero;
+  $200 = $v;
+  [$base].o = $v;
+
+Survived:
+  $255 = CH_X;
+  trap 1, 0, SYS_WRITE;
+  $255 = 1;
+  trap 1, 0, SYS_EXIT;
+  return;
+end
+
+@ The three system calls, |fork|, |wait| and |mprotect|, each get a procedure
+of their own.
+
+@<Define faulttest procedures@>=
+def FtFork() -> $result:
+  $255 = 0;
+  trap 1, 0, SYS_FORK;
+  $result = $255;
+  return $result;
+end
+
+def FtWait() -> $result:
+  $255 = 0;
+  trap 1, 0, SYS_WAIT;
+  $result = $255;
+  return $result;
+end
+
+def FtMprotect($addr, $len, $prot) -> $result:
+  $result = syscall SYS_MPROTECT($addr, $len, $prot);
+  return $result;
+end

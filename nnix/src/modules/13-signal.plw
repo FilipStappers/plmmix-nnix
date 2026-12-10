@@ -1,0 +1,317 @@
+@* Signals.
+
+A signal@^signal@> is a small number sent to a process to interrupt what it is
+doing and run a {\it handler\/}, a procedure the process chose in advance. The
+kernel sends one for reasons of its own, as when an alarm falls due or the
+user types Ctrl-C at the terminal, and one process sends one to another with
+|kill|. Sending a signal records it in the target's PCB. If the target is
+parked in a system call and can take the signal now, the signal ends its
+wait. Delivery happens at a boundary the process crosses anyway on its way
+back to its program: the return from a system call, or the return from a
+timer interrupt.
+
+On MMIX delivery is a small edit to the trap state. At either boundary
+|ProcessDeliverSignal|, in {\it Returning to a process\/}, checks for a signal
+it may deliver, saves the return the trap was about to make, and puts the
+handler's address in |rWW| instead. The handler ends with |sigreturn|, and
+|ProcessReturnFromSignal| resumes the process exactly where the signal found
+it.
+
+Here are the fields a signal needs in the PCB, the signal numbers, and the
+procedures that install a handler, record a signal and end its target's wait;
+the system calls that use them are in {\it System calls: signals and job
+control\/}.
+
+@ A Unix process has a {\it set\/} of pending signals, so that distinct
+signals queue independently. It has a separate action and flags for each
+signal number, and a default action for each signal it does not catch. A
+fault such as an illegal access reaches it as a signal it may catch.
+
+We keep much less. There is one pending {\it slot\/}. It holds one signal
+number, or zero for none, and a newer signal overwrites an older one. There is
+one disposition per process for the signals that use that slot: the default
+action, a handler, or |SIG_IGN| to ignore them. A mask, set with
+|sigprocmask|, blocks signal $n$ when its bit $n$ is set. A blocked signal
+stays pending, and the first boundary after it is unblocked delivers it. A
+running handler blocks every further delivery until its |sigreturn|. The
+default action ends the process, with the exit status $128+n$ of the Unix
+convention, |EXIT_STATUS_SIGNAL| plus the signal's number. A fault is not a
+signal; {\it Faults nothing repaired\/} ends the process with
+|EXIT_STATUS_FAULT|.
+
+The PCB therefore keeps three octas for signals: the slot, the disposition,
+and the mask of blocked signals.
+
+@<Constants@>=
+const PCB_SIG_PENDING_OFF = 72;      # signal number awaiting delivery (0 = none)
+const PCB_SIG_HANDLER_OFF = 80;      # installed handler vaddr (0 = default)
+const PCB_SIG_BLOCKED_MASK_OFF = 224;
+
+@ A signal is delivered at two boundaries. The first is the return from a
+system call. The second is the return from a timer interrupt to a wide
+process; it reaches a process that computes without ever making a system
+call. Within a tick of the signal such a process runs its handler, or its
+default action ends it. Either way the process is interrupted between two of
+its own instructions, and |ProcessReturnFromSignal| puts back every register
+it had there, the result of an interrupted system call among them.
+
+A process parked in a system call crosses neither boundary until it wakes,
+which may be never. So a signal that is {\it due\/}, one that is neither
+blocked nor ignored and finds no handler running, ends the wait. The
+process leaves whatever it waits on and is made ready, and its call answers
+|ERR_INTR| instead of finishing; the handler runs first, and the call's
+answer is waiting when it returns. A program that wants the call done after
+all makes it again. A signal that is not due leaves the wait alone: a parked
+process with every signal blocked waits on undisturbed.
+
+@ A handler's run displaces the state the process would have resumed with,
+and the PCB keeps that state until |sigreturn|. It keeps the PC to resume
+afterwards, which is nonzero only while a handler runs; the |rXX|, |rZZ|,
+mask, |rYY| and |rBB| of the interrupted context; and the address of the
+register window saved by the trap that delivered the signal, or zero when the
+context was flat. From that window |sigreturn| restores every general
+register the process had.
+
+@<Constants@>=
+const PCB_SIG_SAVED_PC_OFF = 88;     # PC to resume after the handler returns
+const PCB_SIG_SAVED_XX_OFF = 96;     # pre-handler rXX, restored on sigreturn
+const PCB_SIG_SAVED_ZZ_OFF = 104;    # pre-handler rZZ, restored on sigreturn
+const PCB_SIG_SAVED_MASK_OFF = 112;  # pre-handler rK mask, restored on sigreturn
+const PCB_SIG_SAVED_YY_OFF = 328;
+const PCB_SIG_SAVED_BB_OFF = 336;
+const PCB_SIG_SAVED_RS_OFF = 344;
+
+@ These are the signal numbers, with their Linux values. |SIG_ALRM| is what
+an alarm raises when its tick comes, and |SIG_USR| is free for programs to
+send each other; Ctrl-C at the terminal raises a third, |SIG_INT|. A signal
+number runs from 1 to 63, the highest bit of a mask; every call that takes
+one refuses any other with |ERR_INVAL|, except that |kill| also takes 0,
+which sends nothing. |SIG_IGN| is the disposition that ignores, with Linux's
+value; it can never be a handler's address, since an instruction's address is
+a multiple of four.
+
+@<Constants@>=
+const SIG_USR = 10;              # free for programs to send each other
+const SIG_ALRM = 14;             # an alarm's deadline
+const SIG_IGN = 1;               # ignore signals that use the pending slot
+const EXIT_STATUS_SIGNAL = 128;  # a default action exits with this plus the signal
+
+@ An alarm has a field of its own in the PCB, the tick at which it fires,
+rather than sharing the sleeper's deadline, because a process may sleep with
+an alarm armed, and one shared field would let whichever call came second
+cancel the other.
+
+@<Constants@>=
+const PCB_ALARM_TICK_OFF = 232;
+
+@ Job control adds |SIG_TSTP|, which stops a process, and |SIG_CONT|, which
+continues it. These two numbers are NNIX's own: Linux gives 18 to |SIGCONT|
+and 20 to |SIGTSTP|, so a program must use the names. A stop must take effect
+whatever the process has installed, and must not end it; in the pending slot a
+handler could catch it, |SIG_IGN| could ignore it, and the default action
+would end the process. So |kill| and |sigraise| recognise these two numbers
+and hand them to the job control of {\it Parking and waking\/}:
+|ProcessStopPid| and |ProcessContinuePid| for one process, |ProcessStopGroup|
+and |ProcessContinueGroup| for a group. Stop acts on ready and running
+processes, and continue acts on stopped ones. These changes bypass the
+handler and |sigreturn|. Ctrl-Z at the terminal calls |ProcessStopGroup|
+directly.
+
+@<Constants@>=
+const SIG_TSTP = 18;   # job-control stop; bypasses the pending-signal slot
+const SIG_CONT = 19;   # job-control continue; bypasses the pending-signal slot
+
+@ |SignalSetHandler($pid, $handler)| installs the user address |$handler| as
+the handler of process |$pid|. Zero restores the default action, and
+|SIG_IGN| ignores signals that use the pending slot and drops any signal
+already there.
+
+@<Procedures@>=
+def SignalSetHandler($pid, $handler):
+  register $pcb, $tmp;
+
+  $pcb = call ProcessPcbAddr($pid);
+  [$pcb + PCB_SIG_HANDLER_OFF].o = $handler;
+  $tmp = $handler cmp SIG_IGN;
+  goto Done if $tmp is nonzero;
+  [$pcb + PCB_SIG_PENDING_OFF].o = 0;
+  Done:
+  return;
+end
+
+@ |SignalForgetHandler($pid)| forgets the handler of process |$pid|, as an
+exec must, since the handler is an address in the old program. A caught
+signal's disposition returns to the default, and an ignored signal stays
+ignored. A handler run in progress ends, and its saved PC is cleared. A
+nonzero saved PC marks a running handler, to |SignalDue| and to |sigreturn|
+alike, so one left behind would hold back every later delivery.
+
+@<Procedures@>=
+def SignalForgetHandler($pid):
+  register $pcb, $tmp;
+
+  $pcb = call ProcessPcbAddr($pid);
+  $tmp = [$pcb + PCB_SIG_HANDLER_OFF].o;
+  $tmp = $tmp cmp SIG_IGN;
+  goto Ignored if $tmp is zero;
+  [$pcb + PCB_SIG_HANDLER_OFF].o = 0;
+  Ignored:
+  [$pcb + PCB_SIG_SAVED_PC_OFF].o = 0;
+  return;
+end
+
+@ |SignalSetPending($pid, $sig)| records signal |$sig| for process |$pid|,
+overwriting any signal already pending, and ends the process's wait if it is
+parked and the signal is due. A process that ignores signals records nothing.
+The procedure checks neither argument; its callers have made sure that
+|$pid| names a slot of the table and |$sig| a signal.
+
+@<Procedures@>=
+def SignalSetPending($pid, $sig):
+  register $pcb, $tmp;
+
+  $pcb = call ProcessPcbAddr($pid);
+  $tmp = [$pcb + PCB_SIG_HANDLER_OFF].o;
+  $tmp = $tmp cmp SIG_IGN;
+  goto Done if $tmp is zero;
+  [$pcb + PCB_SIG_PENDING_OFF].o = $sig;
+  call SignalWakeTarget($pid);
+  Done:
+  return;
+end
+
+@ |SignalSetPendingGroup($pgid, $sig)| records |$sig| for every process in
+group |$pgid|. It serves |kill| with a pid of zero or less, and Ctrl-C at the
+terminal. It scans the whole table, |MAX_PROCS| slots, and skips |PS_FREE|
+ones. The skip matters: a slot that has never held a process is zero
+throughout and so reads as a member of group 0, and a slot freed by its last
+tenant still holds that tenant's group. Without it, a signal to group 0 would
+mark every unused slot. It skips |PS_ZOMBIE| slots too, since a process that
+has exited never runs to take a signal.
+
+@<Procedures@>=
+def SignalSetPendingGroup($pgid, $sig):
+  register $idx, $pcb, $state, $tmp;
+
+  $idx = 0;
+  $pcb = PcbTableAddr;
+
+  Loop:
+  $tmp = $idx cmp MAX_PROCS;
+  goto Done if $tmp is zero;
+
+  $tmp = $pcb + PCB_STATE_OFF;
+  $state = [$tmp].o;
+  $tmp = $state cmp PS_FREE;
+  goto Next if $tmp is zero;
+  $tmp = $state cmp PS_ZOMBIE;
+  goto Next if $tmp is zero;
+
+  $tmp = $pcb + PCB_PGID_OFF;
+  $tmp = [$tmp].o;
+  $tmp = $tmp cmp $pgid;
+  goto Next if $tmp is nonzero;
+
+  call SignalSetPending($idx, $sig);
+
+  Next:
+  $idx = $idx + 1;
+  $pcb = $pcb + PCB_SIZE;
+  goto Loop;
+
+  Done:
+  return;
+end
+
+@ |SignalDue($pid)| answers the signal that the next boundary would deliver to
+process |$pid|, or zero for none. A signal is due when one is pending, the
+mask does not block it, and no handler is running already, which a nonzero
+saved PC would show. A pending signal under |SIG_IGN| is dropped here, since
+the alarm scan of {\it The timer tick\/} records |SIG_ALRM| without looking at
+the disposition. The answer serves twice: |ProcessDeliverSignal| delivers it,
+and |SignalWakeTarget| ends a wait for it.
+
+@<Procedures@>=
+def SignalDue($pid) -> $sig:
+  register $pcb, $bit, $tmp;
+
+  $pcb = call ProcessPcbAddr($pid);
+  $sig = [$pcb + PCB_SIG_PENDING_OFF].o;
+  goto Done if $sig is zero;
+
+  $tmp = [$pcb + PCB_SIG_HANDLER_OFF].o;
+  $tmp = $tmp cmp SIG_IGN;
+  goto Ignored if $tmp is zero;
+
+  $bit = 1;
+  $bit = $bit << $sig;
+  $tmp = [$pcb + PCB_SIG_BLOCKED_MASK_OFF].o;
+  $tmp = $tmp & $bit;
+  goto NotDue if $tmp is nonzero;
+
+  $tmp = [$pcb + PCB_SIG_SAVED_PC_OFF].o;
+  goto NotDue if $tmp is nonzero;
+  return $sig;
+
+  Ignored:
+  [$pcb + PCB_SIG_PENDING_OFF].o = 0;
+  NotDue:
+  $sig = 0;
+  Done:
+  return $sig;
+end
+
+@ |SignalWakeTarget($pid)| ends the wait of process |$pid| if it is parked and
+a signal is due to it. Any other process is left alone: a running or ready one
+crosses a boundary soon enough, and a stopped one keeps its signal until it is
+continued. Leaving the wait is the work of |ProcessInterruptWait|, in {\it
+Parking and waking\/}.
+
+@<Procedures@>=
+def SignalWakeTarget($pid):
+  register $pcb, $tmp;
+
+  $pcb = call ProcessPcbAddr($pid);
+  $tmp = [$pcb + PCB_STATE_OFF].o;
+  $tmp = $tmp cmp PS_BLOCKED;
+  goto Done if $tmp is nonzero;
+  $tmp = call SignalDue($pid);
+  goto Done if $tmp is zero;
+  call ProcessInterruptWait($pid);
+  Done:
+  return;
+end
+
+@ In two cases a signal becomes due where |SignalWakeTarget| cannot be called
+on the spot. The alarm scan runs in the timer interrupt, which may make no
+calls ({\it The dynamic-trap handler\/}), so when it gives a parked process
+its |SIG_ALRM| it only sets |SignalWakeDue|. And a ready process takes a
+signal without a wait to end; it may then run its call again and park with
+the signal pending. {\it Handing over the CPU\/} catches the second case at
+the switch that follows every park, for the process that parked.
+
+|SignalWakeParked| serves the first case: when |SignalWakeDue| is set, it
+clears the flag and offers every slot of the table to |SignalWakeTarget|. The
+switch calls it, and so does the timer's return to a wide process, so a
+parked process hears its alarm by the next switch or tick.
+
+@<Procedures@>=
+def SignalWakeParked():
+  register $pid, $tmp;
+
+  $tmp = [&SignalWakeDue].o;
+  goto Done if $tmp is zero;
+  $tmp = 0;
+  [&SignalWakeDue].o = $tmp;
+
+  $pid = 0;
+  Loop:
+  $tmp = $pid cmp MAX_PROCS;
+  goto Done if $tmp is zero;
+  call SignalWakeTarget($pid);
+  $pid = $pid + 1;
+  goto Loop;
+
+  Done:
+  return;
+end

@@ -1,0 +1,137 @@
+@* nwmclient2: a client with two windows.
+
+One connection carries several windows. |nwmclient2| creates two windows of
+16 by 16 pixels, titles them |A| and |B|, and fills the first with red and
+the second with green. Then it closes its socket, sending no |WIN_DESTROY|,
+as |nwmclient| does. The server draws each window with its border and title
+bar, and the title bar of the window on top in inverse colors. |nwm| places
+the windows 90 pixels apart on each axis, so neither covers the other.
+
+@<Program@>=
+const SYS_HALT = 0;
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-socket.plw";
+include "nwm-protocol.plw";
+@<Declare nwmclient2 constants@>
+data $DataBase:
+  @<Reserve nwmclient2 static data@>
+end
+@<Define nwmclient2 procedures@>
+
+@<Declare nwmclient2 constants@>=
+const NC2_WIN_W = 16;
+const NC2_WIN_H = 16;
+const NC2_PATTERN_BYTES = NC2_WIN_W * NC2_WIN_H;
+const NC2_PATTERN_A = #E0;
+const NC2_PATTERN_B = #1C;
+const NC2_BLIT_LEN = NWM_BLIT_HEAD_BYTES + NC2_PATTERN_BYTES;
+const NC2_PIXELS_OFF = NWM_HEADER_BYTES + NWM_BLIT_HEAD_BYTES;
+const NC2_TITLE_LEN = NWM_TITLE_HEAD_BYTES + 1;
+
+@ Each message is built in a buffer of its own, with room for the header in
+front of the payload, as |NwmSend| wants it.
+
+@<Reserve nwmclient2 static data@>=
+greg $Nc2CreateMsg[NWM_HEADER_BYTES + NWM_CREATE_BYTES];
+greg $Nc2BlitMsg[NWM_HEADER_BYTES + NC2_BLIT_LEN];
+greg $Nc2TitleMsg[NWM_HEADER_BYTES + NC2_TITLE_LEN];
+byte Nc2TitleA "A", 0;
+byte Nc2TitleB "B", 0;
+
+@ |Nc2FillPattern| fills the pixels of the blit with |$color|.
+
+@<Define nwmclient2 procedures@>=
+def Nc2FillPattern($color):
+  register $i, $tmp, $addr, $pixels;
+  $pixels = $Nc2BlitMsg + NC2_PIXELS_OFF;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp NC2_PATTERN_BYTES;
+  goto Done if $tmp is nonneg;
+  $addr = $pixels + $i;
+  [$addr].bu = $color;
+  $i = $i + 1;
+  goto Loop;
+  Done:
+  return;
+end
+
+@ |Nc2CreateWindow| sends three messages for one window: a |WIN_CREATE| of
+16 by 16 pixels; a |WIN_TITLE| whose payload is the title's length, here~1,
+and the byte at |$titleAddr|; and a |WIN_BLIT| that fills the window with
+|$color|. The caller passes the id that the server will give the window, 1
+for the first and 2 for the second, as |nwm-protocol| describes.
+
+@<Define nwmclient2 procedures@>=
+def Nc2CreateWindow($fd, $titleAddr, $color, $winId) -> $rc:
+  register $payload, $tmp;
+
+  $payload = $Nc2CreateMsg + NWM_HEADER_BYTES;
+  $tmp = NC2_WIN_W;
+  [$payload + NWM_CREATE_W_OFF].o = $tmp;
+  $tmp = NC2_WIN_H;
+  [$payload + NWM_CREATE_H_OFF].o = $tmp;
+  $tmp = call NwmSend($fd, WIN_CREATE, 0, $Nc2CreateMsg, NWM_CREATE_BYTES);
+  goto Failed if $tmp is nonzero;
+
+  $payload = $Nc2TitleMsg + NWM_HEADER_BYTES;
+  $tmp = 1;
+  [$payload + NWM_TITLE_LEN_OFF].o = $tmp;
+
+  $tmp = [$titleAddr].bu;
+  [$payload + NWM_TITLE_HEAD_BYTES].bu = $tmp;
+  $tmp = call NwmSend($fd, WIN_TITLE, $winId, $Nc2TitleMsg, NC2_TITLE_LEN);
+  goto Failed if $tmp is nonzero;
+
+  call Nc2FillPattern($color);
+  $payload = $Nc2BlitMsg + NWM_HEADER_BYTES;
+  $tmp = 0;
+  [$payload + NWM_BLIT_X_OFF].o = $tmp;
+  [$payload + NWM_BLIT_Y_OFF].o = $tmp;
+  $tmp = NC2_WIN_W;
+  [$payload + NWM_BLIT_W_OFF].o = $tmp;
+  $tmp = NC2_WIN_H;
+  [$payload + NWM_BLIT_H_OFF].o = $tmp;
+  $tmp = call NwmSend($fd, WIN_BLIT, $winId, $Nc2BlitMsg, NC2_BLIT_LEN);
+  goto Failed if $tmp is nonzero;
+  $rc = 0;
+  return $rc;
+  Failed:
+  $rc = -1;
+  return $rc;
+end
+
+@ |ProgramMain| connects, sends the two windows, and closes the socket. A
+failure to connect or to send a whole message ends the client with
+status~1.
+
+@<Define nwmclient2 procedures@>=
+def ProgramMain():
+  register $fd, $tmp;
+
+  $fd = call StdlibSocket_Socket();
+  goto Fail if $fd is neg;
+  $tmp = call StdlibSocket_Connect($fd, NWM_PORT);
+  goto CloseFailed if $tmp is nonzero;
+
+  $tmp = call Nc2CreateWindow($fd, &Nc2TitleA, NC2_PATTERN_A, 1);
+  goto CloseFailed if $tmp is nonzero;
+  $tmp = call Nc2CreateWindow($fd, &Nc2TitleB, NC2_PATTERN_B, 2);
+  goto CloseFailed if $tmp is nonzero;
+
+  $tmp = call StdlibFile_Close($fd);
+  goto Fail if $tmp is neg;
+  call StdlibCore_Exit(0);
+  return;
+
+  CloseFailed:
+  call StdlibFile_Close($fd);
+  Fail:
+  call StdlibCore_Exit(1);
+  return;
+end

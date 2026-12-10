@@ -1,0 +1,2021 @@
+@* Virtual memory.
+
+Every process addresses a private space of its own, holding its program, its
+data, its heap and its register stack at the same virtual addresses as every
+other process, and none of it reachable from any other.@^virtual memory@> The
+machine translates each such address through a {\it page
+table\/}@^page table@> that the kernel keeps for the process, and an access
+the table does not allow traps into the kernel instead of touching memory.
+The hardware walks the tables itself, so what is left to us is to build them
+in the machine's format, keep the translation cache consistent with them, and
+decide what each fault means.@^demand paging@>
+
+@* Page tables.
+
+We keep every page table in the format the machine walks, so that the hardware
+reads it without our help, and we walk it ourselves, in software, whenever we
+install or inspect a mapping.
+
+@ Every walk of the page tables divides a virtual address the same way. The
+top three bits are the segment: segment~0 holds a program, its heap and its
+|mmap| regions, and segment~1 the register stack. The low 61 bits,
+|vaddr & SEG_MASK|, are the address within the segment, and shifting off the
+13 offset bits leaves the page number. The machine reads the page number as
+base-1024 digits $a_0$, $a_1$, \dots, and walks as many levels as the page
+number has digits up to its highest nonzero one. A page number below 1024,
+which is an in-segment address below 8~MB, takes one level, and the leaf entry
+is slot $a_0$ of the segment's own table. A page number from 1024 up to
+$2^{20}-1$ takes two: slot $a_1$ of the segment's directory points to a
+second-level table, and the leaf entry is slot $a_0$ of that. Two digits reach
+in-segment addresses below 8~GB, and we build nothing deeper.
+
+The tables begin at the process's page-table root of three adjacent frames.
+Frame |r| is segment~0's own table, frame |r+1| is segment~0's directory, at
+|r + PAGE_SIZE|, and frame |r+2| is segment~1's table, at |r +
+RS_SEG_ROOT_OFF|. Segment~1 gets one level only, so a register-stack address
+must lie below 8~MB within its segment.
+
+@ A {\it page-table entry\/}@^page-table entry (PTE)@> (PTE) is one octa. Its
+low three bits are the protection: read~4, write~2 and execute~1. Bits 3
+to~12 are the field |n|, and bits 13 to~47 the page-aligned physical address
+of the frame. An entry with no protection bit set is unmapped. The machine
+ignores the top sixteen bits, and it treats an entry whose |n| differs from
+the ASN in |rV| as zero, so an entry stamped with the wrong ASN gives not a
+wrong mapping but none at all. A process with a root of its own runs with ASN
+$8\times\hbox{pid}$, and one that shares the static table below runs with
+ASN~0. |ASN_MASK| selects the |n| field. |PTE_VALID|, |#7|, is the ordinary
+mapping with all three permissions.
+
+@<Constants@>=
+const ASN_MASK = #1FF8;
+
+@ A page whose write bit is clear may be read-only because its process asked
+for that, or because a fork shares its frame and a write must first be
+redirected to a private copy. The protection bits cannot tell the two apart,
+so we mark the second kind with |PTE_COW|,@^copy-on-write mark@> bit~48, among
+the sixteen bits the machine ignores. A marked entry belongs to a writable
+mapping whose write bit is withheld while the frame may be shared. The
+copy-on-write handler grants a write only to a marked page, and gives it back
+the page's own protection with the write bit restored; a page made read-only
+on purpose carries no mark and stays read-only. The mark sits above every
+physical address. So each place that takes the frame out of an entry that may
+carry the mark clears the top sixteen bits as well as the low thirteen: it
+ANDs the entry with |PTE_PHYS_MASK|, which keeps bits 13 to~47. A
+register-stack page is never marked, so its frame is its entry with the low
+thirteen bits cleared.
+
+@<Constants@>=
+const PTE_COW = #0001000000000000;
+const PTE_PHYS_MASK = #0000FFFFFFFFE000;
+
+@ We keep {\it W-xor-X\/}@^W-xor-X@> wherever we can tell code from data: a
+page is writable or executable, never both. |PTE_PROT_RW_NOEXEC|, |#6|, is
+read and write without execute. Every page that the kernel fills with zeros on
+its first touch gets it, which covers the heap and the BSS, and so does every
+page of a register stack and every anonymous |mmap| page. A private copy made
+on a write fault keeps the protection of the page it copies, with the write
+bit restored. The loader maps a program's pages with |PTE_VALID|, because the
+program format does not say which pages hold code.
+
+@<Constants@>=
+const PTE_PROT_RW_NOEXEC = #6;
+
+@ Translation must work before the pool, any process or the loader exists. So
+the kernel boots on a static root, |VmSegRoots|, whose three pages sit at
+physical address |#10000|, |VM_SEGROOTS_PHYS|. It stays pid~0's root. Page~0,
+segment~0's own table, comes with three entries filled in, each with full
+permissions and ASN~0: slot~1 maps virtual |#2000| to physical |#2000|, and
+slots 2 and~4 map virtual |#4000| and |#8000| both to physical |#4000|. The
+two aliases of one frame do no harm, since nothing reaches that frame through
+both. Page~1, segment~0's directory, starts empty; the first |reserve| fills
+the rest of pages 0 and~1. Page~2, at physical |#14000|, is segment~1's table.
+Its slot~2 maps the boot register-stack page at virtual address
+|#2000000000004000| (|USER_RS_VADDR|) to the static frame at |#6000|
+(|FIRST_RS_PHYS|), read-write without execute and with ASN~0. The second
+|reserve| fills the rest of that page.
+
+@<Kernel data@>=
+loc VmSegRootsAddr;
+octa VmSegRoots 0, #0000000000002007, #0000000000004007, 0, #0000000000004007;
+reserve 2 * PAGE_SIZE - 5 * 8;
+octa VmSeg1Roots 0, 0, #0000000000006006;
+reserve (PAGE_SIZE - 3 * 8);
+
+@ Most of the procedures that follow work on a table whose root we pass to
+them, named by the kernel-window alias of its first frame. So the same code
+serves a process building its own tables and a fork building its child's. When
+the table is the running process's, |VmCurrentPtBaseKaddr| finds it: the
+kernel-window alias of the root that |ProcessPtFramePhys| of {\it The address
+space of a process\/} gives for |CurrentPid|.
+
+@<Procedures@>=
+def VmCurrentPtBaseKaddr() -> $base:
+  register $tmp;
+  $base = [&CurrentPid].o;
+  $base = call ProcessPtFramePhys($base);
+  $tmp = KERNEL_WINDOW;
+  $base = $base | $tmp;
+  return $base;
+end
+
+@ Every install, lookup and removal of a mapping starts with the same walk,
+from a root and an address to the leaf slot that holds the address's entry.
+|VmLeafSlot| makes it, in the table whose root is at |$base|, and returns the
+kernel-window address of the slot, or 0 when the address lies outside the
+walk. When the slot lies in a second-level table that does not exist yet, a
+nonzero |$grow| makes the walk create the table, under ASN |$asn|; with
+|$grow| zero, or with the pool empty, the walk returns 0.
+
+@<Procedures@>=
+def VmLeafSlot($base, $vaddr, $asn, $grow) -> $slot:
+  register $vpn, $hi, $tmp, $seg, $dirSlot, $ptp, $tblPhys;
+
+  @<Move to the segment's table, refusing other segments@>
+  @<Find the leaf slot, and stop in the segment's own table for a one-digit page number@>
+  @<Find the second-level table through the directory@>
+  @<Allocate a zeroed second-level table and link it into the directory@>
+  @<Find the leaf slot in the second-level table@>
+end
+
+@ Segment~0's table is the root itself and segment~1's lies two pages above
+it. Every other segment fails, the negative kernel addresses among them, since
+the root holds no table for them.
+
+@<Move to the segment's table, refusing other segments@>=
+$slot = 0;
+$seg = $vaddr >>u SEG_BITS;
+goto SegRoot if $seg is zero;
+$tmp = $seg cmp 1;
+goto Done if $tmp is nonzero;
+$base = $base + RS_SEG_ROOT_OFF;
+SegRoot:
+
+@ The leaf slot is digit $a_0$ of the page number, eight bytes to an entry, on
+either path. When the page number has no digit above $a_0$, the leaf table is
+the segment's own table, and the walk ends there.
+
+@<Find the leaf slot, and stop in the segment's own table for a one-digit page number@>=
+$vpn = $vaddr & SEG_MASK;
+$vpn = $vpn >> PAGE_BITS;
+$hi = $vpn >> 10;
+$vpn = $vpn & PT_MASK;
+$vpn = $vpn << 3;
+goto TwoLevel if $hi is nonzero;
+$slot = $base + $vpn;
+goto Done;
+
+@ Otherwise the walk is two levels deep. We allow that in segment~0 only, and
+only for a page number of two digits, which is an in-segment address below
+8~GB. A third digit would need a deeper table, which we never build. Masking
+the digit away would make the address alias a lower page, so such an address
+fails. Digit $a_1$ selects a slot in the directory, the frame after the
+segment's table, and the slot holds a pointer to the second-level table if
+there is one.
+
+Take the second page of the |mmap| area, at virtual address
+|#0000000100002000|, in pid~0, whose root is the static one at |#10000|. The
+top three bits are zero, so this is segment~0. Shifting off the 13 offset bits
+leaves page number |#80001|, which is 524289, so the walk has two levels, with
+$a_1=512$ and $a_0=1$. The directory is the page at |#12000|, and slot 512 of
+it is the octa at |#13000|. Were the second-level table it points to the first
+frame of the pool, at |#100000|, the leaf slot would be the octa at |#100008|.
+A frame at |#102000|, mapped with full permissions under ASN~0, is recorded
+there as the PTE |#0000000000102007|.
+
+@<Find the second-level table through the directory@>=
+TwoLevel:
+goto Done if $seg is nonzero;
+$tmp = $hi >> 10;
+goto Done if $tmp is nonzero;
+$dirSlot = $base + PAGE_SIZE;
+$tmp = $hi << 3;
+$dirSlot = $dirSlot + $tmp;
+$ptp = [$dirSlot].o;
+$tmp = KERNEL_WINDOW;
+$tmp = $ptp & $tmp;
+goto HaveTable if $tmp is nonzero;
+goto Done if $grow is zero;
+
+@ When the directory slot holds no pointer, we take a frame from the pool,
+zero it, and link it in; if the pool is empty, the walk fails. A {\it
+page-table pointer\/}@^page-table pointer@> is not a bare address. The machine
+follows one only if its sign bit is set and its bits 3 to~12 match the ASN in
+|rV|, so we build it from the sign bit, the table's physical address and the
+ASN. Getting either wrong yields no mapping at all. The sign bit is the
+kernel-window bit, so the pointer is the table's kernel-window alias with the
+ASN added.
+
+@<Allocate a zeroed second-level table and link it into the directory@>=
+$tblPhys = call FrameAlloc();
+goto Done if $tblPhys is zero;
+$ptp = call FrameKernelAddr($tblPhys);
+call MemZeroOctas($ptp, PAGE_SIZE);
+$tmp = ASN_MASK;
+$tmp = $asn & $tmp;
+$ptp = $ptp | $tmp;
+[$dirSlot].o = $ptp;
+
+@ The leaf table is the pointer with its low thirteen bits cleared; the sign
+bit stays, so that is the table's kernel-window alias.
+
+@<Find the leaf slot in the second-level table@>=
+HaveTable:
+$tmp = PAGE_SIZE - 1;
+$ptp = $ptp andn $tmp;
+$slot = $ptp + $vpn;
+Done:
+return $slot;
+
+@ |VmMapPageInto| installs one mapping, from |$vaddr| to |$phys| with ASN
+|$asn| and protection |$prot|, in the table whose root is at |$base|. A fork
+uses it to write its child's table while the child is not running. It returns
+0, or $-1$ when the address lies outside the walk or a second-level table is
+needed and the pool is empty. The entry is the frame's page-aligned address,
+the ASN masked to the |n| field, and the protection as given. The protection
+is not masked, so that a |PTE_COW| mark, or the |PTE_SHARED| mark of a region
+shared for good, passes through; this is how a fork installs its copy-on-write
+and shared pages.
+
+@<Procedures@>=
+def VmMapPageInto($base, $vaddr, $phys, $asn, $prot) -> $rc:
+  register $slot, $pte, $tmp;
+
+  $rc = -1;
+  $slot = call VmLeafSlot($base, $vaddr, $asn, 1);
+  goto Done if $slot is zero;
+  $tmp = PAGE_SIZE - 1;
+  $pte = $phys andn $tmp;
+  $tmp = ASN_MASK;
+  $tmp = $asn & $tmp;
+  $pte = $pte | $tmp;
+  $pte = $pte | $prot;
+  [$slot].o = $pte;
+  $rc = 0;
+  Done:
+  return $rc;
+end
+
+@ The usual case maps a page into the running process. |VmMapPage| is
+|VmMapPageInto| applied to the running process's table and its ASN, which
+|ProcessPageAsn| of {\it The address space of a process\/} computes: the ASN
+|rV| carries while the process runs, and 0 for a process on the static table
+or while the kernel boots. Exec maps a new program's image and its argument
+page with |PTE_VALID|, the paths that back a page on its first touch and
+|mmap| with |PTE_PROT_RW_NOEXEC|, the copy-on-write handlers with a page's own
+protection and the write bit, and |mprotect| with the protection the process
+asks for.
+
+@<Procedures@>=
+def VmMapPage($vaddr, $phys, $prot) -> $rc:
+  register $base, $asn, $pid;
+  $base = call VmCurrentPtBaseKaddr();
+  $pid = [&CurrentPid].o;
+  $asn = call ProcessPageAsn($pid);
+  $rc = call VmMapPageInto($base, $vaddr, $phys, $asn, $prot);
+  return $rc;
+end
+
+@ Changing or clearing an entry leaves the old translation in the machine's
+translation cache until we evict it with |LDVTS|. |VmLdvtsFlush| evicts the
+translation of page |$vaddr| for the process with ASN |$asn|. The cache keys an
+entry by page address and ASN together, while |LDVTS| searches by its operand
+as given, so the operand must carry the ASN in bits 3 to~12. Without it the
+search misses for a process whose ASN bits fall in the cache's tag rather than
+its index, and a stale translation survives into the resumed process. Callers
+pass a page-aligned address and the owning process's ASN, or |rV| itself, whose
+|n| field lies in the same bits; with ASN~0 the operand is the bare address.
+
+@<Procedures@>=
+def VmLdvtsFlush($vaddr, $asn):
+  register $tmp, $op;
+  $op = ASN_MASK;
+  $op = $asn & $op;
+  $op = $vaddr | $op;
+  ldvts $tmp, $op;
+end
+
+@ The instruction cache@^instruction cache@> needs the same care when a frame
+that may hold code changes under an address. The simulator's instruction cache
+is tagged by physical address, so a frame that held another program's
+instructions a moment ago may still have them cached, and |LDVTS| does not
+touch that cache. |SYNCID| makes later fetches from an address see what was
+last stored there. |VmPrimeIcache| applies it to the whole page at |$vaddr|,
+which must be mapped in the running table. Although |SYNCID| is given a byte
+count of 255, the simulator cleans one cache block per instruction, so we step
+through the page by the block size, 32 bytes (|EXEC_ICACHE_BLOCK|). A wider
+step would leave blocks stale.
+
+@<Constants@>=
+const EXEC_ICACHE_BLOCK = 32;
+
+@<Procedures@>=
+def VmPrimeIcache($vaddr):
+  register $end, $tmp;
+  $end = $vaddr + PAGE_SIZE;
+  Loop:
+  syncid #FF, $vaddr;
+  $vaddr = $vaddr + EXEC_ICACHE_BLOCK;
+  $tmp = $vaddr cmp $end;
+  goto Loop if $tmp is neg;
+end
+
+@ |VmLookupPte| is the reverse of an install. It walks the running process's
+table for |$vaddr| and returns the leaf entry, or 0 if there is none. It
+refuses the addresses the install refuses, and it never
+allocates. The copy-on-write handlers, among others, use it to inspect a
+mapping. An entry with none of the three protection bits set counts as
+absent, so a miss and an empty leaf both return 0.
+
+@<Procedures@>=
+def VmLookupPte($vaddr) -> $pte:
+  register $base, $slot, $tmp;
+
+  $pte = 0;
+  $base = call VmCurrentPtBaseKaddr();
+  $slot = call VmLeafSlot($base, $vaddr, 0, 0);
+  goto Done if $slot is zero;
+  $pte = [$slot].o;
+  $tmp = $pte & PTE_VALID;
+  goto Done if $tmp is nonzero;
+  $pte = 0;
+  Done:
+  return $pte;
+end
+
+@* The address space of a process.
+
+A fork builds its child's tables while the child is not running, and an exit
+takes apart the tables of a process that will not run again. So the procedures
+from here on work on the space of a process named by its pid, running or
+not.@^address space@> A process created by a fork has a page-table root of its
+own, three frames from the pool, and every page it maps is backed by pool
+frames as well. The first process, which the kernel sets up at boot, runs on
+the static root.
+
+@ |ProcessPtFramePhys| gives the physical address of the root of process
+|$pid|'s table. It reads the field |pt_frame_phys| of the process's {\it
+PCB\/}, the record the kernel keeps for each process ({\it Processes\/}
+describes it). The field holds that address, or zero when the process has no
+root of its own. A field of zero and a negative pid, which stands for no
+process at all while the kernel boots, both give the static root
+|VM_SEGROOTS_PHYS|; pid~0's field holds it as well.
+
+@<Procedures@>=
+def ProcessPtFramePhys($pid) -> $phys:
+  register $pcb, $tmp;
+  $phys = VM_SEGROOTS_PHYS;
+  goto Done if $pid is neg;
+  $pcb = call ProcessPcbAddr($pid);
+  $phys = [$pcb + PCB_PT_FRAME_PHYS_OFF].o;
+  goto Done if $phys is nonzero;
+  $phys = VM_SEGROOTS_PHYS;
+  Done:
+  return $phys;
+end
+
+@ |ProcessPtFrameKaddr| gives the root's kernel-window alias, the form in
+which every walk takes a table. For the static root that is
+|VmSegRootsAddr|.
+
+@<Procedures@>=
+def ProcessPtFrameKaddr($pid) -> $kaddr:
+  register $tmp;
+  $kaddr = call ProcessPtFramePhys($pid);
+  $tmp = KERNEL_WINDOW;
+  $kaddr = $kaddr | $tmp;
+  return $kaddr;
+end
+
+@ A process's ASN@^address-space number (ASN)@> follows from its root: 0 for a
+process on the static root, $8\times\hbox{pid}$ for one with a root of its
+own. |ProcessPageAsn| computes it, and it is the value the switch to the
+process puts in the |n| field of |rV|. Every entry we install for the process,
+and every flush we issue for it, must carry this ASN; an entry with any other
+reads as absent, and every access through it faults. The largest pid, 1023,
+gives $8\times1023=8184$, which is |ASN_MASK|, so every ASN fits the ten-bit
+field.
+
+@<Procedures@>=
+def ProcessPageAsn($pid) -> $asn:
+  register $phys, $tmp;
+  $asn = 0;
+  $phys = call ProcessPtFramePhys($pid);
+  $tmp = $phys cmp VM_SEGROOTS_PHYS;
+  goto Done if $tmp is zero;
+  $asn = $pid << 3;
+  Done:
+  return $asn;
+end
+
+@ Taking a space apart, whole at exit or in part at exec, comes down to
+releasing the pages that one table maps. Two rules govern every page released.
+First, we release only frames from the pool.@^teardown of an address space@> A
+frame below the pool, such as a static page of |VmSegRoots| or the boot
+register stack at |#6000|, serves every process on the static root, so its
+entry stays as it is; |FrameFree| would ignore such a frame in any case.
+Second, releasing a page means |FrameFree|, which drops one holder. So a frame
+that other processes still map, after a fork or through a shared region, stays
+taken until its last holder lets go. Each released page's slot is cleared and
+its translation flushed with |VmLdvtsFlush| under the process's ASN. Otherwise
+a later process that reuses the pid, and with it the ASN, could find the dead
+process's translations still in the cache.
+
+|VmReleaseTable| applies the rules to the first |$count| slots of the table at
+|$tbl|, whose slot~0 maps virtual address |$vbase|, so that slot~$i$ maps
+|$vbase| plus $8192i$. It steps a pointer through the slots and takes each
+valid entry's frame out with |PTE_PHYS_MASK|, so that a mark does not pass for
+an address. Clearing an entry with the |PTE_COW| mark also lowers
+|CowSharedPageCount|, the count of such entries that the trap handler
+consults.
+
+@<Procedures@>=
+def VmReleaseTable($tbl, $count, $vbase, $asn):
+  register $end, $pte, $phys, $tmp, $zero, $physMask;
+
+  $zero = 0;
+  $physMask = PTE_PHYS_MASK;
+  $end = $count << 3;
+  $end = $tbl + $end;
+  Loop:
+  $tmp = $tbl cmp $end;
+  goto Done if $tmp is nonneg;
+  $pte = [$tbl].o;
+  $tmp = $pte & PTE_VALID;
+  goto Next if $tmp is zero;
+  $phys = $pte & $physMask;
+  $tmp = call FrameIndex($phys);
+  goto Next if $tmp is neg;
+  call FrameFree($phys);
+  [$tbl].o = $zero;
+  call VmLdvtsFlush($vbase, $asn);
+  $tmp = PTE_COW;
+  $tmp = $pte & $tmp;
+  goto Next if $tmp is zero;
+  call VmCowCountAdd(-1);
+  Next:
+  $tbl = $tbl + 8;
+  $vbase = $vbase + PAGE_SIZE;
+  goto Loop;
+  Done:
+  return;
+end
+
+@ Exec keeps the process, its descriptors, its root and its register stack,
+and replaces only the program. |ProcessReleaseUserImage| releases every page
+of segment~0. First come the pages of segment~0's own table, which maps the
+first 8~MB: the program's image, its argument page and the low part of its
+heap. Then |ProcessFreeHighPages| releases those hung from the directory.
+Segment~1 is never visited, so the register stack survives with its contents.
+
+For a real pid the procedure then resets what the PCB keeps for the program,
+so that nothing of the old image can be faulted in again. The heap break, the
+top of the heap, goes back to |USER_HEAP_BASE|; the |mmap| cursor, where the
+next |mmap| region will start, goes back to |USER_MMAP_BASE|; and the BSS
+range, kept as two octas |[lo, hi)|, becomes |[0, 0)|. The next program thus
+starts as a freshly booted one would. Exec calls this procedure once the new
+image is staged and the exec can no longer fail, and then maps the new image's
+pages with |VmMapPage| into a segment~0 that maps nothing.
+
+@<Procedures@>=
+def ProcessReleaseUserImage($pid):
+  register $base, $asn, $tmp, $zero;
+
+  $base = call ProcessPtFrameKaddr($pid);
+  $asn = call ProcessPageAsn($pid);
+  call VmReleaseTable($base, PT_MASK + 1, 0, $asn);
+  call ProcessFreeHighPages($pid);
+  goto Return if $pid is neg;
+  $base = call ProcessPcbAddr($pid);
+  $tmp = USER_HEAP_BASE;
+  [$base + PCB_BRK_OFF].o = $tmp;
+  $tmp = USER_MMAP_BASE;
+  [$base + PCB_MMAP_NEXT_OFF].o = $tmp;
+  $base = $base + PCB_BSS_LO_OFF;
+  $zero = 0;
+  [$base].o = $zero;
+  [$base + 8].o = $zero;
+  Return:
+  return;
+end
+
+@ |ProcessFreeHighPages| releases the pages above 8~MB, the rest of the heap
+and every |mmap| region. It scans all 1024 slots of the directory, since the
+upper heap and the |mmap| regions, which begin at |USER_MMAP_BASE| in slot
+512, may occupy any of them. A slot with the sign bit set points at a
+second-level table, whose kernel-window alias is the pointer with its low
+thirteen bits cleared. Directory slot~$d$ covers the 1024 pages from virtual
+address $8192\cdot1024d$, and |VmReleaseTable| releases them. Then we free the
+table frame itself, whose physical address is the alias with the sign bit
+cleared, and zero the directory slot. A process that lives on, as one does
+across exec, starts again with an empty directory.
+
+@<Procedures@>=
+def ProcessFreeHighPages($pid):
+  register $slot, $end, $ptp, $tblBase, $vbase, $tmp, $mask;
+  register $sign, $asn, $zero, $span;
+
+  $slot = call ProcessPtFrameKaddr($pid);
+  $asn = call ProcessPageAsn($pid);
+  $slot = $slot + PAGE_SIZE;
+  $end = $slot + PAGE_SIZE;
+  $sign = KERNEL_WINDOW;
+  $mask = PAGE_SIZE - 1;
+  $span = PAGE_SIZE * (PT_MASK + 1);
+  $zero = 0;
+  $vbase = 0;
+DirLoop:
+  $tmp = $slot cmp $end;
+  goto Done if $tmp is nonneg;
+  $ptp = [$slot].o;
+  $tmp = $ptp & $sign;
+  goto DirNext if $tmp is zero;
+  $tblBase = $ptp andn $mask;
+  call VmReleaseTable($tblBase, PT_MASK + 1, $vbase, $asn);
+  $tmp = $tblBase andn $sign;
+  call FrameFree($tmp);
+  [$slot].o = $zero;
+DirNext:
+  $slot = $slot + 8;
+  $vbase = $vbase + $span;
+  goto DirLoop;
+Done:
+  return;
+end
+
+@ |ProcessFreeAllFrames| takes the whole address space of process |$pid|
+apart: segment~0 as exec does, with |ProcessReleaseUserImage|, then the
+register-stack pages of segment~1, and last the three frames of the root.
+Exit calls it, through |ProcessReleaseVm| below, and so does a fork that runs
+out of frames, on the half-built child.
+
+@<Procedures@>=
+def ProcessFreeAllFrames($pid):
+  register $base, $asn, $ptPhys, $tmp, $pcb, $zero;
+
+  call ProcessReleaseUserImage($pid);
+  @<Release the register-stack pages of segment 1@>
+  @<Free the root frames and clear the process's table field@>
+end
+
+@ The register stack lies in segment~1's table, which the scans of segment~0
+never visit; |VmLeafSlot| finds its slot~0, the one for |RS_SEG_BASE|.
+Segment~1 holds nothing but the register stack, so we release only the slots
+up to that of |USER_RS_GROW_HI|, the highest address the register stack may
+grow to: the first 68 slots of the 1024, |RS_GROW_SLOTS|. The boot register
+stack at |#6000| lies below the pool and stays.
+
+@<Constants@>=
+const RS_GROW_SLOTS = (USER_RS_GROW_HI - RS_SEG_BASE) / PAGE_SIZE + 1;
+
+@<Release the register-stack pages of segment 1@>=
+  $base = call ProcessPtFrameKaddr($pid);
+  $asn = call ProcessPageAsn($pid);
+  $base = call VmLeafSlot($base, RS_SEG_BASE, 0, 0);
+  call VmReleaseTable($base, RS_GROW_SLOTS, RS_SEG_BASE, $asn);
+
+@ Last we free the root's three frames: segment~0's table, its directory a
+page above, and segment~1's table at |RS_SEG_ROOT_OFF|. The static root lies
+below the pool, so |FrameFree| leaves it, by the first rule. For a real pid we
+then clear |pt_frame_phys|, so that the PCB records no root of its own.
+
+@<Free the root frames and clear the process's table field@>=
+  $ptPhys = call ProcessPtFramePhys($pid);
+  call FrameFree($ptPhys);
+  $tmp = $ptPhys + PAGE_SIZE;
+  call FrameFree($tmp);
+  $tmp = $ptPhys + RS_SEG_ROOT_OFF;
+  call FrameFree($tmp);
+  goto Done if $pid is neg;
+  $pcb = call ProcessPcbAddr($pid);
+  $zero = 0;
+  [$pcb + PCB_PT_FRAME_PHYS_OFF].o = $zero;
+
+Done:
+  return;
+
+@ Exec writes a new program's initial registers into the process's
+register-stack page, and the program's first resume reads them back through
+the process's own table at |USER_RS_VADDR|. So the kernel must write them into
+whatever frame backs that page. At boot it is the fixed frame |FIRST_RS_PHYS|,
+whose alias is |FirstRsKernelAddr|, but a forked process has a private copy in
+a pool frame. |ProcessUserRsKernelAddr| reads the entry for |USER_RS_VADDR|,
+which |VmLeafSlot| finds at slot~2 of segment~1's table, and returns the
+kernel-window alias of its frame. With no valid entry it returns
+|FirstRsKernelAddr|; for a process on the static root the entry maps |#6000|,
+and the two answers agree.
+
+@<Procedures@>=
+def ProcessUserRsKernelAddr($pid) -> $kaddr:
+  register $base, $slot, $pte, $mask, $tmp;
+
+  $kaddr = FirstRsKernelAddr;
+  $base = call ProcessPtFrameKaddr($pid);
+  $slot = call VmLeafSlot($base, USER_RS_VADDR, 0, 0);
+  $pte = [$slot].o;
+  $tmp = $pte & PTE_VALID;
+  goto Done if $tmp is zero;
+  $mask = PAGE_SIZE - 1;
+  $pte = $pte andn $mask;
+  $kaddr = call FrameKernelAddr($pte);
+
+  Done:
+  return $kaddr;
+end
+
+@ When a process dies, by exit or by being killed, it gives back everything it
+holds. |ProcessReleaseVm| frees the address space with |ProcessFreeAllFrames|,
+and releases every descriptor with |ProcessReleaseFds|. So when the process
+held the last write end of a pipe, the reader at the other end sees end of
+file, and is woken if it was waiting.
+Its one caller is the exit path of {\it System calls: processes\/}, which a
+killed process takes as well.
+
+@<Procedures@>=
+def ProcessReleaseVm($pid):
+  call ProcessFreeAllFrames($pid);
+  call ProcessReleaseFds($pid);
+  return;
+end
+
+@* Zero-fill-on-demand.
+
+Much of a program's memory need not exist until it is used. A program may
+declare a BSS of megabytes and touch a few pages of it, and its heap and its
+register stack grow into windows far larger than they usually fill. Backing
+all of that at exec would cost a frame for every page, used or not. Instead we
+make such a range {\it valid on fault\/}: nothing maps it, the first access to
+each page faults, and the fault handler backs the page with a zeroed frame
+from the pool and lets the access run again. This is {\it
+zero-fill-on-demand\/}.@^zero-fill-on-demand@>
+
+@ An access to a page whose entry is absent finds a translation with no
+protection bit, and the machine raises a dynamic trap with the r, w or x bit
+set in |rQ| and the faulting address in |rYY|. The trap handler passes the
+address of such a fault to |VmZeroFillFault|. The filesystem calls it as
+well, for each absent page of a user buffer before a system call stores into
+it.
+
+Two kinds of range are valid on fault.@^zero-fill range@> A window of the same
+shape in every process sits in a global table of half-open ranges |[lo, hi)|
+and holds for whichever process faults. There are two such windows: the heap
+window from |USER_HEAP_BASE| to |USER_HEAP_MAX|, 5~MB up to 1~GB, and the
+register stack's growth window from |USER_RS_GROW_LO| to |USER_RS_GROW_HI|. A
+program's BSS differs from image to image, so its range is kept in the PCB of
+the process that runs it, in the two octas |PCB_BSS_LO_OFF| and
+|PCB_BSS_HI_OFF|, and holds for that process alone. Exec sets it, a fork
+copies it, and releasing the image clears it. So no process, and no later
+program in the same process, faults in a page at an address it never declared.
+A program that exec loads on the boot path, while no process runs, registers
+its BSS in the global table instead.
+
+|ZeroFillRangeCount| is the number of ranges in the global table. The trap
+handler calls |VmZeroFillFault| only when the count is nonzero, so that a
+fault costs no call while no range is registered. Every exec registers the
+heap window, so the count is nonzero for any process that has a BSS.
+
+@<Kernel data@>=
+loc ZeroFillCountAddr;
+octa ZeroFillRangeCount 0;
+@<Smoke hook: the count of pages backed on first touch@>
+
+@ The two octas of the BSS range lie side by side in the PCB, |lo| first.
+
+@<Constants@>=
+const PCB_BSS_LO_OFF = 312;
+const PCB_BSS_HI_OFF = 320;               # PCB_BSS_LO_OFF + 8
+
+@ The table has room for 256 ranges, |ZEROFILL_MAX_RANGES|, of 16 bytes each,
+|lo| then |hi|: 4~KB in all, far more than the few windows ever registered.
+
+@<Constants@>=
+const ZEROFILL_MAX_RANGES = 256;
+
+@<Kernel data@>=
+loc ZeroFillRangesAddr;
+octa ZeroFillRanges 0;
+reserve (ZEROFILL_MAX_RANGES * 16 - 8);
+
+@ |VmZeroFillRegister| adds the range |[$lo, $hi)| to the table and returns 0,
+or $-1$ when the table is full.
+
+@<Procedures@>=
+def VmZeroFillRegister($lo, $hi) -> $rc:
+  register $addr, $count, $slot, $tmp, $i, $base, $cur;
+
+  @<Skip the append if this range is already registered@>
+  @<Append the range unless the table is full@>
+end
+
+@ The same range is registered again and again: the heap window by every
+exec, and the growth window each time the kernel starts a process on its
+bootstrap register stack. So a range already in the table succeeds without
+being added; without this test the table would fill in ordinary use.
+
+@<Skip the append if this range is already registered@>=
+  $rc = #FFFFFFFFFFFFFFFF;
+  $addr = &ZeroFillRangeCount;
+  $count = [$addr].o;
+  $base = &ZeroFillRanges;
+  $i = 0;
+DedupLoop:
+  $tmp = $i cmp $count;
+  goto DedupDone if $tmp is nonneg;
+  $slot = $i << 4;
+  $slot = $slot + $base;
+  $cur = [$slot].o;
+  $tmp = $cur cmp $lo;
+  goto DedupNext if $tmp is nonzero;
+  $slot = $slot + 8;
+  $cur = [$slot].o;
+  $tmp = $cur cmp $hi;
+  goto DedupNext if $tmp is nonzero;
+  $rc = 0;
+  goto Done;
+DedupNext:
+  $i = $i + 1;
+  goto DedupLoop;
+
+@ A new range goes into the next free slot and the count advances; a full
+table leaves the result at failure.
+
+@<Append the range unless the table is full@>=
+DedupDone:
+  $tmp = $count cmp ZEROFILL_MAX_RANGES;
+  goto Done if $tmp is nonneg;
+  $slot = $count << 4;
+  $tmp = &ZeroFillRanges;
+  $slot = $slot + $tmp;
+  [$slot].o = $lo;
+  $slot = $slot + 8;
+  [$slot].o = $hi;
+  $count = $count + 1;
+  [$addr].o = $count;
+  $rc = 0;
+Done:
+  return $rc;
+
+@ |VmZeroFillContains| returns 1 when |$vaddr| lies in a range that is valid
+on fault, else 0. It scans the global table first; the table holds a handful
+of ranges, so a plain scan costs less than any index would. A miss there falls
+back on the running process's BSS range, and with no process running there is
+none. User addresses, segment~1's included, have the sign bit clear, so a
+signed comparison orders them.
+
+@<Procedures@>=
+def VmZeroFillContains($vaddr) -> $hit:
+  register $count, $i, $base, $lo, $hi, $tmp;
+  $hit = 0;
+  $count = [&ZeroFillRangeCount].o;
+  $base = &ZeroFillRanges;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $count;
+  goto Process if $tmp is nonneg;
+  $tmp = $i << 4;
+  $tmp = $tmp + $base;
+  $lo = [$tmp].o;
+  $tmp = $tmp + 8;
+  $hi = [$tmp].o;
+  $tmp = $vaddr cmp $lo;
+  goto Next if $tmp is neg;
+  $tmp = $vaddr cmp $hi;
+  goto Next if $tmp is nonneg;
+  $hit = 1;
+  goto Done;
+  Next:
+  $i = $i + 1;
+  goto Loop;
+  Process:
+  $base = [&CurrentPid].o;
+  goto Done if $base is neg;
+  $base = call ProcessPcbAddr($base);
+  $base = $base + PCB_BSS_LO_OFF;
+  $lo = [$base].o;
+  $hi = [$base + 8].o;
+  $tmp = $vaddr cmp $lo;
+  goto Done if $tmp is neg;
+  $tmp = $vaddr cmp $hi;
+  goto Done if $tmp is nonneg;
+  $hit = 1;
+  Done:
+  return $hit;
+end
+
+@ |VmZeroFillFault| serves a fault at |$vaddr| in three steps: decide whether
+the fault is ours and take a frame, zero the frame and map the page, flush the
+stale translation. It returns 1 when it backed the page. Otherwise it returns
+0, and the fault goes on through the rest of the trap handler. Nothing else
+records the new page: the table is the only record, so a fork and the teardown
+of {\it The address space of a process\/} find it like any other page.
+
+@<Procedures@>=
+def VmZeroFillFault($vaddr) -> $handled:
+  register $phys, $page, $mask, $tmp, $kaddr, $pte;
+
+  @<Take a frame for an absent page in a zero-fill range, or decline@>
+  @<Zero the frame and map the page read-write@>
+  @<Flush the stale translation or give the frame back@>
+end
+
+@ We decline when the address lies outside every range, when the page is
+already mapped, or when the pool is empty. A fault on a mapped page in a range
+is no demand but a real permission fault, such as an attempt to execute a heap
+page, which W-xor-X forbids. Backing it again would leak the frame it holds
+and install the same protection, and the access would fault again forever. So
+we leave it to the part of the trap handler that deals with faults nothing
+repaired, where a process that made an illegal access dies.
+
+An empty pool ends the same way, and this is the kernel's policy for every
+fault it cannot back for want of a frame: the faulting process dies. The
+access was legal, but the kernel neither waits for a frame to come free nor
+takes one from another process. The declined fault reaches the trap handler's
+last step, which finds the page still absent and kills the process. The
+copy-on-write repair below follows the same policy.
+
+@<Take a frame for an absent page in a zero-fill range, or decline@>=
+  $handled = 0;
+  $tmp = call VmZeroFillContains($vaddr);
+  goto Done if $tmp is zero;
+
+  $pte = call VmLookupPte($vaddr);
+  goto Done if $pte is nonzero;
+
+  $phys = call FrameAlloc();
+  goto Done if $phys is zero;
+
+@ We zero the frame through its kernel-window alias and map the page with
+|PTE_PROT_RW_NOEXEC|, since a zero-fill page holds data and never code. The
+map can fail after the frame was taken, when a page above 8~MB needs a
+second-level table and the pool has no frame left for it. Then nothing was
+installed, so the frame goes back to the pool and the fault is declined.
+
+@<Zero the frame and map the page read-write@>=
+  $kaddr = call FrameKernelAddr($phys);
+  call MemZeroOctas($kaddr, PAGE_SIZE);
+
+  $mask = PAGE_SIZE - 1;
+  $page = $vaddr andn $mask;
+  $tmp = call VmMapPage($page, $phys, PTE_PROT_RW_NOEXEC);
+  goto NoTable if $tmp is nonzero;
+
+@ Last we flush the empty translation the faulting access left in the cache,
+so that the resumed access walks the table again and finds the new entry. The
+page belongs to the running process, whose ASN is the |n| field of |rV|.
+
+@<Flush the stale translation or give the frame back@>=
+  call VmLdvtsFlush($page, $rV);
+@<Smoke hook: count a page backed on first touch@>
+  $handled = 1;
+  return $handled;
+NoTable:
+  call FrameFree($phys);
+Done:
+  return $handled;
+
+@ |CowSharedPageCount| counts the live page-table entries marked |PTE_COW|.
+The trap handler tries the copy-on-write repair only while this count is
+nonzero, as it tries the zero-fill repair only while |ZeroFillRangeCount| is,
+so that a write fault costs no call while no entry is marked. A new mark
+raises the count. Resolving a fault, unmapping the page, or releasing its
+table removes the mark and lowers the count. |VmCowCountAdd| moves it by
+|$delta|.
+
+@<Kernel data@>=
+octa CowSharedPageCount 0;
+
+@<Procedures@>=
+def VmCowCountAdd($delta):
+  register $n;
+  $n = [&CowSharedPageCount].o;
+  $n = $n + $delta;
+  [&CowSharedPageCount].o = $n;
+  return;
+end
+
+@ An |mmap| caller passes one of two flags, and they differ at the next fork.
+|MAP_PRIVATE|, 0 and the default, gives a region the heap's rules at a fork:
+its pages are shared copy-on-write wherever the heap's would be. |MAP_SHARED|
+makes a region that stays shared:@^shared mapping@> a fork maps the same
+frames into the child with their protection unchanged, and each process sees
+the other's stores at once. Unmapping and teardown drop one holder of each
+frame of either kind, and the frame returns to the pool with its last holder.
+
+@<Constants@>=
+const MAP_PRIVATE = 0;
+const MAP_SHARED  = 1;
+
+@ A fork learns which pages are shared from the entries themselves. Every page
+of a |MAP_SHARED| region carries the mark |PTE_SHARED|,@^shared mark@> bit~49,
+beside |PTE_COW| among the sixteen bits the machine ignores. The mark lives
+only in the table: a fork copies it into the child's entry, |mprotect| keeps
+it, and it goes with the entry when the page is unmapped, so no record outside
+a process's own table describes its mappings.
+
+@<Constants@>=
+const PTE_SHARED = #0002000000000000;
+
+@* Copy-on-write.
+
+A fork gives the child a copy of the parent's memory, yet much of that copy is
+never written, and a child that execs at once throws all of it away. So
+instead of copying a page, a fork may let parent and child share its frame and
+copy it only when one of them writes. This is {\it
+copy-on-write\/}.@^copy-on-write@>
+
+A fork shares in this way the ordinary writable private pages of segment~0
+that lie in the frame pool, provided the forking process is an ordinary
+program with a register window of its own, a {\it wide\/} context in the terms
+of {\it Processes\/}. The child's page table and the parent's map the same
+frame, both with the write bit withheld and the |PTE_COW| mark set, and the
+frame gains a holder in its reference count. The first store by either process
+then takes a write fault. If the frame still has another holder, the writer
+gets a private copy, a fresh frame with the page's own protection and the
+write bit restored. If the writer is the last holder, there is nothing to
+copy, and the fault restores the write bit in place. Either way the entry
+loses its mark and |CowSharedPageCount| falls by one. A fork raises it for the
+child's entry and for the parent's entry if it was not already marked by an
+earlier fork.
+
+The other pages are copied when the fork is made, in an {\it eager
+copy\/}.@^eager copy@> The register stack is written at every call, so a share
+of it would end at the child's first instruction. A frame below the pool has
+no reference count to decide a later fault. A page its process made read-only
+carries no mark and must not gain one, and a write-only page would have no
+protection bit left once its write bit is withheld, and would read as absent.
+And a fork made from a {\it flat\/} context, one whose registers the trap
+handler leaves on the register stack instead of saving them, copies every
+page, for a reason we give with |VmForkClonePage|. A page of a |MAP_SHARED|
+region is neither copied nor marked: the child maps the same frame with the
+same protection, and both processes go on writing it.
+
+A fresh frame may last have held another process's code, so before a process
+may execute from it we {\it prime\/}@^instruction cache, priming@> the
+instruction cache for it, as |VmPrimeIcache| does. |SYNCID| translates its
+operand through |rV| like any user address; on a kernel-window address it
+does nothing.
+
+@ |VmForkClonePage| clones the page at |$vaddr| into the child's table, whose
+root is at |$childBase|. |$slot| is the kernel-window address of the parent's
+leaf entry for the page. |$parentAsn| goes with the flush of the parent's
+entry, and |$childAsn| into the child's entry. The result is the frame the
+child now maps, the parent's own for a share and a fresh one for an eager
+copy, or 0 when the pool has no frame for the copy or for a second-level table
+of the child's.
+
+@<Procedures@>=
+def VmForkClonePage($slot, $childBase, $vaddr, $parentAsn, $childAsn) -> $childPhys:
+  register $pte, $srcPhys, $tmp, $roPte;
+  register $kSrc, $kDst, $word;
+
+  @<Read the parent's entry and choose how to clone the page@>
+  @<Share the page copy-on-write@>
+  @<Eager-copy the page into a fresh frame@>
+  @<Map a shared page into the child as it stands, or fail@>
+end
+
+@ We take the frame out of the entry, clearing the top sixteen bits with the
+low thirteen. The tests come in this order. A |PTE_SHARED| page is mapped into
+the child as it stands. From a flat context every other page is copied. The
+fault that ends a share is served by calls from the trap handler, and while a
+flat context is trapped the handler may make no calls, by the call rule of
+{\it The dynamic-trap handler\/}. A frame outside the pool is copied, since it
+has no reference count. So is a page neither writable nor marked, and a page
+with neither the read nor the execute bit, the two bits of |PTE_PROT_RO|. Any
+other page, a writable one or one already marked by an earlier fork, is
+shared.
+
+A marked page thus reaches the copy only from a flat context, and a flat
+context holds none, its pages being copied rather than shared. This matters,
+because the copy keeps only the protection bits, and a marked page copied
+would leave the child a page whose withheld write bit never comes back.
+
+@<Read the parent's entry and choose how to clone the page@>=
+  $pte = [$slot].o;
+  $srcPhys = PTE_PHYS_MASK;
+  $srcPhys = $pte & $srcPhys;
+  $word = PTE_SHARED;
+  $tmp = $pte & $word;
+  goto Shared if $tmp is nonzero;
+  $tmp = &UserWideContextActive;
+  $tmp = [$tmp].o;
+  goto Eager if $tmp is zero;
+  $tmp = call FrameIndex($srcPhys);
+  goto Eager if $tmp is neg;
+  $tmp = $pte & PTE_W_BIT;
+  goto Writable if $tmp is nonzero;
+  $word = PTE_COW;
+  $tmp = $pte & $word;
+  goto Eager if $tmp is zero;
+Writable:
+  $tmp = $pte & PTE_PROT_RO;
+  goto Eager if $tmp is zero;
+
+@ |PTE_W_BIT| is the write bit, and |PTE_PROT_RO|, |#5|, is the other two
+protection bits, read and execute.
+
+@<Constants@>=
+const PTE_PROT_RO = #5;
+const PTE_W_BIT = #2;
+
+@ A share clears the write bit of the parent's entry, sets the mark, stores
+the entry back in place, and flushes the parent's translation. The flush is
+essential: a cached translation that still granted the write would let the
+parent go on storing into a frame the child now reads. The child's entry has
+the same protection and mark under the child's ASN, and the frame gains a
+holder. |CowSharedPageCount| rises once when the parent's entry is first
+marked, and once when each child's entry is installed. If the child's entry
+cannot be installed, the parent's entry stays marked and counted, and the
+frame keeps the holders it had.
+
+@<Share the page copy-on-write@>=
+  $word = PTE_COW;
+  $roPte = $pte andn PTE_W_BIT;
+  $roPte = $roPte | $word;
+  $tmp = $pte & $word;
+  goto MapChild if $tmp is nonzero;
+  [$slot].o = $roPte;
+  call VmLdvtsFlush($vaddr, $parentAsn);
+  call VmCowCountAdd(1);
+  MapChild:
+  $tmp = $roPte & PTE_VALID;
+  $word = $word | $tmp;
+  $tmp = call VmMapPageInto($childBase, $vaddr, $srcPhys, $childAsn, $word);
+  goto Fail if $tmp is nonzero;
+  call FrameIncRef($srcPhys);
+  call VmCowCountAdd(1);
+  $childPhys = $srcPhys;
+  return $childPhys;
+
+@ An eager copy takes a fresh frame, copies the page into it through the two
+kernel-window aliases, and maps it in the child with the parent's protection
+bits, the low three that |PTE_VALID| isolates, and no mark. Copying the bits,
+rather than granting |PTE_VALID|, keeps W-xor-X: a read-write heap page does
+not become executable in the child. If the entry cannot be installed, the
+child's table does not hold the fresh frame and the rollback would not find
+it, so we free it here.
+
+@<Eager-copy the page into a fresh frame@>=
+Eager:
+  $childPhys = call FrameAlloc();
+  goto Fail if $childPhys is zero;
+  $kSrc = call FrameKernelAddr($srcPhys);
+  $kDst = call FrameKernelAddr($childPhys);
+  call MemCopyOctas($kDst, $kSrc, PAGE_SIZE);
+  $word = $pte & PTE_VALID;
+  $tmp = call VmMapPageInto($childBase, $vaddr, $childPhys, $childAsn, $word);
+  goto Unmapped if $tmp is nonzero;
+  return $childPhys;
+
+Unmapped:
+  call FrameFree($childPhys);
+  goto Fail;
+
+@ A |MAP_SHARED| page costs one install and one holder. The child's entry
+keeps the parent's protection bits and the |PTE_SHARED| mark, and the parent's
+entry is left as it is. A failure on any of the three paths comes to |Fail|,
+which returns 0.
+
+@<Map a shared page into the child as it stands, or fail@>=
+Shared:
+  $word = PTE_SHARED;
+  $tmp = $pte & PTE_VALID;
+  $word = $word | $tmp;
+  $tmp = call VmMapPageInto($childBase, $vaddr, $srcPhys, $childAsn, $word);
+  goto Fail if $tmp is nonzero;
+  call FrameIncRef($srcPhys);
+  $childPhys = $srcPhys;
+  return $childPhys;
+
+Fail:
+  $childPhys = 0;
+  return $childPhys;
+
+@ |ProcessForkClonePtFrames| builds the table of process |$dstPid| from that
+of |$srcPid|. It gives the child a zeroed root and finds the two ASNs. It
+clones each page of segment~0's own table with |VmForkClonePage| and primes
+the frame the child gets, then clones each page that hangs from segment~0's
+directory. It removes the mapping the priming used, copies the register-stack
+pages of segment~1, and returns 0. When the pool runs dry it takes the child's
+space apart with |ProcessFreeAllFrames| and returns $-1$. The fork calls it
+while the child's PCB is still marked free, so a failed clone leaves no
+half-made process behind.
+
+@<Procedures@>=
+def ProcessForkClonePtFrames($srcPid, $dstPid) -> $rc:
+  register $srcBase, $dstPtPhys, $dstBase, $i, $end, $slot;
+  register $pte, $mask, $vaddr, $srcPhys, $dataPhys;
+  register $kSrc, $kDst, $copyEnd, $tmp;
+  register $pcb, $asn, $seg1Base;
+  register $srcAsn, $scratch, $didPrime;
+  register $childPhys, $sign, $dir, $di, $ptp, $tblBase;
+  register $tblEnd;
+
+  @<Allocate the child's root, zero it, and record it in the PCB@>
+  @<Find the two ASNs and start with nothing primed@>
+  @<Clone each page of segment 0's own table@>
+  @<Prime the instruction cache for the cloned frame, and go on to the next slot@>
+  @<Clone each page mapped through segment 0's directory@>
+  @<Remove the priming mapping from the parent's table@>
+  @<Copy the register-stack pages of segment 1@>
+  @<Roll back on failure, or return success@>
+end
+
+@ The root is the three frames of |FrameAllocPtRoot|, zeroed in full,
+|RS_SEG_ROOT_OFF + PAGE_SIZE| bytes, so that the directory holds no pointers
+and segment~1's table no entries. We record it in the child's |pt_frame_phys|
+at once, so that |ProcessPageAsn| gives the child the ASN of a process with a
+root of its own. If no root can be had, nothing has been taken, and we leave
+by |FailNoPt|.
+
+@<Allocate the child's root, zero it, and record it in the PCB@>=
+  $dstPtPhys = call FrameAllocPtRoot();
+  goto FailNoPt if $dstPtPhys is zero;
+  $dstBase = call FrameKernelAddr($dstPtPhys);
+  $copyEnd = RS_SEG_ROOT_OFF + PAGE_SIZE;
+  call MemZeroOctas($dstBase, $copyEnd);
+  $pcb = call ProcessPcbAddr($dstPid);
+  [$pcb + PCB_PT_FRAME_PHYS_OFF].o = $dstPtPhys;
+
+@ Every entry we install for the child carries the child's ASN, eight times
+its pid. The parent's ASN is needed as well, since the priming maps
+each frame into the parent's table and flushes it there.
+
+@<Find the two ASNs and start with nothing primed@>=
+  $asn = call ProcessPageAsn($dstPid);
+  $srcAsn = call ProcessPageAsn($srcPid);
+  $scratch = FORK_ICACHE_SCRATCH_VADDR;
+  $didPrime = 0;
+
+@ Segment~0's own table maps the first 8~MB: the program's image, its argument
+page and the low part of its heap. For each valid slot~|i| we clone the page
+at $8192i$, and a result of 0 sends us to the rollback.
+
+@<Clone each page of segment 0's own table@>=
+  $srcBase = call ProcessPtFrameKaddr($srcPid);
+  $mask = PAGE_SIZE - 1;
+  $sign = KERNEL_WINDOW;
+  $i = 0;
+  $end = PT_MASK + 1;
+
+Loop:
+  $tmp = $i cmp $end;
+  goto DirScan if $tmp is nonneg;
+  $slot = $i << 3;
+  $slot = $slot + $srcBase;
+  $pte = [$slot].o;
+  $tmp = $pte & PTE_VALID;
+  goto Next if $tmp is zero;
+
+  $vaddr = $i << PAGE_BITS;
+  $childPhys = call VmForkClonePage($slot, $dstBase, $vaddr, $srcAsn, $asn);
+  goto Fail if $childPhys is zero;
+
+@ A program's code lies below 8~MB, so we prime every frame cloned there. The
+child's table is not live, so |SYNCID| cannot reach the frame through the
+child's address, and the frame's kernel-window alias does not count. Instead
+we map the frame at |FORK_ICACHE_SCRATCH_VADDR|, a page 7~MB into segment~1,
+in the parent's table under the parent's ASN, flush the translation the
+previous frame left there, and prime through that address. The cache is tagged
+by physical address, so the blocks dropped are the child's frame's. A shared
+frame is the parent's own, whose cached instructions are correct; priming it
+costs time and does no harm.
+
+@<Prime the instruction cache for the cloned frame, and go on to the next slot@>=
+  @<Prime the instruction cache for |$childPhys| through the scratch page@>
+
+Next:
+  $i = $i + 1;
+  goto Loop;
+
+DirScan:
+
+@ |$didPrime| records that the scratch mapping exists, so that it can be
+removed when the clone ends.
+
+@<Prime the instruction cache for |$childPhys| through the scratch page@>=
+  $tmp = call VmMapPageInto($srcBase, $scratch, $childPhys, $srcAsn, PTE_VALID);
+  call VmLdvtsFlush($scratch, $srcAsn);
+  call VmPrimeIcache($scratch);
+  $didPrime = 1;
+
+@ The pages above 8~MB, the rest of the heap and every |mmap| region, hang
+from segment~0's directory. We scan all 1024 slots of the directory and all
+1024 entries of each second-level table a slot points to, the same entries
+|ProcessFreeHighPages| visits, so that whatever a fork shares, the teardown
+releases. Directory slot~$d$ and leaf slot~$i$ give the page at
+$8192(1024d+i)$. The child's second-level tables come into being as
+|VmMapPageInto| installs the first page of each. These pages hold data, unless
+the process has made one executable with |mprotect|. Such a page is neither
+writable nor marked, so the child gets an eager copy in a fresh frame, and we
+prime that frame as we do below 8~MB. The others we do not prime.
+
+@<Clone each page mapped through segment 0's directory@>=
+  $dir = $srcBase + PAGE_SIZE;
+  $end = PT_MASK + 1;
+  $tblEnd = PT_MASK + 1;
+  $di = 0;
+DirLoop:
+  $tmp = $di cmp $end;
+  goto Seg1 if $tmp is nonneg;
+  $slot = $di << 3;
+  $slot = $slot + $dir;
+  $ptp = [$slot].o;
+  $tmp = $ptp & $sign;
+  goto DirNext if $tmp is zero;
+  $tblBase = $ptp andn $mask;
+  $i = 0;
+TblLoop:
+  $tmp = $i cmp $tblEnd;
+  goto DirNext if $tmp is nonneg;
+  $slot = $i << 3;
+  $slot = $slot + $tblBase;
+  $pte = [$slot].o;
+  $tmp = $pte & PTE_VALID;
+  goto TblNext if $tmp is zero;
+  # Reconstruct the >= 8 MB vaddr: vpn = di*1024 + leaf, vaddr = vpn << PAGE_BITS.
+  $vaddr = $di << 10;
+  $vaddr = $vaddr + $i;
+  $vaddr = $vaddr << PAGE_BITS;
+  $childPhys = call VmForkClonePage($slot, $dstBase, $vaddr, $srcAsn, $asn);
+  goto Fail if $childPhys is zero;
+  $tmp = $pte & PTE_X_BIT;
+  goto TblNext if $tmp is zero;
+@<Smoke hook: count a frame primed above 8 MB@>
+  @<Prime the instruction cache for |$childPhys| through the scratch page@>
+TblNext:
+  $i = $i + 1;
+  goto TblLoop;
+DirNext:
+  $di = $di + 1;
+  goto DirLoop;
+
+Seg1:
+
+@ The priming mapping must not outlive the clone, or the parent would keep an
+alias of the last frame it primed, with all three permissions, whoever holds
+that frame afterwards. So we remove it here, and again on the way out of a
+clone that fails.
+
+@<Remove the priming mapping from the parent's table@>=
+  goto Seg1Clone if $didPrime is zero;
+  @<Clear the priming entry and flush its translation@>
+
+Seg1Clone:
+
+@ |VmLeafSlot| finds the entry without building anything: the address lies
+below 8~MB in segment~1, so its slot is in the segment's own table.
+
+@<Clear the priming entry and flush its translation@>=
+  $slot = call VmLeafSlot($srcBase, $scratch, 0, 0);
+  [$slot].o = 0;
+  call VmLdvtsFlush($scratch, $srcAsn);
+
+@ Last comes the register stack. Segment~1 holds nothing else, so, as in the
+teardown, we scan only its first |RS_GROW_SLOTS| slots. Each valid page is
+copied into a fresh frame and mapped at |RS_SEG_BASE| plus $8192i$ in the
+child's table with the protection of the parent's entry, which for a
+register-stack page is read-write without execute. These entries never carry a
+mark, so the frame is the entry with its low thirteen bits cleared. The map
+cannot fail, since segment~1 has one level.
+
+@<Copy the register-stack pages of segment 1@>=
+  $seg1Base = call VmLeafSlot($srcBase, RS_SEG_BASE, 0, 0);
+  $end = RS_GROW_SLOTS;
+  $i = 0;
+Seg1Loop:
+  $tmp = $i cmp $end;
+  goto Ok if $tmp is nonneg;
+  $slot = $i << 3;
+  $slot = $slot + $seg1Base;
+  $pte = [$slot].o;
+  $tmp = $pte & PTE_VALID;
+  goto Seg1Next if $tmp is zero;
+
+  $srcPhys = $pte andn $mask;
+  $vaddr = $i << PAGE_BITS;
+  $vaddr = $vaddr | RS_SEG_BASE;
+  $dataPhys = call FrameAlloc();
+  goto Fail if $dataPhys is zero;
+
+  $kSrc = call FrameKernelAddr($srcPhys);
+  $kDst = call FrameKernelAddr($dataPhys);
+  call MemCopyOctas($kDst, $kSrc, PAGE_SIZE);
+  $tmp = $pte & PTE_VALID;
+  $tmp = call VmMapPageInto($dstBase, $vaddr, $dataPhys, $asn, $tmp);
+
+Seg1Next:
+  $i = $i + 1;
+  goto Seg1Loop;
+
+Fail:
+
+@ A clone that ran out of frames comes to |Fail|. It may have failed in either
+loop over segment~0, before the priming mapping was removed, so we remove the
+mapping first if it was ever made; the frame it names is about to go back to
+the pool. Then |ProcessFreeAllFrames| takes the child's space apart: it drops
+the child's hold on every frame the clone gave it, frees the child's
+second-level tables and root, and clears its |pt_frame_phys|. The parent's
+entries that the clone marked stay marked. A clone that never had a root
+leaves by |FailNoPt|, with nothing to free, and |Ok| is reached only when the
+register-stack loop runs out.
+
+@<Roll back on failure, or return success@>=
+  goto RollBack if $didPrime is zero;
+  @<Clear the priming entry and flush its translation@>
+
+RollBack:
+  call ProcessFreeAllFrames($dstPid);
+  $rc = #FFFFFFFFFFFFFFFF;
+  return $rc;
+
+FailNoPt:
+  $rc = #FFFFFFFFFFFFFFFF;
+  return $rc;
+
+Ok:
+  $rc = 0;
+  return $rc;
+
+@ A write fault on a marked page comes to |VmCowWriteFault|, below, and when
+the frame has another holder it calls |VmCowCopyFault| to give the running
+process a private copy of the page at |$vaddr|. The result is 1, or 0 when the
+pool has no frame; then nothing has changed, and the fault goes on through the
+trap handler unrepaired.
+
+Let us follow one page through. A process on the static root, with ASN~0,
+holds the first heap page, at |#500000|, in the pool's first frame, |#100000|,
+with one holder. Zero-fill mapped it read-write, so its entry is
+|#0000000000100006|. A fork clears the write bit and sets the mark, which
+makes the parent's entry |#0001000000100004|; the child's entry is the same
+with the child's ASN in bits 3 to~12. The frame has two holders, and
+|CowSharedPageCount| is 2.
+
+Now the parent stores to the page. The store faults, the entry carries the
+mark, the frame lies in the pool, and its count of 2 says another process
+holds it, so we come here. A fresh frame, say |#102000|, receives the 8192
+bytes, copied from |#8000000000100000| to |#8000000000102000|. The parent's
+entry becomes |#0000000000102006|, its own protection with the write bit and
+without the mark; the old frame drops to one holder, and |CowSharedPageCount|
+to 1. When the child stores, the frame's count of 1 says the child is the last
+holder. Nothing is copied: its entry gets back the write bit and loses the
+mark, and |CowSharedPageCount| falls to 0, so the trap handler stops trying
+the copy-on-write repair until the next fork.
+
+@<Procedures@>=
+def VmCowCopyFault($vaddr) -> $handled:
+  register $pte, $oldPhys, $newPhys, $mask, $tmp, $page;
+  register $kSrc, $kDst;
+
+  @<Find the shared frame and allocate a private one@>
+  @<Copy the shared page into the private frame@>
+  @<Remap the page to the private copy and drop a holder of the shared frame@>
+  @<Flush the read-only translation@>
+  @<Prime the instruction cache for the private copy@>
+end
+
+@ We read the entry again and take the frame out of it, clearing the top
+sixteen bits with the low thirteen so that the mark does not pass for an
+address. Then we take a fresh frame, or decline if there is none.
+
+@<Find the shared frame and allocate a private one@>=
+  $handled = 0;
+  $mask = PAGE_SIZE - 1;
+
+  $pte = call VmLookupPte($vaddr);
+  $oldPhys = PTE_PHYS_MASK;
+  $oldPhys = $pte & $oldPhys;
+
+  $newPhys = call FrameAlloc();
+  goto Done if $newPhys is zero;
+
+@ Both ends of the copy are named through kernel-window aliases, which bypass
+translation, so the copy runs without going near the tables it is about to
+change.
+
+@<Copy the shared page into the private frame@>=
+  $kSrc = call FrameKernelAddr($oldPhys);
+  $kDst = call FrameKernelAddr($newPhys);
+  call MemCopyOctas($kDst, $kSrc, PAGE_SIZE);
+
+@ The copy gets the page's own protection bits with the write bit restored,
+and no mark. A page of a loaded image, which the loader maps with |PTE_VALID|
+and which may hold code and data together, comes back with all three bits; a
+heap page comes back read-write, so the copy never becomes executable when the
+original was not. The page's leaf table exists already, so the install cannot
+fail. Then the shared frame loses this process as a holder and the
+copy-on-write count drops by one.
+
+@<Remap the page to the private copy and drop a holder of the shared frame@>=
+  $page = $vaddr andn $mask;
+  $tmp = $pte & PTE_VALID;
+  $tmp = $tmp | PTE_W_BIT;
+  $tmp = call VmMapPage($page, $newPhys, $tmp);
+  call FrameFree($oldPhys);
+  call VmCowCountAdd(-1);
+
+@ The read-only translation must go, so that the retried store walks the table
+again and finds the writable entry. The faulting process is the running one,
+so its ASN is the |n| field of |rV|.
+
+@<Flush the read-only translation@>=
+  call VmLdvtsFlush($page, $rV);
+
+@ Last we prime the instruction cache for the fresh frame, since a page of the
+image may hold code the process is about to run. Here, unlike at a fork, the
+table is the running process's, the new entry is in place and the old
+translation gone, so |SYNCID| at the page's own address reaches the new frame.
+
+@<Prime the instruction cache for the private copy@>=
+  call VmPrimeIcache($page);
+  $handled = 1;
+Done:
+  return $handled;
+
+@ |VmCowWriteFault| decides whether a write fault at |$vaddr| is a
+copy-on-write fault, and resolves it if it is.@^copy-on-write fault@> It
+returns 1 when it did. It returns 0 when the address lies outside segment~0,
+when the page is absent, when the frame lies outside the pool, or when the
+entry carries no mark. An unmarked entry is either a page its process made
+read-only or a writable page, whose fault a retry gets past. The trap handler
+calls this procedure for each write fault while |CowSharedPageCount| is
+nonzero. |VmMprotect| below calls it too, and so does the filesystem before
+the kernel stores into a user buffer. The whole decision, page-table walk
+included, stays in this procedure, so that the trap handler needs a single
+call.
+
+@<Procedures@>=
+def VmCowWriteFault($vaddr) -> $handled:
+  register $pte, $phys, $mask, $tmp, $seg, $rc, $page;
+  register $rcAddr, $idx, $asn;
+
+  @<Decline a fault outside segment 0 or on an absent page@>
+  @<Check the mark and the pool, and branch on the reference count@>
+  @<Copy the page if another process holds it@>
+  @<Re-arm the write bit in place for the last holder@>
+  @<Lower the shared-page count by one@>
+end
+
+@ A fork always copies the register stack, so copy-on-write pages lie in
+segment~0 only. An absent page is a zero-fill touch or an error, not ours.
+
+@<Decline a fault outside segment 0 or on an absent page@>=
+  $handled = 0;
+
+  # Copy-on-write pages lie in segment 0 only.
+  $seg = $vaddr >> SEG_BITS;
+  goto Done if $seg is nonzero;
+
+  $pte = call VmLookupPte($vaddr);
+  goto Done if $pte is zero;            # absent -> not COW
+
+@ Only a page with the |PTE_COW| mark is copy-on-write. Any other page without
+its write bit is read-only because its process made it so, and a write to it
+is a real protection fault for the trap handler to judge. Only a pool frame
+has a reference count, at the address |FrameRefAddr| gives for the index
+|FrameIndex| finds. A count above 1 means another process holds the frame.
+
+@<Check the mark and the pool, and branch on the reference count@>=
+  $tmp = PTE_COW;
+  $tmp = $pte & $tmp;
+  goto Done if $tmp is zero;
+
+  $mask = PAGE_SIZE - 1;
+  $phys = PTE_PHYS_MASK;
+  $phys = $pte & $phys;
+  $idx = call FrameIndex($phys);
+  goto Done if $idx is neg;
+  $rcAddr = call FrameRefAddr($idx);
+  $tmp = [$rcAddr].wu;
+  $rc = $tmp cmp 1;
+  goto LastHolder if $rc is nonpos;
+
+@ When another process holds the frame, |VmCowCopyFault| makes the copy and
+lowers the count. If the pool is empty, nothing has changed and we return 0.
+The writer then dies, by the policy of the zero-fill repair for a fault the
+pool cannot back: the trap handler's last step finds the page present without
+its write bit.
+
+@<Copy the page if another process holds it@>=
+  $handled = call VmCowCopyFault($vaddr);
+  return $handled;
+
+LastHolder:
+
+@ A count of 1 or less means the other holders have copied away or exited,
+and this process holds the frame alone. We reinstall the same frame with the
+page's protection, the write bit restored and no mark, and flush the read-only
+translation under |rV|, whose |n| field is the running process's ASN.
+
+@<Re-arm the write bit in place for the last holder@>=
+  $page = $vaddr andn $mask;
+  $tmp = $pte & PTE_VALID;
+  $tmp = $tmp | PTE_W_BIT;
+  $tmp = call VmMapPage($page, $phys, $tmp);
+  $asn = $rV;
+  call VmLdvtsFlush($page, $asn);
+  $handled = 1;
+
+@ The last holder's entry has lost its mark, so |CowSharedPageCount| falls by
+one. The trap handler keeps trying the repair while the count is above zero.
+
+@<Lower the shared-page count by one@>=
+  call VmCowCountAdd(-1);
+Done:
+  return $handled;
+
+@* Mapping and unmapping on request.
+
+A process shapes the low part of its space itself, with three calls: |mmap|
+maps a fresh {\it anonymous\/} region, zeroed memory that no file backs,
+|munmap| removes pages, and |mprotect| changes their protection. The kernel
+also checks every buffer a system call reads or fills.
+
+@ |VmUnmapPage| clears the entry for |$vaddr| in the running process's table,
+flushes its translation, drops any copy-on-write mark from the count, and
+returns the frame for the caller to release. With no entry it returns 0,
+and so it does for an address the walk does not cover. The translation is
+flushed under the running process's ASN.
+
+@<Procedures@>=
+def VmUnmapPage($vaddr) -> $phys:
+  register $slot, $pte, $tmp, $asn;
+
+  $phys = 0;
+  $slot = call VmCurrentPtBaseKaddr();
+  $slot = call VmLeafSlot($slot, $vaddr, 0, 0);
+  goto Done if $slot is zero;
+  $pte = [$slot].o;
+  $tmp = $pte & PTE_VALID;
+  goto Done if $tmp is zero;
+  $phys = PTE_PHYS_MASK;
+  $phys = $pte & $phys;
+  $tmp = 0;
+  [$slot].o = $tmp;
+  $asn = [&CurrentPid].o;
+  $asn = call ProcessPageAsn($asn);
+  $tmp = PAGE_SIZE - 1;
+  $tmp = $vaddr andn $tmp;
+  call VmLdvtsFlush($tmp, $asn);
+  $tmp = PTE_COW;
+  $tmp = $pte & $tmp;
+  goto Done if $tmp is zero;
+  call VmCowCountAdd(-1);
+  Done:
+  return $phys;
+end
+
+@ The three calls take a range from the process, and before any of them walks
+a table the range must be one the walk can represent. We accept
+|[addr, addr+len)| only if |addr| is page-aligned and non-negative, |len| is
+positive, and the whole range ends at or below |VM_WALK_LIMIT|. That confines
+it to segment~0, where the image, heap and mapped regions live; the register
+stack is the kernel's to manage. Each comparison is signed and every operand
+is below $2^{34}$ by the time it is added, so no sum can wrap. Rounding the
+length up to whole pages cannot carry the end past the limit either, since the
+limit is itself page-aligned. The answer is 1 for an acceptable range, else 0.
+
+@<Procedures@>=
+def VmUserRangeOk($addr, $len) -> $ok:
+  register $tmp, $lim, $end;
+  $ok = 0;
+  goto Done if $len is nonpos;
+  goto Done if $addr is neg;
+  $tmp = PAGE_SIZE - 1;
+  $tmp = $addr & $tmp;
+  goto Done if $tmp is nonzero;
+  $lim = VM_WALK_LIMIT;
+  $tmp = $addr cmp $lim;
+  goto Done if $tmp is nonneg;
+  $tmp = $len cmp $lim;
+  goto Done if $tmp is pos;
+  $end = $addr + $len;
+  $tmp = $end cmp $lim;
+  goto Done if $tmp is pos;
+  $ok = 1;
+  Done:
+  return $ok;
+end
+
+@ The limit is 8~GB, the reach of a walk two levels deep ({\it Page
+tables\/}).
+
+@<Constants@>=
+const VM_WALK_LIMIT = #0000000200000000;
+
+@ A system call that copies to or from a user buffer does so with the kernel's
+own access, through the caller's page table, and two things can go wrong there
+that the program's own access would never get away with. A negative address is
+not translated at all: it names kernel memory, which the kernel may read and
+write freely. And a fault the kernel takes on a user address is not repaired:
+the load returns nothing useful and the store is dropped, while the call goes
+on to report a full count.
+
+So before any byte moves, the system call asks |VmUserBufferOk| whether
+|[addr, addr+len)| is the caller's to use. The range must lie in segment~0
+below |VM_WALK_LIMIT|, with no sum able to wrap, by the same comparisons as
+|VmUserRangeOk| but without the page alignment; a length of zero passes once
+the address does. Then every page the range touches must be one that the
+program's own access would get through: a read when |$write| is 0, a write
+otherwise. Such a page is a present page granting the access, a copy-on-write
+page for a write, or an absent page in a registered zero-fill range. A page
+its process made read-only, like an unmapped one, refuses. The check changes
+nothing, so a large buffer costs one walk per page and no frames. The answer
+is 1 when
+the whole range passes, else 0.
+
+@<Procedures@>=
+def VmUserBufferOk($addr, $len, $write) -> $ok:
+  register $tmp, $lim, $end, $page, $pte;
+  $ok = 0;
+  goto Done if $addr is neg;
+  goto Done if $len is neg;
+  $lim = VM_WALK_LIMIT;
+  $tmp = $addr cmp $lim;
+  goto Done if $tmp is pos;
+  $tmp = $len cmp $lim;
+  goto Done if $tmp is pos;
+  $end = $addr + $len;
+  $tmp = $end cmp $lim;
+  goto Done if $tmp is pos;
+  goto Ok if $len is zero;
+  $tmp = PAGE_SIZE - 1;
+  $page = $addr andn $tmp;
+  Loop:
+  $tmp = $page cmp $end;
+  goto Ok if $tmp is nonneg;
+  $pte = call VmLookupPte($page);
+  goto Present if $pte is nonzero;
+  $tmp = call VmZeroFillContains($page);
+  goto Done if $tmp is zero;
+  goto Next;
+  Present:
+  goto Read if $write is zero;
+  $tmp = PTE_COW;
+  $tmp = $tmp | PTE_W_BIT;
+  $tmp = $pte & $tmp;
+  goto Done if $tmp is zero;
+  goto Next;
+  Read:
+  $tmp = $pte & PTE_R_BIT;
+  goto Done if $tmp is zero;
+  Next:
+  $page = $page + PAGE_SIZE;
+  goto Loop;
+  Ok:
+  $ok = 1;
+  Done:
+  return $ok;
+end
+
+@ A caller that is ready to copy bytes uses |VmUserBufferReady|, for the check
+alone does not make the pages ready. It checks the whole range with
+|VmUserBufferOk|, then prepares the pages with |VmPrepareBuffer|. An invalid
+range or failed preparation answers zero before the caller copies any bytes.
+
+@<Procedures@>=
+def VmUserBufferReady($addr, $len, $write) -> $ok:
+  $ok = call VmUserBufferOk($addr, $len, $write);
+  goto Done if $ok is zero;
+  $ok = call VmPrepareBuffer($addr, $len, $write);
+  Done:
+  return $ok;
+end
+
+@ A record accessed with octabyte loads or stores also needs an aligned
+start. MMIX rounds an unaligned octabyte address down, which would select
+the wrong bytes. |VmUserRecordReady| rejects addresses whose low three
+bits are nonzero, then makes the same checks as |VmUserBufferReady|.
+
+@<Procedures@>=
+def VmUserRecordReady($addr, $len, $write) -> $ok:
+  $ok = $addr & 7;
+  goto Unaligned if $ok is nonzero;
+  $ok = call VmUserBufferReady($addr, $len, $write);
+  return $ok;
+  Unaligned:
+  $ok = 0;
+  return $ok;
+end
+
+@ |VmPrepareBuffer| makes an already validated user range safe for kernel
+access. It backs untouched pages and gives a write destination private copies
+of its copy-on-write pages. A read source keeps its sharing. If a later page
+cannot be prepared, the procedure answers zero and leaves the earlier pages
+backed. A negative address is in the kernel window and needs no user backing;
+an empty range needs none either.
+
+@<Procedures@>=
+def VmPrepareBuffer($addr, $len, $write) -> $ok:
+  register $end, $page, $mask, $tmp, $pte;
+  $ok = 1;
+  goto Done if $addr is neg;
+  goto Done if $len is nonpos;
+  $mask = PAGE_SIZE - 1;
+  $end = $addr + $len;
+  $page = $addr andn $mask;
+  Loop:
+  $tmp = $page cmp $end;
+  goto Done if $tmp is nonneg;
+  $pte = call VmLookupPte($page);
+  goto Present if $pte is nonzero;
+  $tmp = call VmZeroFillFault($page);
+  goto Failed if $tmp is zero;
+  goto Next;
+  Present:
+  goto Next if $write is zero;
+  $tmp = $pte & PTE_W_BIT;
+  goto Next if $tmp is nonzero;
+  $tmp = call VmCowWriteFault($page);
+  goto Failed if $tmp is zero;
+  Next:
+  $page = $page + PAGE_SIZE;
+  goto Loop;
+  Failed:
+  $ok = 0;
+  Done:
+  return $ok;
+end
+
+@ |VmMmapAnon| maps an anonymous region of |$len| bytes, rounded up to whole
+pages, into the running process and returns its base address, or a negated
+error. Regions are handed out upward from the process's |mmap| cursor, a field
+of its PCB at |PCB_MMAP_NEXT_OFF|. The cursor starts at 4~GB,
+|USER_MMAP_BASE|, and only grows. A region never overlaps the process's BSS,
+faulted in or not, or a page already mapped: the region's base is moved past
+both before any frame is taken. Unlike the heap, a region is backed at once:
+each page gets a zeroed frame from the pool and an entry in the process's own
+table. So the region belongs to the process alone, and takes no slot in the
+global zero-fill table. A |$flags| of |MAP_SHARED| marks every entry
+|PTE_SHARED|; any other value makes the region private. When the pool runs
+dry, every page mapped so far is unmapped and released, so that a failed call
+leaks nothing and leaves the cursor where it was.
+
+@<Procedures@>=
+def VmMmapAnon($len, $flags) -> $base:
+  register $pages, $i, $phys, $vaddr, $kaddr, $tmp;
+  register $pcb, $cursor, $pid, $mask, $prot, $end, $bssLo, $bssHi;
+
+  @<Take the mmap cursor, check the region, and choose its protection@>
+  @<Back each page with a zeroed frame@>
+  @<Advance the cursor past the region@>
+  @<Unwind every page mapped so far on failure@>
+end
+
+@ The |mmap| cursor is a field of the PCB. Exec sets it to |USER_MMAP_BASE|
+again, and a fork copies it: the child's address space holds copies of the
+parent's |mmap| pages, so a cursor that started over would hand a later
+|mmap| an address already in use.
+
+@<Constants@>=
+const PCB_MMAP_NEXT_OFF = 216;
+
+@ A call that fails says why with an {\it error code\/}@^error code@>, a small
+positive number, and returns the code negated, as Linux does. A result of zero
+or more is success: a descriptor, a count, an inode number, a process id, an
+address such as |VmMmapAnon|'s, or 0 for a call that has nothing else to say.
+So a caller tells the two apart by the sign, and the magnitude says why.
+Kernel helpers that return error codes follow the same convention. Other
+helpers have their own return rules: |FrameAlloc|, for example, returns zero
+when there is no frame to give. |VmMmapAnon| can fail in two ways. |ERR_INVAL|
+refuses an argument out of range or meaningless, here a region that does not
+fit. |ERR_NOMEM| says there is no free frame, or no room in the address space.
+
+@<Constants@>=
+const ERR_INVAL = 14;       # an argument out of range or meaningless
+const ERR_NOMEM = 20;       # no free frame, or no room in the address space
+
+@ The region at the cursor must pass |VmUserRangeOk| before its length is
+rounded; an empty region, or one that would reach past |VM_WALK_LIMIT|, fails
+with |ERR_INVAL|. Every page is mapped |PTE_PROT_RW_NOEXEC|, since an
+anonymous region holds data, with the shared mark added for |MAP_SHARED|.
+
+@<Take the mmap cursor, check the region, and choose its protection@>=
+$mask = PAGE_SIZE - 1;
+
+# Read the current process's mmap bump cursor.
+$pid = &CurrentPid;
+$pid = [$pid].o;
+$pcb = call ProcessPcbAddr($pid);
+$cursor = $pcb + PCB_MMAP_NEXT_OFF;
+$base = [$cursor].o;
+
+# The region must fit the walk before its length is rounded.
+$tmp = call VmUserRangeOk($base, $len);
+goto Refused if $tmp is zero;
+$len = $len + $mask;
+$len = $len andn $mask;
+$pages = $len >> PAGE_BITS;
+
+# Lazy BSS is reserved even when it has no PTE. Advance past that reservation
+# and any installed image pages before allocating frames or changing the cursor.
+$tmp = $pcb + PCB_BSS_LO_OFF;
+$bssLo = [$tmp].o;
+$bssHi = [$tmp + 8].o;
+FindRegion:
+$tmp = call VmUserRangeOk($base, $len);
+goto Refused if $tmp is zero;
+$end = $base + $len;
+$tmp = $base cmp $bssHi;
+goto CheckMapped if $tmp is nonneg;
+$tmp = $end cmp $bssLo;
+goto CheckMapped if $tmp is nonpos;
+$base = $bssHi;
+goto FindRegion;
+CheckMapped:
+$vaddr = $base;
+CheckPage:
+$tmp = $vaddr cmp $end;
+goto RegionFound if $tmp is nonneg;
+$tmp = call VmLookupPte($vaddr);
+goto Occupied if $tmp is nonzero;
+$vaddr = $vaddr + PAGE_SIZE;
+goto CheckPage;
+Occupied:
+$base = $vaddr + PAGE_SIZE;
+goto FindRegion;
+RegionFound:
+$prot = PTE_PROT_RW_NOEXEC;
+$tmp = $flags cmp MAP_SHARED;
+goto ProtSet if $tmp is nonzero;
+$tmp = PTE_SHARED;
+$prot = $prot | $tmp;
+ProtSet:
+
+@ Each page takes a frame, zeroes it through its kernel-window alias, and maps
+it. An empty pool sends us to |Unwind| with |$i| pages mapped. A page above
+8~MB may need a second-level table that the pool cannot supply; then the map
+fails without installing the frame, and |UnwindFreeLast| frees that frame
+first.
+
+@<Back each page with a zeroed frame@>=
+$vaddr = $base;
+$i = 0;
+Loop:
+$tmp = $i cmp $pages;
+goto LoopDone if $tmp is nonneg;
+
+$phys = call FrameAlloc();
+goto Unwind if $phys is zero;
+
+# Zero the fresh frame through its kernel-window alias.
+$kaddr = call FrameKernelAddr($phys);
+call MemZeroOctas($kaddr, PAGE_SIZE);
+
+$tmp = call VmMapPage($vaddr, $phys, $prot);
+goto UnwindFreeLast if $tmp is nonzero;
+$vaddr = $vaddr + PAGE_SIZE;
+$i = $i + 1;
+goto Loop;
+
+@ With every page mapped, the cursor moves past the region, and the base is
+the result.
+
+@<Advance the cursor past the region@>=
+LoopDone:
+$tmp = $base + $len;
+[$cursor].o = $tmp;
+return $base;
+
+UnwindFreeLast:
+
+@ The unwind removes the |$i| pages mapped so far, from the base up, with
+|VmUnmapPage| and |FrameFree|, and returns |-ERR_NOMEM|. A refused region
+returns |-ERR_INVAL|.
+
+@<Unwind every page mapped so far on failure@>=
+call FrameFree($phys);
+Unwind:
+$vaddr = $base;
+UnwindLoop:
+goto Fail if $i is zero;
+$phys = call VmUnmapPage($vaddr);
+goto UnwindNext if $phys is zero;
+call FrameFree($phys);
+UnwindNext:
+$vaddr = $vaddr + PAGE_SIZE;
+$i = $i - 1;
+goto UnwindLoop;
+
+Fail:
+$base = -ERR_NOMEM;
+return $base;
+
+Refused:
+$base = -ERR_INVAL;
+return $base;
+
+@ |VmMunmap| removes every page of |[$addr, $addr+$len)|, the length rounded
+up to whole pages, from the running process's table. A range |VmUserRangeOk|
+refuses fails with |ERR_INVAL| and changes nothing; otherwise the call returns
+0. Each mapped page's entry is cleared by |VmUnmapPage| and its frame released
+by |FrameFree|, which drops one holder, so a frame that a fork shares, by
+copy-on-write or by |MAP_SHARED|, stays with its other holders. Absent pages
+are passed over. The range need not be an |mmap| region: any page of
+segment~0 below |VM_WALK_LIMIT| can be removed, and a page in a zero-fill
+range comes back zeroed at its next touch. The cursor never moves back, so an
+address that |mmap| has handed out is not handed out again.
+
+@<Procedures@>=
+def VmMunmap($addr, $len) -> $rc:
+  register $mask, $pages, $i, $vaddr, $phys, $tmp;
+
+  $mask = PAGE_SIZE - 1;
+  $rc = -ERR_INVAL;
+  $tmp = call VmUserRangeOk($addr, $len);
+  goto Done if $tmp is zero;
+  $rc = 0;
+
+  $vaddr = $addr;
+  $len = $len + $mask;
+  $len = $len andn $mask;
+  $pages = $len >> PAGE_BITS;
+
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $pages;
+  goto Done if $tmp is nonneg;
+  $phys = call VmUnmapPage($vaddr);
+  goto Next if $phys is zero;
+  call FrameFree($phys);
+  Next:
+  $vaddr = $vaddr + PAGE_SIZE;
+  $i = $i + 1;
+  goto Loop;
+
+  Done:
+  return $rc;
+end
+
+@ |VmMprotect| gives every page of |[$addr, $addr+$len)| the protection
+|$prot|, the low three bits of an entry, and keeps each page's frame. Bits
+above those three are ignored, and the kernel imposes no W-xor-X here: the
+program chooses. A range |VmUserRangeOk| refuses fails with |ERR_INVAL|
+before any page is touched, and so does a protection with none of the three
+bits. Every walker takes such an entry for an absent page, so it would strand
+its frame: exit and |munmap| would pass over it, and a zero-fill range would
+back the address again. A program that wants a page out of reach unmaps it.
+For each page we look up the entry, reinstall its frame with the new
+protection, keeping a |PTE_SHARED| mark so that a later fork still shares the
+page, and flush the translation under the process's ASN.
+
+A page still marked |PTE_COW| shares its frame with another process, or did
+until that process copied away, and reinstalling the frame writable would let
+this process write into the other's memory. So we first make it private with
+|VmCowWriteFault|, which copies the frame if it is still shared and drops the
+mark either way; the new protection then governs a frame of the process's
+own. We do so even when the new protection is read-only, since an unmarked
+entry on a shared frame would let a later |mprotect| grant the write in place.
+A pool too empty for the copy fails the call with |ERR_NOMEM|, as does an
+unmapped page. The pages change in order, so a call that fails leaves the
+pages before the failing one with their new protection.
+
+@<Procedures@>=
+def VmMprotect($addr, $len, $prot) -> $rc:
+  register $mask, $pages, $i, $vaddr, $pte, $phys, $tmp;
+  register $asn, $pid, $protBits, $newProt;
+
+  $mask = PAGE_SIZE - 1;
+  $rc = -ERR_INVAL;
+  $tmp = call VmUserRangeOk($addr, $len);
+  goto Done if $tmp is zero;
+
+  $vaddr = $addr;
+  $len = $len + $mask;
+  $len = $len andn $mask;
+  $pages = $len >> PAGE_BITS;
+  $protBits = $prot & PTE_VALID;
+  goto Done if $protBits is zero;
+  $rc = 0;
+
+  $pid = [&CurrentPid].o;
+  $asn = call ProcessPageAsn($pid);
+
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $pages;
+  goto Done if $tmp is nonneg;
+  $pte = call VmLookupPte($vaddr);
+  goto Fail if $pte is zero;
+  $tmp = PTE_COW;
+  $tmp = $pte & $tmp;
+  goto Private if $tmp is zero;
+  $tmp = call VmCowWriteFault($vaddr);
+  goto Fail if $tmp is zero;
+  $pte = call VmLookupPte($vaddr);
+  Private:
+  $phys = PTE_PHYS_MASK;
+  $phys = $pte & $phys;
+  $newProt = PTE_SHARED;
+  $newProt = $pte & $newProt;
+  $newProt = $newProt | $protBits;
+  $tmp = call VmMapPage($vaddr, $phys, $newProt);
+  call VmLdvtsFlush($vaddr, $asn);
+  $vaddr = $vaddr + PAGE_SIZE;
+  $i = $i + 1;
+  goto Loop;
+
+  Fail:
+  $rc = -ERR_NOMEM;
+  Done:
+  return $rc;
+end

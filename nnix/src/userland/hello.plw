@@ -1,0 +1,40 @@
+@* hello: the first program.
+
+|hello| prints |hello, world| and a newline, and exits with status~0. It
+makes the two calls every program needs, both from the core of the standard
+library: |Puts| writes the line to standard output, and |Exit| ends the
+process. The process gets its standard output from the one that started it,
+so the line goes wherever the shell sends it, to the console or into a file.
+
+The text lives in the image's data segment, and |Puts| takes it as an
+address and a length. If the write fails, |Puts| returns a
+negative error code and |hello| exits with status~1 instead.
+
+@<Program@>=
+@<Declare hello constants@>
+data $DataBase:
+  @<Reserve hello static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+@<Define hello procedures@>
+
+@<Declare hello constants@>=
+const SYS_HALT       = 0;
+const HELLO_RC_OK    = 0;
+const HELLO_RC_FAIL  = 1;
+
+@<Reserve hello static data@>=
+byte HelloText "hello, world\n", 0;
+
+@<Define hello procedures@>=
+def ProgramMain():
+  register $result;
+  $result = call StdlibCore_Puts(&HelloText, len HelloText);
+  call StdlibCore_Exit(HELLO_RC_FAIL) if $result is neg;
+  call StdlibCore_Exit(HELLO_RC_OK);
+  return;
+end

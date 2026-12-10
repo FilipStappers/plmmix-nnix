@@ -1,0 +1,174 @@
+@* The machine underneath.
+
+A kernel works closer to the machine than any program it runs, so we begin
+with the machine. NNIX runs on Knuth's MMIX, a 64-bit, big-endian load/store
+machine: arithmetic works only on registers, and only loads and stores touch
+memory. It has 256 {\it general\/} registers and 32 {\it special\/} ones. Its
+natural unit is the {\it octabyte\/}, or octa, eight bytes; every address,
+register and page-table entry in this book is an octa unless we say otherwise.
+The reader who wants the whole instruction set will find it in Fascicle~1 of
+{\it The Art of Computer Programming\/} and in {\tt MMIXware}. The rest of
+this chapter gives the parts of the machine that a kernel meets, most of which
+a user program never sees.
+
+@* General registers and the register stack.
+
+Two special registers, |rL| and |rG|, divide the general registers into
+three bands. Registers |$0| up to but not including |$rL| are {\it local\/}:
+they belong to the procedure now running. Registers |$rG| through |$255| are
+{\it global\/}: they keep their values across every call, and the kernel keeps
+its most-used pointers in them. The band between is {\it marginal\/}: reading
+a marginal register gives zero, and writing one raises |rL| to cover it, which
+is why a procedure can use |$4| without declaring it.
+
+The local registers live in a hardware {\it register ring\/}, a circular file
+of registers. Each procedure sees a {\it window\/} of it, its own locals, and
+a call turns the window round the ring instead of copying anything.
+|PUSHJ $X,Target| hides the caller's registers below |$X|: inside the callee
+the caller's register just above |$X| is now |$0|, and |$X| itself is a hole
+that will receive the result. |POP n,0| restores the caller's window and puts
+the callee's result into the hole. A caller therefore pushes at a register
+above every local value it still needs.
+
+When calls nest deeper than the ring holds, the machine spills the oldest
+windows to memory, and fills them back on return. |rS| marks the boundary
+between the ring and the part already spilled, and |rO| holds the memory
+address that corresponds to the current |$0|. The ring and its spilled part
+together make up the register stack.
+
+|SAVE $X,0|, with |$X| a global register, writes the entire register stack to
+memory, appends the global registers and a set of special registers, and
+leaves in |$X| the address of the block it wrote. |UNSAVE 0,$Z| takes such an
+address and puts everything back: the ring, the globals, |rL|, |rG|, |rA| and
+the rest of the saved register state. To switch processes, NNIX also saves the
+program counter and the trap registers described below, which |SAVE| leaves
+out, and restores them before it resumes the process.
+
+|SAVE| writes the ring as it stands. When a trap brings the CPU into the
+kernel, the user's local registers are still live in the ring. A |PUSHJ|
+issued by the handler before they are saved would spill them into the kernel's
+stack. So a trap handler saves the user's registers before its first call. One
+handler must work before any |SAVE|: the one that grows a register stack. It
+saves the few registers it borrows with plain stores.
+
+@* The special registers a kernel uses.
+
+Special registers are read with |GET| and written with |PUT|, by number. Most
+of the 32 belong to arithmetic or to the user-level trip mechanism and never
+concern NNIX. These do.
+
+{\it Vectors.\/} |rT| holds the address of the handler for the |TRAP|
+instruction, and |rTT| the address of the handler for every trap the machine
+raises on its own. Boot sets both once.
+
+{\it Cause and mask.\/} |rQ| has one bit for each condition the machine can
+raise: the interval timer, each device, and the memory-protection faults.
+|rK| is the matching mask: a bit set in |rQ| causes a trap only if the same
+bit is set in |rK|. The kernel enables a device by setting its bit in |rK|,
+holds off every interrupt by clearing |rK|, and learns why it was entered by
+reading |rQ|.
+
+{\it The trapped instruction.\/} When a trap fires, the machine records four
+facts about the interrupted instruction in |rWW|, |rXX|, |rYY| and |rZZ|: the
+address to resume at, the instruction itself with a control byte in its
+leading position, and its two operands or the faulting address. It also saves
+the interrupted |$255| in |rBB|, so that the handler has one global register
+to work in. The single-letter registers |rW|, |rX|, |rY|, |rZ| and |rB| serve
+the user-level |TRIP| instead.
+
+{\it Translation.\/} |rV| holds the root of the page tables and the
+parameters of translation, described below.
+
+{\it Time.\/} |rI| counts down by one every cycle and sets the timer bit of
+|rQ| when it reaches zero. Each time NNIX returns to a user program it sets
+|rI| to a fixed count, the {\it quantum\/}, and each expiry is one {\it
+tick\/}, the kernel's whole measure of time. Preemption, sleeping and |alarm|
+all count in ticks; there is no other clock.
+
+{\it Stack and calls.\/} Besides |rG|, |rL|, |rO| and |rS| there are |rJ|,
+the return address a |POP| uses, and |rA|, the arithmetic status register,
+whose exception enables and event bits a switch must keep with the process.
+MMIX has no condition codes; a comparison leaves its result in a general
+register.
+
+@* Traps and the way back.
+
+The |TRAP| instruction, executed on purpose by a program, goes to the handler
+at |rT|. NNIX makes its system calls this way, and its handler,
+|ForcedTrapHandler|, reads the call number from the instruction and
+dispatches on it.
+
+Everything else goes to the one handler at |rTT|, |DynTrapHandler|: page
+faults, protection faults and every interrupt. A page fault and a timer tick
+arrive at the same instruction, and the handler tells them apart by reading
+|rQ|. That is why one handler grows a register stack, gives a process a copy
+of a page it shared, and wakes a sleeper: to the machine each of these is a
+bit in |rQ| that |rK| let through.
+
+Both handlers return with |RESUME 1|. It continues at the address in |rWW|,
+but first it looks at the leading byte of |rXX|, the {\it ropcode\/}, which
+says what to do with the trapped instruction. Ropcode~0 executes it again;
+after a page fault has been repaired, the load that faulted now succeeds. When
+the top bit of |rXX| is set, |RESUME 1| goes to |rWW| without completing any
+instruction. That is how a system call returns: the handler leaves the answer
+in |rBB|, and |RESUME 1| copies |rBB| into the caller's |$255|. So the handler
+chooses what the return will do by setting |rXX|.
+
+@* Addresses and translation.
+
+MMIX divides the address space by its top bit. An address with the sign bit
+set, a {\it negative\/} address, is not translated: it names physical memory
+directly. An address with the sign bit clear is {\it virtual\/} and goes
+through page tables. NNIX keeps itself, code and data, at negative addresses,
+and gives each process the positive half. That negative half is the {\it
+kernel window\/}@^kernel window@>: no page table can map it, so it looks the
+same whichever process runs. The kernel's code starts at |#FFFFFFFF80000000|,
+and its data 256 megabytes higher, at |#FFFFFFFF90000000|, |KDataBase|.
+{\it Appendix: the kernel address map and machine configuration\/} names
+every fixed address in the window.
+
+The top three bits of a positive address select one of four {\it
+segments\/} of $2^{61}$ bytes. NNIX uses two. Segment~0, from address~0,
+holds a program's pages below |#400000|, its argument page at |#400000|, its
+heap from |#500000| and its |mmap| regions from |#100000000|. Segment~1, from
+|#2000000000000000|, holds its register stack, so that a runaway stack can
+never grow into the program's data. Below the segment bits an address is a
+page number and an offset within an 8-KB page.
+
+|rV| packs the parameters of translation into one octa: the physical frame of
+the process's top page table, the process's {\it address-space number\/}
+(ASN), the page size, and where each segment's tables begin. On a miss in its
+translation cache the machine walks the page tables itself, with no trap for
+the kernel to serve. The kernel's part is to build correct tables and keep
+|rV| aimed at them. The cache tags each entry with the ASN, so the
+translations of two processes never mix, even at the same virtual address, and
+switching |rV| from one process to another needs no flush.
+
+An access that the tables do not allow, because the entry is empty or lacks
+the permission, raises a dynamic trap with a bit in the upper half of |rQ| for
+each kind: read, write or execute. From these bits |DynTrapHandler| decides
+what the fault is. It may be a demand the kernel should meet: a growing stack,
+a write to a page the process shares with another, or a first touch of the
+heap. Otherwise it is an error, and the kernel kills the process and only the
+process.
+
+@* What MMIX does not have.
+
+{\it There is no supervisor bit.\/} Privilege belongs to the address of an
+instruction. One fetched from a negative address may |PUT| the kernel's
+special registers and address physical memory; one fetched from a positive
+address may not, and traps if it loads or stores at a negative one. A trap
+handler is privileged only because |rT| and |rTT| point at negative addresses,
+so boot must load the kernel there and jump to it. To ask whether code is
+privileged is to ask whether its address is negative.
+
+{\it There are no I/O instructions.\/} The console, the terminal, the disk,
+the framebuffer and the input devices are each a cluster of octabytes at fixed
+negative addresses, served by the simulator. A load or store at one of them is
+the whole of a driver's contact with its device, and a device's interrupt is a
+bit that the simulator sets in |rQ|.
+
+{\it There is no fixed register file.\/} No mode makes |$0| through |$255|
+into 256 plain cells; the kernel too runs on the ring. That is why every trap
+path decides how much of the register stack it must save before it does
+anything else.

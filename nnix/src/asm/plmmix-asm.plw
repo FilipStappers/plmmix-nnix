@@ -1,0 +1,3206 @@
+@* plmmix-asm --- an MMIX assembler written in PL/MMIX.
+
+This is the third stage of the self-hosting toolchain (tangle -> compiler ->
+ASSEMBLER -> loadable), the in-NNIX replacement for the C |mmixal|. See
+|docs/assembler-roadmap.md|. It is ported from Knuth's |code/mmix/mmixal.w|,
+scoped to the MMIXAL subset the PL/MMIX compiler emits, and developed host-first
+under |mmix.exe| with the same stdin/stdout I/O model as |plmmix-tangle| /
+|plmmix-compiler| (so the sim-ABI carries it into NNIX later unchanged).
+
+The whole source is read from stdin in one |FREAD|, assembled in a forward
+pass, and a canonical |mmotype|-format dump (|ADDR: TETRA| lines, one per
+assembled tetrabyte) is flushed in one |FWRITE| -- the bootstrap-tool discipline
+(fixed buffers, no dynamic allocation). A differential harness compares that
+dump, address-for-address, against real |mmixal| + |mmotype| on the same
+source.
+
+@ Correspondence to |mmixal.w|, and how this file is built up. The section
+topology below mirrors Knuth's reference section-for-section: every |@*| here
+cites the |mmixal.w| section it derives from, and, within a section, the code
+chunks adopt the names of the |mmixal.w| chunks they port (|@<Define the
+label@>|, |@<Do a many-operand operation@>|, |@<Scan the operand field@>|, ...).
+A reader can open the same-named chunk in the reference. The skeleton is laid
+down in full up front and filled in slice by slice; chunks belonging to a later
+slice are present but empty (or, when unreferenced from |@<Program@>|, purely
+documentary -- the tangler expands only the root |Program| chunk, so an
+unreferenced chunk is woven but not tangled, and an empty referenced chunk
+expands to nothing). This keeps the literate document complete while each build
+stays green.
+
+Three deliberate divergences from |mmixal.w| remain, each called out where it
+occurs:
+
+\smallskip
+\halign{\quad#\hfil&\quad#\hfil\cr
+|mmixal.w|& this file\cr
+\noalign{\smallskip}
+octa-arithmetic emulation (|mmix-arith.w|)& native MMIX 64-bit ops\cr
+the node allocators' |calloc| (\S1452)& fixed bump-allocated node pools\cr
+the |.mmo| container + loader fixups (\S693)& a |mmotype| dump patched in place\cr}
+
+\smallskip
+The structure of the assembler is otherwise |mmixal|'s: a single forward pass
+over a ternary search trie (\S1430), with forward references recorded as fixup
+chains and patched when the symbol is defined (|@<Fix prior references to this
+label@>|). The only change to that pass is the target of a fixup: |mmixal| emits
+an |.mmo| |lop_fixo| / |lop_fixr| record for its loader to apply, whereas we have
+no loader (the oracle compares a resolved dump), so we patch the assembled tetra
+directly in an in-memory image. The |.mmo| container itself becomes the dump
+(NNIXMO01 in slice~6), and the node allocators bump-claim fixed pools instead of
+calling |calloc| (the host simulator has no heap).
+
+\smallskip
+\halign{\quad#\hfil&\quad#\hfil&\quad#\hfil\cr
+|mmixal.w| section& this file& slice\cr
+\noalign{\smallskip}
+\S22 Definition of \MMIXAL& Definition of \MMIXAL& 2,4,5\cr
+\S693 Binary MMO output& Binary output {\rm(replaced by dump)}& 1,6\cr
+\S944 Basic data types& Basic data types& 1\cr
+\S1026 Basic input and output& Basic input and output& 1\cr
+\S1430 The symbol table& The symbol table {\rm(trie)}& 2\cr
+\S2279 Expressions& Expressions& 1,3\cr
+\S2590 Assembling an instruction& Assembling an instruction& 1,2,4\cr
+\S3143 Running the program& Running the program& 1,7\cr}
+
+@ The data segment opens here, before any section's globals are scattered into
+it. The tangler concatenates every |@<Data segment@>| piece in source order into
+the single |data $DataBase:| block of the Program chunk (CWEB's ``Global
+variables'' pattern, letting each global be declared beside the code that
+introduces it); so this first piece must declare the
+alignment-sensitive buffers, the ones addressed with octabyte loads and stores.
+Were a |byte| string scattered ahead of them, |FReadArgs| and friends would land
+off an 8-byte boundary and the |.o| stores into them would corrupt their
+neighbours. So the core scan/emit state and I/O buffers (whose prose home is
+``Basic data types'' below) are declared here at the aligned base; every later
+piece adds |byte| blobs or |greg| scalars, which have no such constraint.
+
+@<Data segment@>=
+greg $FReadArgs[16];
+greg $FWriteArgs[16];
+@ The big working buffers are no longer reserved inline as |greg $Buf[N]|
+arrays. Each is now a plain pointer scalar, set once at startup by |Alloc|
+(a bump allocator over a single arena). This keeps the data segment small ---
+the original arrays totalled \~14 MB --- which matters under NNIX, where a
+loadable image bakes the data segment: an |sbrk|'d arena is lazily backed, so
+the image stays page-sized while the arena's pages fault in on first touch.
+The arena source is the one host/NNIX divergence (|HeapInit|); access sites
+(|$SourceBuf + i| etc.) read these pointers unchanged. See |@<Heap allocator@>|.
+@<Data segment@>=
+greg $heap_next = 0;
+greg $SourceBuf = 0;
+greg $OutputBuf = 0;
+@<Heap arena storage@>
+@<Memory image storage@>
+@<Symbol table storage@>
+@<Expression stack storage@>
+@<Global-register storage@>
+@<Local-label storage@>
+@<NNIXMO output storage@>
+greg $src_len = 0;
+greg $out_end = 0;
+greg $loc = 0;
+greg $i = 0;
+
+@* Definition of \MMIXAL. \MMIXAL\ is the assembly language for \MMIX; this
+program reads it and produces a loadable image. (|mmixal.w| \S22.) The reference
+associates each symbolic opcode with a numeric |opcode| and an |op_bits| flag
+word that drives operand checking and field placement; the directives |LOC|,
+|IS|, |GREG|, |BYTE|, |WYDE|, |TETRA|, |OCTA| are entries in the same table with
+pseudo-opcodes $\ge$ |#100|. We carry the whole table (all 161 entries) so a
+real compiled program -- ultimately the entire kernel |.mms| -- assembles
+unchanged.
+
+@ The |op_bits| flags. (|mmixal.w| \S1608--1627.) Each names one bit of the flag
+word: whether |YZ|/|XYZ| is a relative address; whether the opcode should bump
+to its immediate variant when the source operand is not a register; whether each
+field must, or must not, be a register; how many operands are allowed; the
+alignment; and so on.
+
+@<Constants@>=
+const REL_ADDR_BIT  = #1;       # is YZ or XYZ relative?
+const IMMED_BIT     = #2;       # bump opcode if Z/YZ is not a register
+const ZAR_BIT       = #4;       # ignore Z register status
+const ZR_BIT        = #8;       # Z must be a register
+const YAR_BIT       = #10;      # ignore Y register status
+const YR_BIT        = #20;      # Y must be a register
+const XAR_BIT       = #40;      # ignore X register status
+const XR_BIT        = #80;      # X must be a register
+const YZAR_BIT      = #100;     # ignore YZ register status
+const YZR_BIT       = #200;     # YZ must be a register
+const XYZAR_BIT     = #400;     # ignore XYZ register status
+const XYZR_BIT      = #800;     # XYZ must be a register
+const ONE_ARG_BIT   = #1000;
+const TWO_ARG_BIT   = #2000;
+const THREE_ARG_BIT = #4000;
+const MANY_ARG_BIT  = #8000;
+const ALIGN_BITS    = #30000;
+const NO_LABEL_BIT  = #40000;
+const MEM_BIT       = #80000;
+const SPEC_BIT      = #100000;
+# combined operand-permission masks, precomputed to keep the field code terse
+const ZOK_MASK      = #E;       # IMMED|ZR|ZAR
+const YOK_MASK      = #30;      # YR|YAR
+const XOK_MASK      = #C0;      # XR|XAR
+const YZOK_MASK     = #302;     # IMMED|YZR|YZAR
+const XYZOK_MASK    = #C00;     # XYZR|XYZAR
+const THREE_OR_MEM  = #84000;   # THREE_ARG|MEM
+# field-width masks for the assembled instruction
+const BYTE_MASK     = #FF;
+const WYDE_MASK     = #FFFF;
+const TRI_MASK      = #FFFFFF;
+# pseudo-opcodes (table codes >= #100) and the two real opcodes SET decays to
+const OP_SET        = #100;
+const OP_IS         = #101;
+const OP_LOC        = #102;
+const OP_PREFIX     = #103;
+const OP_BSPEC      = #104;
+const OP_ESPEC      = #105;
+const OP_GREG       = #106;
+const OP_LOCAL      = #107;
+const OP_BYTE       = #108;
+const OPC_OR        = #C1;       # SET $X,$Y  -> OR $X,$Y,0
+const OPC_SETL      = #E3;       # SET $X,YZ  -> SETL $X,YZ
+const N_OPCODES     = 161;
+
+@ The opcode table proper. Three parallel octabyte arrays, indexed in lockstep
+by table position: |OpNameKey| holds each name packed big-endian into one
+octabyte (every \MMIX\ mnemonic is at most six characters, so it fits, and a
+single octabyte compare matches a whole name); |OpCodeTab| the numeric opcode;
+|OpBitsTab| the |op_bits|. Generated from |mmixal.w|'s |op_init_table| (\S1641).
+Because these are |octa| directives they self-align, so they may sit anywhere in
+the scattered data segment.
+
+@ @<Data segment@>=
+@<The opcode table@>
+
+@ @<The opcode table@>=
+octa OpNameKey #5452415000000000, #46434d5000000000, #46554e0000000000, #4645514c00000000, #4641444400000000, #4649580000000000,
+         #4653554200000000, #4649585500000000, #464c4f5400000000, #464c4f5455000000, #53464c4f54000000, #53464c4f54550000,
+         #464d554c00000000, #46434d5045000000, #46554e4500000000, #4645514c45000000, #4644495600000000, #4653515254000000,
+         #4652454d00000000, #46494e5400000000, #4d554c0000000000, #4d554c5500000000, #4449560000000000, #4449565500000000,
+         #4144440000000000, #4144445500000000, #5355420000000000, #5355425500000000, #3241444455000000, #3441444455000000,
+         #3841444455000000, #3136414444550000, #434d500000000000, #434d505500000000, #4e45470000000000, #4e45475500000000,
+         #534c000000000000, #534c550000000000, #5352000000000000, #5352550000000000, #424e000000000000, #425a000000000000,
+         #4250000000000000, #424f440000000000, #424e4e0000000000, #424e5a0000000000, #424e500000000000, #4245560000000000,
+         #50424e0000000000, #50425a0000000000, #5042500000000000, #50424f4400000000, #50424e4e00000000, #50424e5a00000000,
+         #50424e5000000000, #5042455600000000, #43534e0000000000, #43535a0000000000, #4353500000000000, #43534f4400000000,
+         #43534e4e00000000, #43534e5a00000000, #43534e5000000000, #4353455600000000, #5a534e0000000000, #5a535a0000000000,
+         #5a53500000000000, #5a534f4400000000, #5a534e4e00000000, #5a534e5a00000000, #5a534e5000000000, #5a53455600000000,
+         #4c44420000000000, #4c44425500000000, #4c44570000000000, #4c44575500000000, #4c44540000000000, #4c44545500000000,
+         #4c444f0000000000, #4c444f5500000000, #4c44534600000000, #4c44485400000000, #4353574150000000, #4c44554e43000000,
+         #4c44565453000000, #5052454c44000000, #505245474f000000, #474f000000000000, #5354420000000000, #5354425500000000,
+         #5354570000000000, #5354575500000000, #5354540000000000, #5354545500000000, #53544f0000000000, #53544f5500000000,
+         #5354534600000000, #5354485400000000, #5354434f00000000, #5354554e43000000, #53594e4344000000, #5052455354000000,
+         #53594e4349440000, #50555348474f0000, #4f52000000000000, #4f524e0000000000, #4e4f520000000000, #584f520000000000,
+         #414e440000000000, #414e444e00000000, #4e414e4400000000, #4e584f5200000000, #4244494600000000, #5744494600000000,
+         #5444494600000000, #4f44494600000000, #4d55580000000000, #5341444400000000, #4d4f520000000000, #4d584f5200000000,
+         #5345544800000000, #5345544d48000000, #5345544d4c000000, #5345544c00000000, #494e434800000000, #494e434d48000000,
+         #494e434d4c000000, #494e434c00000000, #4f52480000000000, #4f524d4800000000, #4f524d4c00000000, #4f524c0000000000,
+         #414e444e48000000, #414e444e4d480000, #414e444e4d4c0000, #414e444e4c000000, #4a4d500000000000, #505553484a000000,
+         #4745544100000000, #5055540000000000, #504f500000000000, #524553554d450000, #5341564500000000, #554e534156450000,
+         #53594e4300000000, #5357594d00000000, #4745540000000000, #5452495000000000, #5345540000000000, #4c44410000000000,
+         #4953000000000000, #4c4f430000000000, #5052454649580000, #4259544500000000, #5759444500000000, #5445545241000000,
+         #4f43544100000000, #4253504543000000, #4553504543000000, #4752454700000000, #4c4f43414c000000;
+
+@ @<The opcode table@>=
+octa OpCodeTab #0000000000000000, #0000000000000001, #0000000000000002, #0000000000000003, #0000000000000004, #0000000000000005,
+         #0000000000000006, #0000000000000007, #0000000000000008, #000000000000000a, #000000000000000c, #000000000000000e,
+         #0000000000000010, #0000000000000011, #0000000000000012, #0000000000000013, #0000000000000014, #0000000000000015,
+         #0000000000000016, #0000000000000017, #0000000000000018, #000000000000001a, #000000000000001c, #000000000000001e,
+         #0000000000000020, #0000000000000022, #0000000000000024, #0000000000000026, #0000000000000028, #000000000000002a,
+         #000000000000002c, #000000000000002e, #0000000000000030, #0000000000000032, #0000000000000034, #0000000000000036,
+         #0000000000000038, #000000000000003a, #000000000000003c, #000000000000003e, #0000000000000040, #0000000000000042,
+         #0000000000000044, #0000000000000046, #0000000000000048, #000000000000004a, #000000000000004c, #000000000000004e,
+         #0000000000000050, #0000000000000052, #0000000000000054, #0000000000000056, #0000000000000058, #000000000000005a,
+         #000000000000005c, #000000000000005e, #0000000000000060, #0000000000000062, #0000000000000064, #0000000000000066,
+         #0000000000000068, #000000000000006a, #000000000000006c, #000000000000006e, #0000000000000070, #0000000000000072,
+         #0000000000000074, #0000000000000076, #0000000000000078, #000000000000007a, #000000000000007c, #000000000000007e,
+         #0000000000000080, #0000000000000082, #0000000000000084, #0000000000000086, #0000000000000088, #000000000000008a,
+         #000000000000008c, #000000000000008e, #0000000000000090, #0000000000000092, #0000000000000094, #0000000000000096,
+         #0000000000000098, #000000000000009a, #000000000000009c, #000000000000009e, #00000000000000a0, #00000000000000a2,
+         #00000000000000a4, #00000000000000a6, #00000000000000a8, #00000000000000aa, #00000000000000ac, #00000000000000ae,
+         #00000000000000b0, #00000000000000b2, #00000000000000b4, #00000000000000b6, #00000000000000b8, #00000000000000ba,
+         #00000000000000bc, #00000000000000be, #00000000000000c0, #00000000000000c2, #00000000000000c4, #00000000000000c6,
+         #00000000000000c8, #00000000000000ca, #00000000000000cc, #00000000000000ce, #00000000000000d0, #00000000000000d2,
+         #00000000000000d4, #00000000000000d6, #00000000000000d8, #00000000000000da, #00000000000000dc, #00000000000000de,
+         #00000000000000e0, #00000000000000e1, #00000000000000e2, #00000000000000e3, #00000000000000e4, #00000000000000e5,
+         #00000000000000e6, #00000000000000e7, #00000000000000e8, #00000000000000e9, #00000000000000ea, #00000000000000eb,
+         #00000000000000ec, #00000000000000ed, #00000000000000ee, #00000000000000ef, #00000000000000f0, #00000000000000f2,
+         #00000000000000f4, #00000000000000f6, #00000000000000f8, #00000000000000f9, #00000000000000fa, #00000000000000fb,
+         #00000000000000fc, #00000000000000fd, #00000000000000fe, #00000000000000ff, #0000000000000100, #0000000000000022,
+         #0000000000000101, #0000000000000102, #0000000000000103, #0000000000000108, #0000000000000109, #000000000000010a,
+         #000000000000010b, #0000000000000104, #0000000000000105, #0000000000000106, #0000000000000107;
+
+@ @<The opcode table@>=
+octa OpBitsTab #0000000000027554, #00000000000240a8, #00000000000240a8, #00000000000240a8, #00000000000240a8, #0000000000026288,
+         #00000000000240a8, #0000000000026288, #0000000000026282, #0000000000026282, #0000000000026282, #0000000000026282,
+         #00000000000240a8, #00000000000240a8, #00000000000240a8, #00000000000240a8, #00000000000240a8, #0000000000026288,
+         #00000000000240a8, #0000000000026288, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2,
+         #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2,
+         #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2, #0000000000026082, #0000000000026082,
+         #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2, #0000000000022081, #0000000000022081,
+         #0000000000022081, #0000000000022081, #0000000000022081, #0000000000022081, #0000000000022081, #0000000000022081,
+         #0000000000022081, #0000000000022081, #0000000000022081, #0000000000022081, #0000000000022081, #0000000000022081,
+         #0000000000022081, #0000000000022081, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2,
+         #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2,
+         #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2,
+         #00000000000a60a2, #00000000000a60a2, #00000000000a60a2, #00000000000a60a2, #00000000000a60a2, #00000000000a60a2,
+         #00000000000a60a2, #00000000000a60a2, #00000000000a60a2, #00000000000a60a2, #00000000000a60a2, #00000000000a60a2,
+         #00000000000a60a2, #00000000000a6022, #00000000000a6022, #00000000000a60a2, #00000000000a60a2, #00000000000a60a2,
+         #00000000000a60a2, #00000000000a60a2, #00000000000a60a2, #00000000000a60a2, #00000000000a60a2, #00000000000a60a2,
+         #00000000000a60a2, #00000000000a60a2, #00000000000a6022, #00000000000a60a2, #00000000000a6022, #00000000000a6022,
+         #00000000000a6022, #00000000000a6062, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2,
+         #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2,
+         #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2, #00000000000240a2,
+         #0000000000022080, #0000000000022080, #0000000000022080, #0000000000022080, #0000000000022080, #0000000000022080,
+         #0000000000022080, #0000000000022080, #0000000000022080, #0000000000022080, #0000000000022080, #0000000000022080,
+         #0000000000022080, #0000000000022080, #0000000000022080, #0000000000022080, #0000000000021001, #0000000000022041,
+         #0000000000022081, #0000000000022002, #0000000000023000, #0000000000021000, #0000000000022080, #0000000000023a00,
+         #0000000000021000, #0000000000027554, #0000000000022080, #0000000000027554, #0000000000022180, #00000000000a60a2,
+         #0000000000101400, #0000000000001400, #0000000000141000, #000000000010f000, #000000000011f000, #000000000012f000,
+         #000000000013f000, #0000000000041400, #0000000000141000, #0000000000101000, #0000000000141800;
+
+@ The line-state set by |@<Scan the opcode field@>| for the rest of the line:
+the numeric |opcode|, its |op_bits|, whether the name was found, and -- for a
+data directive -- the element width |opsize|. These are |greg| scalars (no
+storage, no alignment).
+
+@<Data segment@>=
+greg $opcode = 0;
+greg $op_bits = 0;
+greg $op_found = 0;
+greg $opsize = 0;
+
+@ Character classes, matching |mmixal|'s |isletter| (\S1480): a letter is an
+ASCII letter, |_|, |:|, or any byte above~126; an identifier character is a
+letter or a digit. These drive the label, opcode, and symbol scanners, so that
+(as in |mmixal|) a line whose first non-blank character is neither a letter nor a
+digit is a comment, and |:| begins a (prefix-qualified) symbol.
+
+@<Procedures@>=
+def IsLetter($c) -> $r:
+  register $t;
+  $r = 1;
+  $t = $c cmp #41;          # 'A'
+  goto Llo if $t is neg;
+  $t = $c cmp #5A;          # 'Z'
+  goto Lyes if $t is nonpos;
+Llo:
+  $t = $c cmp #61;          # 'a'
+  goto Lunder if $t is neg;
+  $t = $c cmp #7A;          # 'z'
+  goto Lyes if $t is nonpos;
+Lunder:
+  $t = $c cmp #5F;          # '_'
+  goto Lyes if $t is zero;
+  $t = $c cmp #3A;          # ':'
+  goto Lyes if $t is zero;
+  $t = $c cmp 126;          # bytes above 126
+  goto Lyes if $t is pos;
+  $r = 0;
+Lyes:
+  return $r;
+end
+
+@ @<Procedures@>=
+def IsIdent($c) -> $r:
+  register $t;
+  $r = 1;
+  $t = $c cmp #30;          # '0'
+  goto Iletter if $t is neg;
+  $t = $c cmp #39;          # '9'
+  goto Iyes if $t is nonpos;
+Iletter:
+  $r = call IsLetter($c);
+Iyes:
+  return $r;
+end
+
+@ |OpLookup| packs the opcode token |[$ts, $te)| into a big-endian octabyte key
+and scans |OpNameKey| for an equal entry, setting |$opcode| / |$op_bits| /
+|$op_found| from the parallel arrays. A token longer than eight bytes (no real
+opcode) cannot match.
+
+@<Procedures@>=
+def OpLookup($ts, $te):
+  register $len, $key, $j, $c, $addr, $sh, $idx, $a, $k, $t;
+  $len = $te - $ts;
+  $key = 0;
+  $j = 0;
+Key:
+  $t = $j cmp $len;
+  goto KeyDone if $t is nonneg;
+  $t = $j cmp 8;
+  goto None if $t is nonneg;
+  $addr = $SourceBuf + $ts;
+  $addr = $addr + $j;
+  $c = [$addr].bu;
+  $key = $key <<u 8;
+  $key = $key | $c;
+  $j = $j + 1;
+  goto Key;
+KeyDone:
+  $sh = 8;
+  $sh = $sh - $len;
+  $sh = $sh << 3;
+  $key = $key <<u $sh;        # left-justify into the high bytes
+  $idx = 0;
+Scan:
+  $t = $idx cmp N_OPCODES;
+  goto None if $t is nonneg;
+  $a = $idx << 3;
+  $addr = &OpNameKey + $a;
+  $k = [$addr].o;
+  $t = $k cmp $key;
+  goto Found if $t is zero;
+  $idx = $idx + 1;
+  goto Scan;
+Found:
+  $a = $idx << 3;
+  $addr = &OpCodeTab + $a;
+  $opcode = [$addr].o;
+  $addr = &OpBitsTab + $a;
+  $op_bits = [$addr].o;
+  $op_found = 1;
+  return;
+None:
+  $op_found = 0;
+  $opcode = 0;
+  $op_bits = 0;
+  return;
+end
+
+@* Binary output. Where |mmixal| (\S693) writes an |.mmo| container, this
+program writes a canonical |mmotype|-format dump (one |ADDR: TETRA| line per
+assembled tetra) for the differential harness; a real NNIXMO01 loadable replaces
+this in slice~6. |PutChar| appends one byte to the output dump buffer.
+
+@<Procedures@>=
+def PutChar($c):
+  register $addr;
+  $addr = $OutputBuf + $out_end;
+  [$addr].bu = $c;
+  $out_end = $out_end + 1;
+  return;
+end
+
+@ The hex-digit table lives beside its only user, scatter-appended into the data
+segment.
+
+@<Data segment@>=
+byte HexDigits "0123456789abcdef";
+
+@ |WriteHexDigits| appends the low |$ndig| hexadecimal digits of |$val| (most
+significant first), lowercase. Masking each nibble to 4 bits makes the result
+correct regardless of whether |>>| is arithmetic or logical.
+
+@<Procedures@>=
+def WriteHexDigits($val, $ndig):
+  register $j, $shift, $nib, $ch, $addr;
+  $j = $ndig - 1;
+Loop:
+  goto Done if $j is neg;
+  $shift = $j << 2;
+  $nib = $val >> $shift;
+  $nib = $nib & #F;
+  $addr = &HexDigits + $nib;
+  $ch = [$addr].bu;
+  call PutChar($ch);
+  $j = $j - 1;
+  goto Loop;
+Done:
+  return;
+end
+
+@ |EmitTetra| writes one canonical dump line: 16 hex address digits, ": ", 8 hex
+tetra digits, newline -- the exact shape |mmotype| prints, so |parse_mmotype|
+consumes both sides of the diff. It is the one primitive through which all
+assembled data reaches the output, whether from a whole-tetra directive (here)
+or, in slice~2, from the byte-accumulation flush.
+
+@<Procedures@>=
+def EmitTetra($addr, $tetra):
+  call WriteHexDigits($addr, 16);
+  call PutChar(#3A);   # ':'
+  call PutChar(#20);   # ' '
+  call WriteHexDigits($tetra, 8);
+  call PutChar(#0A);   # newline
+  return;
+end
+
+@ The byte-accumulation emit model. (|mmixal| assembles into |cur_loc| one byte
+at a time; see |assemble| near \S693.) |$cur_active| flags whether a partial
+tetra is being accumulated at |$cur_taddr| with value |$cur_tval|; a tetra is
+emitted, through |EmitTetra|, only once at least one byte has landed in it, with
+unwritten bytes left zero. This is the one model for all four data directives:
+the alignment that precedes a directive (|@<Align the location pointer@>|) just
+moves |$loc|, and the next |EmitByte| flushes whatever partial tetra the move
+left behind.
+
+@<Data segment@>=
+greg $cur_taddr = 0;
+greg $cur_tval  = 0;
+greg $cur_active = 0;
+greg $cur_at = 0;       # value of the location-counter operand on the current line
+
+@ |FlushTetra| commits the active partial tetra, if any, to the memory image and
+clears the flag. It is called wherever |$loc| jumps non-sequentially without a
+following byte write that would notice the change on its own: at a |LOC|
+directive and at end of input. (Where slice~1--5 emitted each tetra to the output
+dump immediately --- which the two-pass model could do because pass~2 produced
+every tetra in final form --- the single-pass model patches forward references
+after the fact, so assembled tetras land first in a random-access memory image,
+dumped only once assembly is complete; see ``The memory image'' below.)
+
+@<Procedures@>=
+def FlushTetra():
+  register $t;
+  $t = $cur_active cmp 0;
+  goto Done if $t is zero;
+  call ImgMerge($cur_taddr, $cur_tval);
+  $cur_active = 0;
+Done:
+  return;
+end
+
+@ |EmitByte| places one byte of |$b| at |$loc|, big-endian within its enclosing
+tetra, and advances |$loc| by one. When |$loc| has crossed into a different tetra
+since the last byte, the previous tetra is flushed first; bytes that share a
+tetra accumulate into it (so a |WYDE| following a |BYTE| in the same tetra merges
+correctly, and skipped alignment bytes stay zero).
+
+@<Procedures@>=
+def EmitByte($b):
+  register $ta, $bp, $sh, $m, $t;
+  $ta = $loc andn 3;
+  $t = $cur_active cmp 0;
+  goto New if $t is zero;
+  $t = $ta cmp $cur_taddr;
+  goto Same if $t is zero;
+  call FlushTetra();
+New:
+  $cur_taddr = $ta;
+  $cur_tval = 0;
+  $cur_active = 1;
+Same:
+  $bp = $loc & 3;
+  $sh = 3;
+  $sh = $sh - $bp;          # distance from the low end: byte 0 is most significant
+  $sh = $sh << 3;
+  $m = $b & #FF;
+  $m = $m << $sh;
+  $cur_tval = $cur_tval | $m;
+  $loc = $loc + 1;
+  return;
+end
+
+@ |EmitData| lays |$size| bytes of |$val| at the current location, most
+significant first, through |EmitByte| -- so it serves all of |OCTA| / |TETRA| /
+|WYDE| / |BYTE| (|$size|~8, 4, 2, 1). The directive's alignment is done before
+the operand loop in |@<Align the location pointer@>|, so |EmitData| itself only
+emits.
+
+@<Procedures@>=
+def EmitData($val, $size):
+  register $sh, $b;
+  $sh = $size - 1;
+  $sh = $sh << 3;            # (size-1)*8: shift of the most-significant byte
+Loop:
+  goto Done if $sh is neg;
+  $b = $val >> $sh;
+  $b = $b & #FF;
+  call EmitByte($b);
+  $sh = $sh - 8;
+  goto Loop;
+Done:
+  return;
+end
+
+@* The memory image. |mmixal| is single-pass and never revisits its own output:
+it streams assembled bytes straight to the |.mmo| file (|hold_buf| / |mmo_clear|,
+\S1182) and leaves every forward reference for the {\it loader\/} to patch later,
+via |lop_fixo| / |lop_fixr| records (\S693, \S834). We have no loader --- the
+differential oracle compares a fully-resolved |ADDR: TETRA| dump --- so where
+|mmixal| would emit a loader fixup we instead patch our own output in place.
+That requires the assembled tetras to be addressable after the fact, so they
+accumulate in a small random-access memory image keyed by location, and the dump
+is produced from it once assembly finishes. (This is the same divergence as the
+dump-for-|.mmo| substitution, carried through to the fixups: |@<Fix prior
+references to this label@>| patches the image rather than writing a loader
+record.)
+
+The image is a flat append-only pair of arrays: |$ImgAddr[j]| / |$ImgData[j]|
+hold the |$img_count| assembled tetras in emission order. The dump being
+order-independent, no sorting is needed; a forward-reference patch finds its
+tetra by a backward linear scan (there are few, and each location is written
+once). The arrays are octabyte-addressed, so they join the data-segment opener.
+
+@<Constants@>=
+const IMG_CAP       = 262144;     # max distinct assembled tetras
+const IMG_CAP_BYTES = 2097152;    # IMG_CAP * 8
+
+@ @<Memory image storage@>=
+greg $ImgAddr = 0;
+greg $ImgData = 0;
+
+@ @<Data segment@>=
+greg $img_count = 0;
+
+@ @<Data segment@>=
+byte StrErrImgMem "plmmix-asm: memory image overflow", 10, 0;
+
+@ |ImgAppend| records one freshly assembled tetra at the next image slot.
+
+@<Procedures@>=
+def ImgAppend($addr, $val):
+  register $o, $a, $t;
+  $t = $img_count cmp IMG_CAP;
+  goto Aover if $t is nonneg;
+  $o = $img_count << 3;
+  $a = $ImgAddr + $o;
+  [$a].o = $addr;
+  $a = $ImgData + $o;
+  [$a].o = $val;
+  $img_count = $img_count + 1;
+  return;
+Aover:
+  call ErrHalt(&StrErrImgMem);
+  return;
+end
+
+@ |ImgFind| returns the index of the tetra at |$addr|, or $-1$ if none, scanning
+backward so the most recent writer wins.
+
+@<Procedures@>=
+def ImgFind($addr) -> $idx:
+  register $j, $o, $a, $k, $t;
+  $j = $img_count - 1;
+Floop:
+  goto Fno if $j is neg;
+  $o = $j << 3;
+  $a = $ImgAddr + $o;
+  $k = [$a].o;
+  $t = $k cmp $addr;
+  goto Fyes if $t is zero;
+  $j = $j - 1;
+  goto Floop;
+Fyes:
+  $idx = $j;
+  return $idx;
+Fno:
+  $idx = 0;
+  $idx = $idx - 1;
+  return $idx;
+end
+
+@ |ImgGet| reads the tetra at |$addr| (0 if absent); |ImgPatch| overwrites it,
+appending if it is somehow not yet present. These serve the forward-reference
+fixups, which read an assembled instruction to splice a relative offset into it,
+or overwrite an octabyte placeholder.
+
+@<Procedures@>=
+def ImgGet($addr) -> $val:
+  register $idx, $o, $a;
+  $idx = call ImgFind($addr);
+  goto Gzero if $idx is neg;
+  $o = $idx << 3;
+  $a = $ImgData + $o;
+  $val = [$a].o;
+  return $val;
+Gzero:
+  $val = 0;
+  return $val;
+end
+
+@ @<Procedures@>=
+def ImgPatch($addr, $val):
+  register $idx, $o, $a;
+  $idx = call ImgFind($addr);
+  goto Papp if $idx is neg;
+  $o = $idx << 3;
+  $a = $ImgData + $o;
+  [$a].o = $val;
+  return;
+Papp:
+  call ImgAppend($addr, $val);
+  return;
+end
+
+@ |ImgMerge| is how |FlushTetra| commits an accumulated tetra. |mmixal| streams
+each tetra straight out in $O(1)$; our image must stay $O(1)$ per tetra too, or
+assembly is quadratic. The key observation: a flush only ever {\it re-touches\/} a
+tetra in one situation --- a partial tetra committed at a mid-tetra label
+definition (|@<Define the label@>| flushes before fixups), then continued by the
+defining line's own bytes --- and that re-touched tetra is always the one just
+appended. So |ImgMerge| checks only the last entry: if it is the same address, the
+assembled bits are |or|-ed in (partial tetras carry zero in unwritten bytes, so
+this is exact); otherwise the tetra is appended. Forward-reference placeholders go
+through |ImgPatch| (overwrite) on the rare fixup path, not here. (A |LOC| that
+revisits an earlier tetra to overwrite it --- which neither compiler output nor the
+test corpus does --- would append a duplicate, last-one-wins in the dump; noted as
+a divergence from |mmixal|.)
+
+@<Procedures@>=
+def ImgMerge($addr, $val):
+  register $idx, $o, $a, $cur, $laddr;
+  goto Mappend if $img_count is zero;
+  $idx = $img_count - 1;             # the only tetra a flush ever re-touches is the
+  $o = $idx << 3;                    # one just appended: a partial tetra committed at
+  $a = $ImgAddr + $o;                # a mid-tetra label definition, then continued.
+  $laddr = [$a].o;                   # So check just the last entry --- O(1), not a
+  $cur = $laddr cmp $addr;           # full scan (which would make assembly O(n^2)).
+  goto Mappend if $cur is nonzero;
+  $a = $ImgData + $o;
+  $cur = [$a].o;
+  $cur = $cur | $val;
+  [$a].o = $cur;
+  return;
+Mappend:
+  call ImgAppend($addr, $val);
+  return;
+end
+
+@ |ImgEmit| walks the image and writes the canonical |ADDR: TETRA| dump, once
+assembly is complete. (|mmixal.w| \S693, the |.mmo| output, here as the resolved
+dump.)
+
+@<Procedures@>=
+def ImgEmit():
+  register $j, $o, $a, $addr, $val, $t;
+  $j = 0;
+Eloop:
+  $t = $j cmp $img_count;
+  goto Edone if $t is nonneg;
+  $o = $j << 3;
+  $a = $ImgAddr + $o;
+  $addr = [$a].o;
+  $a = $ImgData + $o;
+  $val = [$a].o;
+  call EmitTetra($addr, $val);
+  $j = $j + 1;
+  goto Eloop;
+Edone:
+  return;
+end
+
+@* Binary loadable output. Where |mmixal| (\S693) emits an |.mmo| container for
+its loader, this program --- when the |--nnixmo| command-line flag is present ---
+emits an |NNIXMO01| image, the loadable that the NNIX kernel's
+|ExecStageNnixmoByPath| consumes (|src/reimpl/modules/11-exec.plw|). This folds in
+the host-side |mmo2exec| conversion that used to post-process |mmixal|'s output:
+the assembler now produces the real loadable directly. Without the flag the
+|ADDR: TETRA| dump (|ImgEmit|) is emitted instead, so the differential harness
+keeps its address-for-address oracle while the |NNIXMO01| path is checked by
+execution-equivalence under the simulator.
+
+The container is an 80-byte header, a sparse |GREG| list, then the low-memory page
+payloads (only pages with the sign bit clear are packed --- the kernel maps them as
+user code/data):
+$$\vbox{\halign{\.{octa }#\hfil&\quad#\hfil\cr
+0& |NNIXMO_MAGIC| (\."NNIXMO01")\cr
+1& entry vaddr (the |Main| symbol)\cr
+2& page\_count (1..3)\cr
+3,4& page0 (base, file offset)\cr
+5,6& page1 (base, file offset)\cr
+7,8& page2 (base, file offset)\cr
+9& greg\_count\cr}}$$
+|greg_count| pairs of |(reg, value)| octas follow the header; each page payload is
+exactly |NNIXMO_PAGE_SIZE| bytes and begins at the file offset recorded in its
+header slot.
+
+@<Constants@>=
+const NNIXMO_MAGIC         = #4E4E49584D4F3031;
+const NNIXMO_PAGE_SIZE     = 8192;
+const NNIXMO_HEADER_SIZE   = 80;
+const NNIXMO_MAX_PAGES     = 3;
+const NNIXMO_PAGEBUF_BYTES = 24576;        # NNIXMO_MAX_PAGES * NNIXMO_PAGE_SIZE
+
+@ The page-base array is octabyte-addressed, so it joins the alignment-sensitive
+buffers at the data-segment opener; the page-payload assembly area is byte-addressed
+and the scalars/strings have no alignment constraint, so they scatter here.
+
+@<NNIXMO output storage@>=
+greg $PageBase[NNIXMO_MAX_PAGES];          # base vaddr of each collected low page
+
+@ @<Data segment@>=
+greg $page_count  = 0;
+greg $nnixmo_mode = 0;
+greg $PageBuf = 0;       # byte-addressed page-payload assembly area (Alloc'd)
+byte StrMain        ":Main", 0;            # root-scoped: the entry symbol is global
+byte StrNnixmoFlag  "--nnixmo", 0;
+byte StrErrNoMain   "plmmix-asm: no Main entry symbol", 10, 0;
+byte StrErrLowPage  "plmmix-asm: NNIXMO image needs 1..3 low-memory pages", 10, 0;
+
+@ |OutOcta| appends one big-endian octabyte to the output buffer through
+|PutChar| --- the binary counterpart of |EmitTetra|'s textual dump line.
+
+@<Procedures@>=
+def OutOcta($v):
+  register $sh, $b;
+  $sh = 56;
+  while $sh is nonneg:
+    $b = $v >>u $sh;
+    $b = $b & #FF;
+    call PutChar($b);
+    $sh = $sh - 8;
+  end
+  return;
+end
+
+@ |NnixmoEmit| builds the |NNIXMO01| image into |OutputBuf|. It resolves the entry
+from the |Main| symbol, distributes the assembled low-memory tetras of the memory
+image into up to |NNIXMO_MAX_PAGES| page buffers, and serializes header, |GREG|
+list, and page payloads. The |GREG| list mirrors the allocator: registers
+|$greg..254| are the ones handed out (|$255| is reserved for |mmixal|'s postamble),
+so |greg_count = 255 - $greg| and the pairs run in ascending register order.
+
+@<Procedures@>=
+def NnixmoEmit():
+  register $tt, $pp, $entry, $lk, $t, $j, $o, $addr, $val;
+  register $pb, $slot, $k, $base, $off, $gcount, $reg, $gv, $tmp, $pbi, $lim;
+  # entry = value of the (root-scoped) Main symbol
+  $tt = call SymTrieSearch(&StrMain);
+  $pp = call NodeSym($tt);
+  if $pp is zero:
+    call ErrHalt(&StrErrNoMain);
+  end
+  $lk = call SymLink($pp);
+  $t = $lk cmp SYM_DEFINED;
+  if $t is nonzero:
+    call ErrHalt(&StrErrNoMain);
+  end
+  $entry = call SymEquiv($pp);
+  # clear the page-payload assembly area (loop bound in a register: it exceeds the
+  # SmallImm range a comparison against a literal would allow)
+  $lim = NNIXMO_PAGEBUF_BYTES;
+  $j = 0;
+  while $j < $lim:
+    $addr = $PageBuf + $j;
+    [$addr].o = 0;
+    $j = $j + 8;
+  end
+  $page_count = 0;
+  # distribute the image's low-memory tetras into page buffers
+  $j = 0;
+  while $j < $img_count:
+    $o = $j << 3;
+    $addr = $ImgAddr + $o;
+    $base = [$addr].o;                     # this tetra's vaddr
+    $addr = $ImgData + $o;
+    $val = [$addr].o;                      # this tetra's value
+    if $base is nonneg:                    # sign bit clear: a low-memory (user) page
+      $pb = $base >>u 13;                  # page base: clear the low NNIXMO_PAGE_SIZE bits
+      $pb = $pb <<u 13;
+      $slot = NNIXMO_MAX_PAGES;            # NNIXMO_MAX_PAGES == "not found yet"
+      $k = 0;
+      while $k < $page_count:
+        $o = $k << 3;
+        $addr = $PageBase + $o;
+        $tmp = [$addr].o;
+        $t = $tmp cmp $pb;
+        if $t is zero:
+          $slot = $k;
+        end
+        $k = $k + 1;
+      end
+      $t = $slot cmp NNIXMO_MAX_PAGES;
+      if $t is zero:                       # a page base not seen before
+        $t = $page_count cmp NNIXMO_MAX_PAGES;
+        if $t is nonneg:
+          call ErrHalt(&StrErrLowPage);
+        end
+        $slot = $page_count;
+        $o = $slot << 3;
+        $addr = $PageBase + $o;
+        [$addr].o = $pb;
+        $page_count = $page_count + 1;
+      end
+      $pbi = $slot << 13;                  # slot * NNIXMO_PAGE_SIZE
+      $o = $base - $pb;                    # byte offset within the page
+      $pbi = $pbi + $o;
+      $addr = $PageBuf + $pbi;             # store the tetra big-endian
+      $tmp = $val >>u 24;
+      $tmp = $tmp & #FF;
+      [$addr].bu = $tmp;
+      $addr = $addr + 1;
+      $tmp = $val >>u 16;
+      $tmp = $tmp & #FF;
+      [$addr].bu = $tmp;
+      $addr = $addr + 1;
+      $tmp = $val >>u 8;
+      $tmp = $tmp & #FF;
+      [$addr].bu = $tmp;
+      $addr = $addr + 1;
+      $tmp = $val & #FF;
+      [$addr].bu = $tmp;
+    end
+    $j = $j + 1;
+  end
+  if $page_count is zero:
+    call ErrHalt(&StrErrLowPage);
+  end
+  # greg_count = number of allocated globals ($greg..254)
+  $gcount = 255;
+  $gcount = $gcount - $greg;
+  $off = $gcount << 4;                     # greg list is greg_count * 16 bytes
+  $off = $off + NNIXMO_HEADER_SIZE;        # file offset of page0 payload
+  # header
+  $tmp = NNIXMO_MAGIC;
+  call OutOcta($tmp);
+  call OutOcta($entry);
+  $tmp = $page_count;
+  call OutOcta($tmp);
+  $k = 0;
+  while $k < NNIXMO_MAX_PAGES:
+    $t = $k cmp $page_count;
+    if $t is neg:                          # a real page: base + file offset
+      $o = $k << 3;
+      $addr = $PageBase + $o;
+      $base = [$addr].o;
+      call OutOcta($base);
+      $tmp = $k << 13;                     # k * NNIXMO_PAGE_SIZE
+      $tmp = $tmp + $off;
+      call OutOcta($tmp);
+    else:                                  # empty slot
+      call OutOcta(0);
+      call OutOcta(0);
+    end
+    $k = $k + 1;
+  end
+  $tmp = $gcount;
+  call OutOcta($tmp);
+  # sparse GREG list, ascending register number
+  $reg = $greg;
+  while $reg < 255:
+    $tmp = $reg;
+    call OutOcta($tmp);
+    $o = $reg << 3;
+    $addr = $greg_val + $o;
+    $gv = [$addr].o;
+    call OutOcta($gv);
+    $reg = $reg + 1;
+  end
+  # page payloads, NNIXMO_PAGE_SIZE bytes each
+  $lim = NNIXMO_PAGE_SIZE;
+  $k = 0;
+  while $k < $page_count:
+    $pbi = $k << 13;
+    $j = 0;
+    while $j < $lim:
+      $addr = $PageBuf + $pbi;
+      $addr = $addr + $j;
+      $tmp = [$addr].bu;
+      call PutChar($tmp);
+      $j = $j + 1;
+    end
+    $k = $k + 1;
+  end
+  return;
+end
+
+@* Basic data types. Buffer sizes and the fixed storage. (|mmixal.w| \S944;
+sizes follow the |plmmix-tangle| convention.) |mmixal| defines its |octa|,
+|tetra|, and trie/symbol structs here; PL/MMIX has native 64-bit registers and
+byte-addressed memory, so the ``data types'' are just buffer extents.
+
+@<Constants@>=
+const SOURCE_MAX = 2097152;   # 2 MB max input
+const OUT_MAX    = 4194304;   # 4 MB output dump buffer
+
+@ Storage. |$i|, |$loc|, |$src_len|, and |$out_end| are the global scan/emit
+state shared by the assembler procedures (mirrors the tangler's global-counter
+style); the buffers hold the whole input and the whole output dump. The buffer
+*pointers* are declared at the data-segment opener above; their backing memory
+is carved from the heap arena at startup (below). Further globals are
+scatter-appended beside their first use.
+
+@* The heap allocator. The big working buffers (|SourceBuf|, |OutputBuf|,
+|ImgAddr|, |ImgData|, |TriePool|, |SymPool|, |PageBuf|) are no longer reserved
+as inline |greg $Buf[N]| arrays --- together \~14 MB --- but carved once from a
+single arena. Nothing is ever freed (the assembler runs to completion and
+exits), so a bump allocator suffices: |Alloc(n)| returns the current break and
+advances it by |n| rounded up to an octabyte.
+
+The one host/NNIX divergence is |HeapInit|, which sets the arena base. Under
+the bare |mmix.exe| host there is no kernel and so no |SYS_SBRK|: |HeapInit|
+points |$heap_next| at a fixed |greg| arena baked into the data segment (the
+segment is large, but |mmix.exe| does not care, and the differential oracle is
+unaffected --- the emitted dump depends only on the assembler's logic, not on
+where its buffers live). Under NNIX, |HeapInit| |sbrk|s the arena from the
+kernel, which lazily backs the pages (zero-fill-on-demand), so the loadable
+image stays page-sized and only the touched pages cost real frames.
+
+These two forms live in |@<Heap arena storage@>| / the |HeapInit| procedure,
+supplied by exactly one of |asm-heap-host.plw| / |asm-heap-nnix.plw|, which the
+build concatenates onto this source: the differential host build picks host,
+the NNIX image build picks NNIX. (PL/MMIX has no conditional compilation, hence the two tiny
+files and the build-time choice.) |HEAP_ARENA_BYTES| must cover the sum of the
+buffers below with slack.
+
+@<Constants@>=
+const HEAP_ARENA_BYTES = 15728640;   # 15 MB; the buffers below sum to ~14 MB
+
+@ |Alloc| --- bump |$heap_next| by |$n| rounded up to an octabyte, returning the
+old break. No bounds check: |HEAP_ARENA_BYTES| is sized to the fixed buffer set
+and nothing else allocates.
+
+@<Procedures@>=
+def Alloc($n) -> $p:
+  register $r;
+  $r = $n + 7;
+  $r = $r andn 7;
+  $p = $heap_next;
+  $heap_next = $heap_next + $r;
+  return $p;
+end
+
+@ Claim the arena and carve every big buffer from it, once, before any buffer
+is touched (|ReadAll| fills |SourceBuf|, |SymInit| seeds the pools). The order
+is immaterial; the sizes mirror the retired |greg $Buf[N]| extents exactly.
+
+@<Allocate the big buffers@>=
+call HeapInit();
+$SourceBuf = call Alloc(SOURCE_MAX);
+$OutputBuf = call Alloc(OUT_MAX);
+$ImgAddr   = call Alloc(IMG_CAP_BYTES);
+$ImgData   = call Alloc(IMG_CAP_BYTES);
+$TriePool  = call Alloc(TRIE_POOL_BYTES);
+$SymPool   = call Alloc(SYM_POOL_BYTES);
+$PageBuf   = call Alloc(NNIXMO_PAGEBUF_BYTES);
+
+@* Basic input and output. One |FREAD| fills |SourceBuf|; (|mmixal.w| \S1026.)
+the trap returns (bytes_read - requested) in |$out|, so the actual length is
+|SOURCE_MAX| plus that non-positive return. Mirrors |plmmix-tangle|'s |ReadAll|.
+Where |mmixal| reads and preprocesses one line at a time into |buffer| (with
+|@<Check for a line directive@>|), we slurp the whole file and scan it in place.
+
+@<Procedures@>=
+def ReadAll():
+  register $tmp;
+  $tmp = $FReadArgs;
+  [$tmp].o     = $SourceBuf;
+  [$tmp + 8].o = SOURCE_MAX;
+  $out = $tmp;
+  trap 0, FREAD, STDIN;
+  $src_len = $out + SOURCE_MAX;
+  goto Ok if $src_len is nonneg;
+  trap 0, HALT, 1;
+Ok:
+  return;
+end
+
+@ Errors are fatal: write a diagnostic to standard error through |FPUTS| and
+exit with status~1 (|mmixal|'s |err| / |derr|, simplified -- no listing, no
+recovery). |$msg| points at a NUL-terminated string.
+
+@<Procedures@>=
+def ErrHalt($msg):
+  $out = $msg;
+  trap 0, FPUTS, STDERR;
+  trap 0, HALT, 1;
+  return;
+end
+
+@ @<Data segment@>=
+byte StrErrUndef "plmmix-asm: undefined symbol", 10, 0;
+byte StrErrTrieMem "plmmix-asm: out of trie memory", 10, 0;
+byte StrErrSymMem "plmmix-asm: out of symbol memory", 10, 0;
+byte StrErrPrefix "plmmix-asm: not a valid prefix", 10, 0;
+
+@* The symbol table. Symbols are stored and retrieved by means of a {\it
+ternary search trie}, following Bentley and Sedgewick. (|mmixal.w| \S1430.)
+Each trie node stores a character and has |left| / |mid| / |right| branches to
+subtries for the cases where a sought character is less than, equal to, or
+greater than the node's; a |sym| branch points to a symbol-table node when a
+symbol ends at this node. |trie_search| (below) descends |mid| for each
+character of a name, inserting nodes as needed.
+
+The one place |mmixal| reaches for the heap --- |new_trie_node| /
+|new_sym_node| call |calloc| in 1000-node chunks --- is the only divergence
+here, and a narrow one: this tool is built host-first under |mmix.exe|, a bare
+simulator with no kernel and so no |SYS_SBRK| (and none of the bootstrap tools
+allocate), so the node allocators bump-claim from two fixed pools, |$TriePool|
+and |$SymPool|. The algorithm ports unchanged; at slice~7, running inside NNIX,
+|NewSymNode| / |NewTrieNode| can switch to the real first-fit |malloc|. Pool
+offsets serve as the node ``pointers'' ($0$~is the null pointer, so offset~$0$
+is reserved and allocation starts at one node in); the |link| codes |DEFINED| /
+|REGISTER| / |PREDEFINED| (1, 2, 3) never collide with a real |$SymPool| offset,
+which is at least one node ($24$~bytes) in.
+
+PL/MMIX has no |struct|, so each node is a fixed-stride record accessed through
+small field procedures (|NodeMid|, |SymLink|, \dots), which read like
+|tt->mid| / |pp->link| at the cost of the offset arithmetic being spelled out
+once per field. (The opcode names stay in their own packed-octabyte table ---
+|mmixal| keeps them in this same trie under an |op_root| with a |\^{}| prefix;
+we look them up separately, an accepted slice-4 structure, so |op_root| is
+omitted and the trie holds only user and predefined symbols.)
+
+@<Constants@>=
+const TRIE_NODE_BYTES = 40;        # ch, left, mid, right, sym (5 octa)
+const SYM_NODE_BYTES  = 24;        # serial, link, equiv (3 octa)
+const TRIE_POOL_BYTES = 2621440;   # 65536 nodes * 40
+const SYM_POOL_BYTES  = 1572864;   # 65536 nodes * 24
+const SYM_DEFINED     = 1;         # link code: octabyte equivalent
+const SYM_REGISTER    = 2;         # link code: register-number equivalent
+const SYM_PREDEFINED  = 3;         # link code: not-yet-used predefined value
+const FIX_O           = 0;         # fixup serial: octabyte
+const FIX_YZ          = 1;         # fixup serial: relative YZ
+const FIX_XYZ         = 2;         # fixup serial: relative XYZ (JMP)
+
+@ The two node pools are octabyte-addressed, so they join the I/O buffers at the
+alignment-sensitive data-segment opener through |@<Symbol table storage@>|.
+
+@<Symbol table storage@>=
+greg $TriePool = 0;
+greg $SymPool = 0;
+
+@ Allocation and trie state are |greg| scalars: |$trie_next| / |$sym_next| are
+the bump cursors (started one node in, so offset~0 is null), |$sym_avail| the
+stack of recycled fixup nodes, |$serial_number| the running symbol serial,
+|$trie_root| the trie root, |$cur_prefix| the subtrie for unqualified symbols
+(equal to |$trie_root| until |PREFIX| support), and |$terminator| the address
+where the last |trie_search| stopped.
+
+@<Data segment@>=
+greg $trie_next = 0;
+greg $sym_next = 0;
+greg $sym_avail = 0;
+greg $serial_number = 0;
+greg $trie_root = 0;
+greg $cur_prefix = 0;
+greg $terminator = 0;
+
+@ The trie-node fields, accessed by pool offset. |mmixal|'s |tt->ch|,
+|tt->left|, |tt->mid|, |tt->right|, |tt->sym| become these five reader/writer
+pairs over |$TriePool| (offsets 0, 8, 16, 24, 32).
+
+@<Procedures@>=
+def NodeCh($n) -> $v:
+  register $a; $a = $TriePool + $n; $v = [$a].o; return $v;
+end
+@ @<Procedures@>=
+def SetNodeCh($n, $v):
+  register $a; $a = $TriePool + $n; [$a].o = $v; return;
+end
+@ @<Procedures@>=
+def NodeLeft($n) -> $v:
+  register $a; $a = $TriePool + $n; $v = [$a + 8].o; return $v;
+end
+@ @<Procedures@>=
+def SetNodeLeft($n, $v):
+  register $a; $a = $TriePool + $n; [$a + 8].o = $v; return;
+end
+@ @<Procedures@>=
+def NodeMid($n) -> $v:
+  register $a; $a = $TriePool + $n; $v = [$a + 16].o; return $v;
+end
+@ @<Procedures@>=
+def SetNodeMid($n, $v):
+  register $a; $a = $TriePool + $n; [$a + 16].o = $v; return;
+end
+@ @<Procedures@>=
+def NodeRight($n) -> $v:
+  register $a; $a = $TriePool + $n; $v = [$a + 24].o; return $v;
+end
+@ @<Procedures@>=
+def SetNodeRight($n, $v):
+  register $a; $a = $TriePool + $n; [$a + 24].o = $v; return;
+end
+@ @<Procedures@>=
+def NodeSym($n) -> $v:
+  register $a; $a = $TriePool + $n; $v = [$a + 32].o; return $v;
+end
+@ @<Procedures@>=
+def SetNodeSym($n, $v):
+  register $a; $a = $TriePool + $n; [$a + 32].o = $v; return;
+end
+
+@ The symbol-table-node fields: |pp->serial|, |pp->link|, |pp->equiv| over
+|$SymPool| (offsets 0, 8, 16).
+
+@<Procedures@>=
+def SymSerial($n) -> $v:
+  register $a; $a = $SymPool + $n; $v = [$a].o; return $v;
+end
+@ @<Procedures@>=
+def SetSymSerial($n, $v):
+  register $a; $a = $SymPool + $n; [$a].o = $v; return;
+end
+@ @<Procedures@>=
+def SymLink($n) -> $v:
+  register $a; $a = $SymPool + $n; $v = [$a + 8].o; return $v;
+end
+@ @<Procedures@>=
+def SetSymLink($n, $v):
+  register $a; $a = $SymPool + $n; [$a + 8].o = $v; return;
+end
+@ @<Procedures@>=
+def SymEquiv($n) -> $v:
+  register $a; $a = $SymPool + $n; $v = [$a + 16].o; return $v;
+end
+@ @<Procedures@>=
+def SetSymEquiv($n, $v):
+  register $a; $a = $SymPool + $n; [$a + 16].o = $v; return;
+end
+
+@ |NewTrieNode| bump-claims a zeroed node from |$TriePool|. (|mmixal.w| \S1452;
+the |calloc| chunk-allocation becomes a pool-overflow check.)
+
+@<Procedures@>=
+def NewTrieNode() -> $t:
+  register $a, $c;
+  $t = $trie_next;
+  $c = $t cmp TRIE_POOL_BYTES;
+  goto Noom if $c is nonneg;
+  $a = $t + TRIE_NODE_BYTES;
+  $trie_next = $a;
+  $a = $TriePool + $t;
+  [$a].o = 0;
+  [$a + 8].o = 0;
+  [$a + 16].o = 0;
+  [$a + 24].o = 0;
+  [$a + 32].o = 0;
+  return $t;
+Noom:
+  call ErrHalt(&StrErrTrieMem);
+  return $t;
+end
+
+@ |NewSymNode| returns a zeroed symbol-table node, reusing a recycled fixup node
+if one is available, else bump-claiming. (|mmixal.w| \S1561.) When |$serialize|
+is set the node receives the next unique serial number.
+
+@<Procedures@>=
+def NewSymNode($serialize) -> $p:
+  register $a, $c;
+  $p = $sym_avail;
+  goto Nreuse if $p is nonzero;
+  $p = $sym_next;
+  $c = $p cmp SYM_POOL_BYTES;
+  goto Noom if $c is nonneg;
+  $a = $p + SYM_NODE_BYTES;
+  $sym_next = $a;
+  goto Ninit;
+Nreuse:
+  $a = $SymPool + $p;            # pop the recycled node: sym_avail = p->link
+  $sym_avail = [$a + 8].o;
+Ninit:
+  $a = $SymPool + $p;
+  [$a].o = 0;
+  [$a + 8].o = 0;
+  [$a + 16].o = 0;
+  goto Nserial if $serialize is nonzero;
+  return $p;
+Nserial:
+  $serial_number = $serial_number + 1;
+  $a = $SymPool + $p;
+  [$a].o = $serial_number;
+  return $p;
+Noom:
+  call ErrHalt(&StrErrSymMem);
+  return $p;
+end
+
+@ |TrieSearch| finds the string at address |$s| in the middle subtrie of node
+|$t|, inserting new nodes as needed, and returns the node where the name ends.
+(|mmixal.w| \S1475, ported line-for-line.) The string ends at the first
+non-letter, non-digit byte (|IsIdent| false); that byte's address is left in
+|$terminator|. At each level it descends |mid|, then binary-searches the |left|
+/ |right| siblings for the node whose |ch| equals the current byte, creating it
+when absent.
+
+@<Procedures@>=
+def TrieSearch($t, $s) -> $tt:
+  register $p, $c, $m, $tch, $cmp, $nn, $ii;
+  $tt = $t;
+  $p = $s;
+Sloop:
+  $c = [$p].bu;
+  $ii = call IsIdent($c);
+  goto Sterm if $ii is zero;
+  $m = call NodeMid($tt);
+  goto Snomid if $m is zero;
+  $tt = $m;
+Sbst:
+  $tch = call NodeCh($tt);
+  $cmp = $c cmp $tch;
+  goto Sadvance if $cmp is zero;       # *p == tt->ch
+  goto Sless if $cmp is neg;
+  $nn = call NodeRight($tt);            # *p > tt->ch: go right
+  goto Sgoright if $nn is nonzero;
+  $nn = call NewTrieNode();
+  call SetNodeRight($tt, $nn);
+  $tt = $nn;
+  goto Sstore;
+Sgoright:
+  $tt = $nn;
+  goto Sbst;
+Sless:
+  $nn = call NodeLeft($tt);             # *p < tt->ch: go left
+  goto Sgoleft if $nn is nonzero;
+  $nn = call NewTrieNode();
+  call SetNodeLeft($tt, $nn);
+  $tt = $nn;
+  goto Sstore;
+Sgoleft:
+  $tt = $nn;
+  goto Sbst;
+Sadvance:
+  $p = $p + 1;
+  goto Sloop;
+Snomid:
+  $nn = call NewTrieNode();
+  call SetNodeMid($tt, $nn);
+  $tt = $nn;
+Sstore:
+  call SetNodeCh($tt, $c);
+  $p = $p + 1;
+  goto Sloop;
+Sterm:
+  $terminator = $p;
+  return $tt;
+end
+
+@ |NewFixup| pushes a fixup node onto the chain of the undefined symbol |$pp|:
+the operand at location |$loc| is a forward reference of kind |$type| (|FIX_O|
+octabyte, |FIX_YZ| / |FIX_XYZ| relative). When |$pp| is later defined,
+|@<Fix prior references to this label@>| walks the chain and patches the image.
+(|mmixal.w| \S2876, \S2973, \S3069 --- the |qq=new_sym_node(false); qq->link=
+pp->link; pp->link=qq| idiom.)
+
+@<Procedures@>=
+def NewFixup($pp, $type, $loc):
+  register $qq, $lk;
+  $qq = call NewSymNode(0);
+  $lk = call SymLink($pp);
+  call SetSymLink($qq, $lk);          # qq->link = pp->link
+  call SetSymLink($pp, $qq);          # pp->link = qq
+  call SetSymSerial($qq, $type);
+  call SetSymEquiv($qq, $loc);
+  return;
+end
+
+@ The special register names |rA|, |rB|, \dots, |rZZ| are predefined symbols
+whose value is the register's number 0--31. (|mmixal.w| \S1979.) |SeedSpecialRegs|
+enters them once, before assembly, by walking a length-prefixed name pool; the
+pool is in |mmixal|'s |special_name| order, so the index is the value.
+
+@ @<Data segment@>=
+byte SpecRegNames 2,"rB", 2,"rD", 2,"rE", 2,"rH", 2,"rJ", 2,"rM", 2,"rR", 3,"rBB",
+         2,"rC", 2,"rN", 2,"rO", 2,"rS", 2,"rI", 2,"rT", 3,"rTT", 2,"rK",
+         2,"rQ", 2,"rU", 2,"rV", 2,"rG", 2,"rL", 2,"rA", 2,"rF", 2,"rP",
+         2,"rW", 2,"rX", 2,"rY", 2,"rZ", 3,"rWW", 3,"rXX", 3,"rYY", 3,"rZZ", 0;
+
+@ The names sit in a length-prefixed pool; |TrieSearch| reads each name to the
+following length byte (a small value, never a letter or digit, so it terminates
+the scan), and a trailing |0| terminates the last name. Each special register is
+entered under |$trie_root| with link |PREDEFINED| and equivalent its number.
+(|mmixal.w| \S1979.)
+
+@<Procedures@>=
+def SeedSpecialRegs():
+  register $p, $j, $len, $tt, $pp;
+  $p = &SpecRegNames;
+  $j = 0;
+Loop:
+  $len = $j cmp 32;
+  goto Done if $len is nonneg;
+  $len = [$p].bu;            # length prefix: skip it to reach the name
+  $p = $p + 1;
+  $tt = call TrieSearch($trie_root, $p);
+  $pp = call NewSymNode(0);
+  call SetNodeSym($tt, $pp);
+  call SetSymLink($pp, SYM_PREDEFINED);
+  call SetSymEquiv($pp, $j);
+  $p = $p + $len;
+  $j = $j + 1;
+  goto Loop;
+Done:
+  return;
+end
+
+@ The other predefined symbols. (|mmixal.w| \S2092.) The segment bases
+(|Data_Segment| etc.), rounding modes, arithmetic-status bits, trap handler
+codes, and the |Halt| / |Fopen| / \dots\ I/O trap operation numbers. Like the
+special registers, they are pure constants seeded once before assembly; the
+name pool is length-prefixed and parallels |PredefVals|.
+
+@ @<Data segment@>=
+byte PredefNames 13,"ROUND_CURRENT", 9,"ROUND_OFF", 8,"ROUND_UP", 10,"ROUND_DOWN", 10,"ROUND_NEAR",
+         3,"Inf", 12,"Data_Segment", 12,"Pool_Segment", 13,"Stack_Segment", 5,"D_BIT",
+         5,"V_BIT", 5,"W_BIT", 5,"I_BIT", 5,"O_BIT", 5,"U_BIT",
+         5,"Z_BIT", 5,"X_BIT", 9,"D_Handler", 9,"V_Handler", 9,"W_Handler",
+         9,"I_Handler", 9,"O_Handler", 9,"U_Handler", 9,"Z_Handler", 9,"X_Handler",
+         5,"StdIn", 6,"StdOut", 6,"StdErr", 8,"TextRead", 9,"TextWrite",
+         10,"BinaryRead", 11,"BinaryWrite", 15,"BinaryReadWrite", 4,"Halt", 5,"Fopen",
+         6,"Fclose", 5,"Fread", 5,"Fgets", 6,"Fgetws", 6,"Fwrite",
+         5,"Fputs", 6,"Fputws", 5,"Fseek", 5,"Ftell", 0;
+
+@ @<Data segment@>=
+octa PredefVals #0000000000000000, #0000000000000001, #0000000000000002, #0000000000000003, #0000000000000004, #7ff0000000000000,
+         #2000000000000000, #4000000000000000, #6000000000000000, #0000000000000080, #0000000000000040, #0000000000000020,
+         #0000000000000010, #0000000000000008, #0000000000000004, #0000000000000002, #0000000000000001, #0000000000000010,
+         #0000000000000020, #0000000000000030, #0000000000000040, #0000000000000050, #0000000000000060, #0000000000000070,
+         #0000000000000080, #0000000000000000, #0000000000000001, #0000000000000002, #0000000000000000, #0000000000000001,
+         #0000000000000002, #0000000000000003, #0000000000000004, #0000000000000000, #0000000000000001, #0000000000000002,
+         #0000000000000003, #0000000000000004, #0000000000000005, #0000000000000006, #0000000000000007, #0000000000000008,
+         #0000000000000009, #000000000000000a;
+
+@ @<Procedures@>=
+def SeedPredefs():
+  register $p, $j, $len, $a, $o, $v, $tt, $pp;
+  $p = &PredefNames;
+  $j = 0;
+Loop:
+  $len = $j cmp 44;
+  goto Done if $len is nonneg;
+  $len = [$p].bu;            # length prefix: skip it to reach the name
+  $p = $p + 1;
+  $o = $j << 3;
+  $a = &PredefVals + $o;
+  $v = [$a].o;
+  $tt = call TrieSearch($trie_root, $p);
+  $pp = call NewSymNode(0);
+  call SetNodeSym($tt, $pp);
+  call SetSymLink($pp, SYM_PREDEFINED);
+  call SetSymEquiv($pp, $v);
+  $p = $p + $len;
+  $j = $j + 1;
+  goto Loop;
+Done:
+  return;
+end
+
+@ |SymInit| sets up the trie before assembly: it reserves offset~0 of each pool
+as the null pointer (allocation bumps start one node in), creates the root node
+--- which is also |$cur_prefix|, the subtrie for unqualified symbols, until
+|PREFIX| support --- and seeds the predefined symbols. (|mmixal.w| \S1589.)
+
+@<Procedures@>=
+def SymInit():
+  register $d, $o, $a, $fh, $fs, $bh, $bs;
+  $trie_next = TRIE_NODE_BYTES;     # offset 0 reserved as the null pointer
+  $sym_next = SYM_NODE_BYTES;
+  $sym_avail = 0;
+  $serial_number = 0;
+  $trie_root = call NewTrieNode();
+  $cur_prefix = $trie_root;
+  call SeedSpecialRegs();
+  call SeedPredefs();
+  @<Allocate and wire the local-label nodes@>
+  return;
+end
+
+@ For each digit, a forward masquerade node pointing at an (initially undefined)
+forward symbol node, and a backward one pointing at a symbol node defined to be
+zero. (|mmixal.w| \S2409.)
+
+@<Allocate and wire the local-label nodes@>=
+  $d = 0;
+LIloop:
+  $a = $d cmp 10;
+  goto LIdone if $a is nonneg;
+  $o = $d << 3;
+  $fh = call NewTrieNode();          # forward: undefined, holds a fixup chain
+  $fs = call NewSymNode(0);
+  call SetNodeSym($fh, $fs);
+  $a = $FwdLocalHost + $o;
+  [$a].o = $fh;
+  $a = $FwdLocal + $o;
+  [$a].o = $fs;
+  $bh = call NewTrieNode();          # backward: defined, initially zero
+  $bs = call NewSymNode(0);
+  call SetNodeSym($bh, $bs);
+  call SetSymLink($bs, SYM_DEFINED);
+  call SetSymEquiv($bs, 0);
+  $a = $BwdLocalHost + $o;
+  [$a].o = $bh;
+  $a = $BwdLocal + $o;
+  [$a].o = $bs;
+  $d = $d + 1;
+  goto LIloop;
+LIdone:
+
+@ |SymTrieSearch| is the search both the operand scanner (|@<Scan a symbol@>|)
+and the label definer (|@<Find the symbol table node@>|) share: a name beginning
+with |:| is absolute, searched from |$trie_root|; otherwise it is searched in
+the current prefix subtrie. (|mmixal.w| \S2378, \S2764.)
+
+@<Procedures@>=
+def SymTrieSearch($p) -> $tt:
+  register $c, $a2, $t;
+  $c = [$p].bu;
+  $t = $c cmp #3A;                  # ':' : an absolute name from the root
+  goto Sabs if $t is zero;
+  $tt = call TrieSearch($cur_prefix, $p);
+  return $tt;
+Sabs:
+  $a2 = $p + 1;
+  $tt = call TrieSearch($trie_root, $a2);
+  return $tt;
+end
+
+@ Local labels. (|mmixal.w| \S2390.) A label whose first character is a digit is
+a local label |dH|, which may be defined any number of times; |dF| in an operand
+means the nearest definition of |dH| that {\it follows\/}, |dB| the nearest that
+{\it precedes\/} (and |dB| with no preceding definition is~0). |mmixal| resolves
+these in its single pass with the {\it same\/} fixup mechanism as ordinary
+forward references, by giving each digit two permanently allocated symbol-table
+nodes that masquerade as trie nodes: |forward_local[d]| accumulates the
+not-yet-resolved |dF| references --- its |link| is a fixup chain, exactly like any
+undefined symbol's --- and |backward_local[d]| holds the most recent |dH| location
+for |dB| (always defined, initially~0). Defining |dH| fixes the forward chain and
+updates the backward node. (\S2400, \S2745.)
+
+The four arrays hold, per digit, the pool offsets of the masquerade trie nodes
+(|$FwdLocalHost| / |$BwdLocalHost|, whose |sym| field points at the local symbol
+node so that |@<Scan a symbol@>|'s |pp = tt->sym| works unchanged) and of the
+symbol nodes themselves (|$FwdLocal| / |$BwdLocal|). |$cur_local_def| is the
+current line's local digit, or 10 if the label is not local. |SymInit| allocates
+and wires the nodes.
+
+@<Local-label storage@>=
+greg $FwdLocalHost[80];     # 10 masquerade trie nodes for dF
+greg $BwdLocalHost[80];     # 10 masquerade trie nodes for dB
+greg $FwdLocal[80];         # 10 symbol nodes: forward (fixup chain) locals
+greg $BwdLocal[80];         # 10 symbol nodes: backward (defined) locals
+
+@ @<Data segment@>=
+greg $cur_local_def = 0;
+
+@* Expressions. The most intricate part of the assembly process is the
+evaluation of an operand field, which can contain a stack-driven mixture of
+unary and binary operators over symbols, constants, and the location counter
+|@|. (|mmixal.w| \S2279.) \MMIXAL\ expressions have a simple structure handled
+by two stacks: |OpStack| holds operators not yet performed, |ValStack| (here
+the parallel |ValEquiv| / |ValStatus| arrays) holds values not yet used. After
+an operand list is fully scanned, |OpStack| is empty and |ValStack| holds one
+value per comma-separated operand. We port |mmixal|'s operator-precedence
+scanner faithfully -- the full operator set, not just the subset the PL/MMIX
+compiler emits -- so the rarer operators slot in later without restructuring.
+
+The section first lays down the lexical helpers (|SkipWs|, |ParseNum|, |TokIs|),
+then the stack storage and the operator dispatcher |ScanOperands|.
+
+@ The operators, numbered as in |mmixal.w| \S2299 (the |stack_op| enum), and the
+four precedence levels (|prec|: |zero|, |weak|, |strong|, |unary|). A value's
+|status| is |pure|, a register number (|reg|), or |undefined| -- the last for a
+forward reference, not yet resolved.
+
+@<Constants@>=
+const OP_NEGATE     = 0;
+const OP_SERIALIZE  = 1;
+const OP_COMPLEMENT = 2;
+const OP_REGISTERIZE = 3;
+const OP_INNER_LP   = 4;
+const OP_PLUS       = 5;
+const OP_MINUS      = 6;
+const OP_TIMES      = 7;
+const OP_OVER       = 8;
+const OP_FRAC       = 9;
+const OP_MOD        = 10;
+const OP_SHL        = 11;
+const OP_SHR        = 12;
+const OP_AND        = 13;
+const OP_OR         = 14;
+const OP_XOR        = 15;
+const OP_OUTER_LP   = 16;
+const OP_OUTER_RP   = 17;
+const OP_INNER_RP   = 18;
+const STAT_PURE     = 0;
+const STAT_REG      = 1;
+const STAT_UNDEF    = 2;
+const VAL_STACK_BYTES = 2048;   # VAL_MAX (256) * 8
+
+@ The two stacks are addressed with octabyte loads and stores, so -- like the
+symbol arrays and I/O buffers -- they are declared at the data-segment opener
+(through |@<Expression stack storage@>|) rather than scattered here behind
+|byte| data, where they would fall off an 8-byte boundary. |ValEquiv| and
+|ValStatus| are the value stack split into parallel arrays (no struct type);
+|OpStack| holds operator codes. The stack pointers |val_ptr| / |op_ptr|, the
+newly scanned operator |rt_op|, and the |term_comma| flag (whether the operand
+terminator was a comma, so another operand follows) are |greg| scalars and need
+no alignment.
+
+@<Expression stack storage@>=
+greg $ValEquiv[VAL_STACK_BYTES];
+greg $ValStatus[VAL_STACK_BYTES];
+greg $ValLink[VAL_STACK_BYTES];
+greg $OpStack[VAL_STACK_BYTES];
+
+@ @<Data segment@>=
+greg $val_ptr = 0;
+greg $op_ptr = 0;
+greg $rt_op = 0;
+greg $term_comma = 0;
+greg $term_semi = 0;       # set when the operand field ended at a ';' separator
+
+@ The precedence of each |stack_op|, indexed by its code (|mmixal.w| \S2319):
+the four unary operators and |inner_lp| at the front, then the binary operators
+(|weak| for $+\,-\,|\,\^{}$, |strong| for $*\,/\,\%\,\ll\,\gg\,\&$), and the
+three closing/seed tokens at |zero|. A single |byte| table beside its only user.
+
+@<Data segment@>=
+byte Precedence 3,3,3,3,0, 1,1,2,2,2,2,2,2,2,1,1, 0,0,0;
+
+@ Slice~1 needs only numeric literals, so the lexical helpers come first:
+|SkipWs|, |ParseNum|, and the token comparator |TokIs|.
+
+@ |SkipWs| advances the global scan index |$i| past spaces and tabs (not
+newlines), bounded by |$src_len|.
+
+@<Procedures@>=
+def SkipWs():
+  register $c, $addr, $t;
+Loop:
+  $t = $i cmp $src_len;
+  goto Done if $t is nonneg;
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $t = $c cmp #20;
+  goto Adv if $t is zero;
+  $t = $c cmp #9;
+  goto Adv if $t is zero;
+  goto Done;
+Adv:
+  $i = $i + 1;
+  goto Loop;
+Done:
+  return;
+end
+
+@ |ParseNum| reads a numeric literal at |$i| and returns its value, advancing
+|$i| past it. A leading |#| selects hexadecimal (upper or lower case); otherwise
+the token is decimal. Parsing stops at the first non-digit. (|mmixal.w| handles
+these inside |@<Scan opening tokens@>|, \S2350; lifted out here as the slice-1
+operand.)
+
+@<Procedures@>=
+def ParseNum() -> $val:
+  register $c, $addr, $d, $t;
+  $val = 0;
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $t = $c cmp #23;          # '#'
+  goto Hex if $t is zero;
+Dec:
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $t = $c cmp #30;          # '0'
+  goto Done if $t is neg;
+  $t = $c cmp #39;          # '9'
+  goto Done if $t is pos;
+  $d = $c - #30;
+  $val = $val * 10;
+  $val = $val + $d;
+  $i = $i + 1;
+  goto Dec;
+Hex:
+  $i = $i + 1;              # skip '#'
+HexLoop:
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  # decimal digit?
+  $t = $c cmp #30;
+  goto HexNotDec if $t is neg;
+  $t = $c cmp #39;
+  goto HexNotDec if $t is pos;
+  $d = $c - #30;
+  goto HexAcc;
+HexNotDec:
+  # 'A'..'F'?
+  $t = $c cmp #41;
+  goto HexNotUp if $t is neg;
+  $t = $c cmp #46;
+  goto HexNotUp if $t is pos;
+  $d = $c - #41;
+  $d = $d + 10;
+  goto HexAcc;
+HexNotUp:
+  # 'a'..'f'?
+  $t = $c cmp #61;
+  goto Done if $t is neg;
+  $t = $c cmp #66;
+  goto Done if $t is pos;
+  $d = $c - #61;
+  $d = $d + 10;
+HexAcc:
+  $val = $val << 4;
+  $val = $val + $d;
+  $i = $i + 1;
+  goto HexLoop;
+Done:
+  return $val;
+end
+
+@ |TokIs| compares the token spanning |[$ts, $te)| in |SourceBuf| against a
+null-terminated literal of length |$litlen| at |$lit|; returns 1 on an exact
+match. (Stands in for |mmixal|'s |trie_search| over the directive names.)
+
+@<Procedures@>=
+def TokIs($ts, $te, $lit, $litlen) -> $eq:
+  register $tlen, $j, $a, $b, $ca, $cb, $t;
+  $tlen = $te - $ts;
+  $t = $tlen cmp $litlen;
+  goto No if $t is nonzero;
+  $j = 0;
+Loop:
+  $t = $j cmp $litlen;
+  goto Yes if $t is nonneg;
+  $a = $SourceBuf + $ts;
+  $a = $a + $j;
+  $ca = [$a].bu;
+  $b = $lit + $j;
+  $cb = [$b].bu;
+  $t = $ca cmp $cb;
+  goto No if $t is nonzero;
+  $j = $j + 1;
+  goto Loop;
+Yes:
+  $eq = 1;
+  return $eq;
+No:
+  $eq = 0;
+  return $eq;
+end
+
+@ The two stacks are manipulated through small accessor procedures, so the
+scanner reads like the |mmixal.w| chunks rather than a tangle of offset
+arithmetic. |OpPush| / |OpPop| / |OpTop| manage the operator stack; |ValPush|
+appends a |(equiv, status)| pair; |ValGet| / |ValStatGet| / |ValSet| /
+|ValStatSet| read and write the value stack by index; |PrecOf| reads the
+precedence table.
+
+@<Procedures@>=
+def OpPush($op):
+  register $a, $o;
+  $o = $op_ptr << 3;
+  $a = $OpStack + $o;
+  [$a].o = $op;
+  $op_ptr = $op_ptr + 1;
+  return;
+end
+
+@ @<Procedures@>=
+def OpPop() -> $op:
+  register $a, $o;
+  $op_ptr = $op_ptr - 1;
+  $o = $op_ptr << 3;
+  $a = $OpStack + $o;
+  $op = [$a].o;
+  return $op;
+end
+
+@ @<Procedures@>=
+def OpTop() -> $op:
+  register $a, $o, $p;
+  $p = $op_ptr - 1;
+  $o = $p << 3;
+  $a = $OpStack + $o;
+  $op = [$a].o;
+  return $op;
+end
+
+@ @<Procedures@>=
+def ValPush($equiv, $status):
+  call ValPushSym($equiv, $status, 0);   # a constant has no symbol-table link
+  return;
+end
+
+@ |ValPushSym| is the full push: it records the operand's trie node |$link| (the
+|top_val.link| of |mmixal.w| \S2384) alongside the value and status, so that
+|@<Define the label@>| can later find and fix any operand on this line that was
+an undefined forward reference to the just-defined symbol (|@<Fix references that
+might be in the val_stack@>|). Constants push a null link through |ValPush|.
+
+@<Procedures@>=
+def ValPushSym($equiv, $status, $link):
+  register $a, $o;
+  $o = $val_ptr << 3;
+  $a = $ValEquiv + $o;
+  [$a].o = $equiv;
+  $a = $ValStatus + $o;
+  [$a].o = $status;
+  $a = $ValLink + $o;
+  [$a].o = $link;
+  $val_ptr = $val_ptr + 1;
+  return;
+end
+
+@ @<Procedures@>=
+def ValLinkGet($k) -> $link:
+  register $a, $o;
+  $o = $k << 3;
+  $a = $ValLink + $o;
+  $link = [$a].o;
+  return $link;
+end
+
+@ @<Procedures@>=
+def ValGet($k) -> $equiv:
+  register $a, $o;
+  $o = $k << 3;
+  $a = $ValEquiv + $o;
+  $equiv = [$a].o;
+  return $equiv;
+end
+
+@ @<Procedures@>=
+def ValStatGet($k) -> $status:
+  register $a, $o;
+  $o = $k << 3;
+  $a = $ValStatus + $o;
+  $status = [$a].o;
+  return $status;
+end
+
+@ @<Procedures@>=
+def ValSet($k, $equiv):
+  register $a, $o;
+  $o = $k << 3;
+  $a = $ValEquiv + $o;
+  [$a].o = $equiv;
+  return;
+end
+
+@ @<Procedures@>=
+def ValStatSet($k, $status):
+  register $a, $o;
+  $o = $k << 3;
+  $a = $ValStatus + $o;
+  [$a].o = $status;
+  return;
+end
+
+@ @<Procedures@>=
+def PrecOf($op) -> $p:
+  register $a;
+  $a = &Precedence + $op;
+  $p = [$a].bu;
+  return $p;
+end
+
+@ The diagnostics the scanner can raise. |StrErrUndef| (declared above) covers an
+undefined symbol used where no fixup is possible; the rest cover malformed
+expressions.
+
+@<Data segment@>=
+byte StrErrExpr  "plmmix-asm: expression syntax error", 10, 0;
+byte StrErrParen "plmmix-asm: mismatched parenthesis", 10, 0;
+byte StrErrUnsup "plmmix-asm: unsupported operator", 10, 0;
+byte StrErrDiv0  "plmmix-asm: division by zero", 10, 0;
+
+@ |ScanOperands| is the operand-field evaluator, a faithful port of |mmixal.w|'s
+operator-precedence loop (\S2334). It scans the comma-separated operand list at
+|$i|, leaving |$i| at the field terminator (newline, whitespace, or end), and
+fills |ValEquiv[0..val_ptr-1]| with one value per operand, each tagged |pure|,
+|reg|, or |undefined|. An undefined operand --- a forward reference --- is benign
+here: it carries value~0 and is resolved later, either as a fixup (when it lands
+in an |OCTA| or a relative address) or as an error (anywhere a future reference is
+disallowed). It is fatal only if an operator is applied to it, since \MMIXAL\
+forbids arithmetic on a future reference.
+
+@<Procedures@>=
+def ScanOperands():
+  register $c, $c2, $addr, $t, $top, $topprec, $rtprec, $tv, $nv;
+  register $tstat, $nstat, $res, $symts, $symte, $ti, $ni, $z, $popped, $comb;
+  register $tt, $pp, $lk, $sp, $o;
+  @<Scan the operand field@>
+  return;
+end
+
+@ The operator-precedence loop. (|mmixal.w| \S2334.) |OpStack| is seeded with an
+``outer left parenthesis''; then, repeatedly, we scan opening tokens until a
+value lands on the value stack, scan a binary operator or closing token into
+|rt_op|, and perform every stacked operator whose precedence is at least that of
+|rt_op| before stacking |rt_op| itself. The loop ends when an outer right
+parenthesis (a comma or the end of the operand field) cancels the seed.
+
+@<Scan the operand field@>=
+  $val_ptr = 0;
+  $op_ptr = 0;
+  call OpPush(OP_OUTER_LP);          # seed the operator stack
+  $term_comma = 0;
+  $term_semi = 0;
+O_main:
+  @<Scan opening tokens until putting something on val_stack@>
+O_scan_close_lbl:
+  @<Scan a binary operator or closing token, rt_op@>
+O_reduce:
+  $top = call OpTop();
+  $topprec = call PrecOf($top);
+  $rtprec = call PrecOf($rt_op);
+  $t = $topprec cmp $rtprec;
+  goto O_hold if $t is neg;         # while prec[top] >= prec[rt_op]: perform
+  @<Perform the top operation on op_stack@>
+O_perf_end:
+  goto O_reduce;
+O_hold:
+  call OpPush($rt_op);
+  goto O_main;
+O_done:
+
+@ A value is opened by a symbol, a number (decimal or a |#|-prefixed hex
+constant), a character constant, or the location counter (at-sign); the unary
+operators and a left parenthesis stack an operator and re-scan. (|mmixal.w|
+\S2350.) An empty operand (a bare terminator) is treated as the constant zero.
+A symbol's status is |pure| when defined, else |undefined| -- benign here (a
+forward reference), to be fixed up or flagged later.
+
+@<Scan opening tokens until putting something on val_stack@>=
+O_scan_open:
+  $t = $i cmp $src_len;
+  goto O_empty if $t is nonneg;
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $t = $c cmp #0A;                   # newline: empty operand
+  goto O_empty if $t is zero;
+  $t = $c cmp #20;                   # space
+  goto O_empty if $t is zero;
+  $t = $c cmp #9;                    # tab
+  goto O_empty if $t is zero;
+  $t = $c cmp #2C;                   # comma
+  goto O_empty if $t is zero;
+  $t = $c cmp #3B;                   # ';' : empty operand before the separator
+  goto O_empty if $t is zero;
+  $t = $c cmp #30;                   # a digit opens a number or local label
+  goto O_open_notdigit if $t is neg;
+  $t = $c cmp #39;
+  goto O_digit if $t is nonpos;
+O_open_notdigit:
+  $res = call IsLetter($c);          # a letter (incl ':' and high bytes) opens a symbol
+  goto O_sym if $res is nonzero;
+O_open_punct:
+  $t = $c cmp #23;                   # '#': hexadecimal constant
+  goto O_num if $t is zero;
+  $t = $c cmp #27;                   # quote: character constant
+  goto O_charconst if $t is zero;
+  $t = $c cmp #22;                   # double quote: string constant
+  goto O_string if $t is zero;
+  $t = $c cmp #40;                   # at-sign: current location
+  goto O_at if $t is zero;
+  $i = $i + 1;                       # an opening operator: consume, then re-scan
+  $t = $c cmp #2D;                   # '-'
+  goto O_op_negate if $t is zero;
+  $t = $c cmp #2B;                   # '+' (identity)
+  goto O_scan_open if $t is zero;
+  $t = $c cmp #7E;                   # '~'
+  goto O_op_complement if $t is zero;
+  $t = $c cmp #24;                   # '$'
+  goto O_op_registerize if $t is zero;
+  $t = $c cmp #28;                   # '('
+  goto O_op_innerlp if $t is zero;
+  $t = $c cmp #26;                   # '&' (serial number)
+  goto O_op_serialize if $t is zero;
+  call ErrHalt(&StrErrExpr);
+O_op_negate:
+  call OpPush(OP_NEGATE);
+  goto O_scan_open;
+O_op_complement:
+  call OpPush(OP_COMPLEMENT);
+  goto O_scan_open;
+O_op_registerize:
+  call OpPush(OP_REGISTERIZE);
+  goto O_scan_open;
+O_op_innerlp:
+  call OpPush(OP_INNER_LP);
+  goto O_scan_open;
+O_op_serialize:
+  call OpPush(OP_SERIALIZE);
+  goto O_scan_open;
+O_empty:
+  $tv = 0;
+  call ValPush($tv, STAT_PURE);
+  goto O_scan_close_lbl;
+O_digit:
+  $addr = $SourceBuf + $i;           # a digit: peek for a local label dF / dB
+  $addr = $addr + 1;
+  $c2 = [$addr].bu;
+  $t = $c2 cmp #46;                  # 'F': forward local
+  goto O_local_fwd if $t is zero;
+  $t = $c2 cmp #42;                  # 'B': backward local
+  goto O_local_back if $t is zero;
+  goto O_num;                       # otherwise an ordinary decimal number
+O_local_fwd:
+  $t = $c - #30;                     # the digit d
+  $i = $i + 2;                       # consume the "dF"
+  $o = $t << 3;
+  $addr = $FwdLocalHost + $o;
+  $tt = [$addr].o;                   # forward_local_host[d] masquerades as a trie node
+  goto O_sym_havepp;
+O_local_back:
+  $t = $c - #30;
+  $i = $i + 2;                       # consume the "dB"
+  $o = $t << 3;
+  $addr = $BwdLocalHost + $o;
+  $tt = [$addr].o;                   # backward_local_host[d]
+  goto O_sym_havepp;
+O_num:
+  $tv = call ParseNum();
+  call ValPush($tv, STAT_PURE);
+  goto O_scan_close_lbl;
+O_at:
+  $i = $i + 1;
+  $tv = $cur_at;
+  call ValPush($tv, STAT_PURE);
+  goto O_scan_close_lbl;
+O_string:
+  @<Scan a string constant@>
+O_charconst:
+  @<Scan a character constant@>
+O_sym:
+  $sp = $SourceBuf + $i;
+  $tt = call SymTrieSearch($sp);
+  $i = $terminator - $SourceBuf;         # p = terminator
+O_sym_havepp:                           # entry for locals: $tt is the (host) node
+  $pp = call NodeSym($tt);
+  goto O_sym_havepp2 if $pp is nonzero;
+  $pp = call NewSymNode(1);              # first reference: a fresh, serialized node
+  call SetNodeSym($tt, $pp);
+O_sym_havepp2:
+  $tv = call SymEquiv($pp);
+  $lk = call SymLink($pp);
+  $t = $lk cmp SYM_PREDEFINED;
+  goto O_sym_status if $t is nonzero;
+  call SetSymLink($pp, SYM_DEFINED);     # first use of a predefined symbol
+  $lk = SYM_DEFINED;
+O_sym_status:
+  $t = $lk cmp SYM_DEFINED;
+  goto O_sym_pure if $t is zero;
+  $t = $lk cmp SYM_REGISTER;
+  goto O_sym_reg if $t is zero;
+  $tstat = STAT_UNDEF;                   # link NULL or a fixup chain: a forward reference
+  $tv = 0;
+  goto O_sym_push;
+O_sym_pure:
+  $tstat = STAT_PURE;
+  goto O_sym_push;
+O_sym_reg:
+  $tstat = STAT_REG;
+O_sym_push:
+  call ValPushSym($tv, $tstat, $tt);
+  goto O_scan_close_lbl;
+
+@ A character constant is the single byte between two quotes; its value is
+|pure|. (|mmixal.w| \S2418.)
+
+@<Scan a character constant@>=
+  $i = $i + 1;                       # skip the opening quote
+  $addr = $SourceBuf + $i;
+  $tv = [$addr].bu;                  # the character's byte value
+  $i = $i + 1;                       # skip the character
+  $i = $i + 1;                       # skip the closing quote
+  call ValPush($tv, STAT_PURE);
+  goto O_scan_close_lbl;
+
+@ A string constant |"abc"| is shorthand for its characters as separate
+comma-separated operands (|mmixal.w| \S2423 rewrites the line; we push each
+character directly onto the value stack instead). An empty string is the single
+value~0.
+
+@<Scan a string constant@>=
+  $i = $i + 1;                       # skip the opening quote
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $t = $c cmp #22;                   # empty string "" is the value 0
+  goto O_str_empty if $t is zero;
+O_str_loop:
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $t = $c cmp #22;                   # closing quote
+  goto O_str_done if $t is zero;
+  call ValPush($c, STAT_PURE);       # each character is its own operand
+  $i = $i + 1;
+  goto O_str_loop;
+O_str_empty:
+  $tv = 0;
+  call ValPush($tv, STAT_PURE);
+O_str_done:
+  $i = $i + 1;                       # skip the closing quote
+  goto O_scan_close_lbl;
+
+@ The binary operator or closing token, scanned into |rt_op|. (|mmixal.w|
+\S2458.) Whitespace, a newline, or the end of input ends the operand field (an
+outer right parenthesis, |term_comma|~0); a comma ends one operand with another
+to follow (|term_comma|~1). |/|, |<|, and |>| look one character ahead to
+recognize |//|, |<<|, and |>>|.
+
+@<Scan a binary operator or closing token, rt_op@>=
+  $t = $i cmp $src_len;
+  goto O_term_end if $t is nonneg;
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $t = $c cmp #0A;
+  goto O_term_end if $t is zero;
+  $t = $c cmp #20;
+  goto O_term_end if $t is zero;
+  $t = $c cmp #9;
+  goto O_term_end if $t is zero;
+  $t = $c cmp #3B;                   # ';' ends the operand field; next instruction
+  goto O_term_semi if $t is zero;
+  $t = $c cmp #2C;                   # comma: another operand follows
+  goto O_term_comma if $t is zero;
+  $i = $i + 1;                       # consume the operator's first character
+  $t = $c cmp #2B;
+  goto O_bo_plus if $t is zero;
+  $t = $c cmp #2D;
+  goto O_bo_minus if $t is zero;
+  $t = $c cmp #2A;
+  goto O_bo_times if $t is zero;
+  $t = $c cmp #2F;
+  goto O_bo_slash if $t is zero;
+  $t = $c cmp #25;
+  goto O_bo_mod if $t is zero;
+  $t = $c cmp #3C;
+  goto O_bo_shl if $t is zero;
+  $t = $c cmp #3E;
+  goto O_bo_shr if $t is zero;
+  $t = $c cmp #26;
+  goto O_bo_and if $t is zero;
+  $t = $c cmp #7C;
+  goto O_bo_or if $t is zero;
+  $t = $c cmp #5E;
+  goto O_bo_xor if $t is zero;
+  $t = $c cmp #29;
+  goto O_bo_innerrp if $t is zero;
+  call ErrHalt(&StrErrExpr);
+O_bo_plus:    $rt_op = OP_PLUS;  goto O_have_rt;
+O_bo_minus:   $rt_op = OP_MINUS; goto O_have_rt;
+O_bo_times:   $rt_op = OP_TIMES; goto O_have_rt;
+O_bo_slash:
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $t = $c cmp #2F;                   # a second slash makes the fraction operator
+  goto O_bo_over if $t is nonzero;
+  $i = $i + 1;
+  $rt_op = OP_FRAC;
+  goto O_have_rt;
+O_bo_over:    $rt_op = OP_OVER; goto O_have_rt;
+O_bo_mod:     $rt_op = OP_MOD;  goto O_have_rt;
+O_bo_shl:
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $t = $c cmp #3C;                   # require a second '<'
+  goto O_bo_sherr if $t is nonzero;
+  $i = $i + 1;
+  $rt_op = OP_SHL;
+  goto O_have_rt;
+O_bo_shr:
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $t = $c cmp #3E;                   # require a second '>'
+  goto O_bo_sherr if $t is nonzero;
+  $i = $i + 1;
+  $rt_op = OP_SHR;
+  goto O_have_rt;
+O_bo_sherr:
+  call ErrHalt(&StrErrExpr);
+O_bo_and:     $rt_op = OP_AND; goto O_have_rt;
+O_bo_or:      $rt_op = OP_OR;  goto O_have_rt;
+O_bo_xor:     $rt_op = OP_XOR; goto O_have_rt;
+O_bo_innerrp: $rt_op = OP_INNER_RP; goto O_have_rt;
+O_term_end:
+  $rt_op = OP_OUTER_RP;
+  $term_comma = 0;
+  goto O_have_rt;
+O_term_semi:
+  $term_semi = 1;                    # the ';' is left unconsumed for Assemble::NextInstr
+  $rt_op = OP_OUTER_RP;
+  $term_comma = 0;
+  goto O_have_rt;
+O_term_comma:
+  $i = $i + 1;                       # consume the comma
+  $rt_op = OP_OUTER_RP;
+  $term_comma = 1;
+O_have_rt:
+
+@ Performing the operator on top of |OpStack|. (|mmixal.w| \S2479.) A closing
+token cancels its matching opener: |inner_rp| against |inner_lp| (discard both,
+resume scanning), |outer_rp| against the |outer_lp| seed (a comma re-seeds for
+the next operand; otherwise the operand list is done). Anything else is a unary
+or binary operator.
+
+@<Perform the top operation on op_stack@>=
+  $popped = call OpPop();
+  $t = $popped cmp OP_INNER_LP;
+  goto O_pf_innerlp if $t is zero;
+  $t = $popped cmp OP_OUTER_LP;
+  goto O_pf_outerlp if $t is zero;
+  $t = $popped cmp OP_OUTER_RP;
+  goto O_scan_close_lbl if $t is zero;    # closers never stack: cannot happen
+  $t = $popped cmp OP_INNER_RP;
+  goto O_scan_close_lbl if $t is zero;
+  @<Cases for unary operators@>
+  @<Cases for binary operators@>
+O_pf_innerlp:
+  $t = $rt_op cmp OP_INNER_RP;
+  goto O_scan_close_lbl if $t is zero;    # matched parentheses: discard both
+  call ErrHalt(&StrErrParen);
+O_pf_outerlp:
+  $t = $rt_op cmp OP_OUTER_RP;
+  goto O_pf_outer_ok if $t is zero;
+  call ErrHalt(&StrErrParen);
+O_pf_outer_ok:
+  goto O_pf_comma if $term_comma is nonzero;
+  goto O_done;                            # the operand list is complete
+O_pf_comma:
+  $rt_op = OP_OUTER_LP;                    # re-seed for the next operand
+  goto O_hold;
+
+@ Unary operators act on the top value. (|mmixal.w| \S2526.) Negation subtracts
+from zero (written with an explicit zero register, since a literal-first
+subtraction mis-compiles); complement is |NOR| of the value with itself;
+registerization just retags the status. The serial-number operator (|&|) needs
+per-symbol serials we do not track, so it is rejected for now. An undefined
+operand under a unary operator is a fatal error (a future reference may not be
+operated on).
+
+@<Cases for unary operators@>=
+  $t = $popped cmp OP_NEGATE;
+  goto O_pf_negate if $t is zero;
+  $t = $popped cmp OP_COMPLEMENT;
+  goto O_pf_complement if $t is zero;
+  $t = $popped cmp OP_REGISTERIZE;
+  goto O_pf_registerize if $t is zero;
+  $t = $popped cmp OP_SERIALIZE;
+  goto O_pf_serialize if $t is zero;
+  goto O_binary_dispatch;
+O_pf_negate:
+  $ti = $val_ptr - 1;
+  $tstat = call ValStatGet($ti);
+  $t = $tstat cmp STAT_UNDEF;
+  goto O_un_undef if $t is zero;
+  $tv = call ValGet($ti);
+  $z = 0;
+  $res = $z - $tv;
+  call ValSet($ti, $res);
+  goto O_perf_end;
+O_pf_complement:
+  $ti = $val_ptr - 1;
+  $tstat = call ValStatGet($ti);
+  $t = $tstat cmp STAT_UNDEF;
+  goto O_un_undef if $t is zero;
+  $tv = call ValGet($ti);
+  $res = $tv nor $tv;
+  call ValSet($ti, $res);
+  goto O_perf_end;
+O_pf_registerize:
+  $ti = $val_ptr - 1;
+  call ValStatSet($ti, STAT_REG);
+  goto O_perf_end;
+O_pf_serialize:
+  call ErrHalt(&StrErrUnsup);
+O_un_undef:
+  call ErrHalt(&StrErrUndef);   # a future reference may not appear under an operator
+
+@ Binary operators combine |next_val| (left) with |top_val| (right), leaving the
+result in |next_val| and popping the right operand. (|mmixal.w| \S2510, \S2547.)
+The octa arithmetic uses \MMIX's unsigned variants to match |mmixal|'s |octa|
+operators; |frac| (|//|) needs the high-half divide and is rejected for now. The
+result status follows |mmixal|'s |fin_bin|: |pure| when both operands share a
+status, else a register value. An undefined operand is a fatal error (a future
+reference may not appear in arithmetic).
+
+@<Cases for binary operators@>=
+O_binary_dispatch:
+  $ti = $val_ptr - 1;
+  $ni = $val_ptr - 2;
+  $tstat = call ValStatGet($ti);
+  $nstat = call ValStatGet($ni);
+  $t = $tstat cmp STAT_UNDEF;
+  goto O_bin_undef if $t is zero;
+  $t = $nstat cmp STAT_UNDEF;
+  goto O_bin_undef if $t is zero;
+  $tv = call ValGet($ti);
+  $nv = call ValGet($ni);
+  $t = $popped cmp OP_PLUS;
+  goto O_ar_plus if $t is zero;
+  $t = $popped cmp OP_MINUS;
+  goto O_ar_minus if $t is zero;
+  $t = $popped cmp OP_TIMES;
+  goto O_ar_times if $t is zero;
+  $t = $popped cmp OP_OVER;
+  goto O_ar_over if $t is zero;
+  $t = $popped cmp OP_MOD;
+  goto O_ar_mod if $t is zero;
+  $t = $popped cmp OP_SHL;
+  goto O_ar_shl if $t is zero;
+  $t = $popped cmp OP_SHR;
+  goto O_ar_shr if $t is zero;
+  $t = $popped cmp OP_AND;
+  goto O_ar_and if $t is zero;
+  $t = $popped cmp OP_OR;
+  goto O_ar_or if $t is zero;
+  $t = $popped cmp OP_XOR;
+  goto O_ar_xor if $t is zero;
+  call ErrHalt(&StrErrUnsup);                  # fraction: added later
+O_ar_plus:   $res = $nv + $tv;   goto O_bin_fin;
+O_ar_minus:  $res = $nv - $tv;   goto O_bin_fin;
+O_ar_times:  $res = $nv *u $tv;  goto O_bin_fin;
+O_ar_over:
+  $t = $tv cmp 0;
+  goto O_bin_div0 if $t is zero;
+  $res = $nv /u $tv;
+  goto O_bin_fin;
+O_ar_mod:
+  $t = $tv cmp 0;
+  goto O_bin_div0 if $t is zero;
+  $res = $nv /u $tv;         # the bootstrap compiler has no '%'; remainder is
+  $res = $res *u $tv;        # computed as nv - (nv /u tv) *u tv, matching
+  $res = $nv - $res;         # mmixal's unsigned modulus
+  goto O_bin_fin;
+O_bin_div0:
+  call ErrHalt(&StrErrDiv0);
+O_ar_shl:
+  $t = $tv cmp 64;
+  goto O_shl_big if $t is nonneg;
+  $res = $nv <<u $tv;
+  goto O_bin_fin;
+O_shl_big:
+  $res = 0;
+  goto O_bin_fin;
+O_ar_shr:
+  $t = $tv cmp 64;
+  goto O_shr_big if $t is nonneg;
+  $res = $nv >>u $tv;
+  goto O_bin_fin;
+O_shr_big:
+  $res = 0;
+  goto O_bin_fin;
+O_ar_and:    $res = $nv & $tv;   goto O_bin_fin;
+O_ar_or:     $res = $nv | $tv;   goto O_bin_fin;
+O_ar_xor:    $res = $nv ^ $tv;
+O_bin_fin:
+  call ValSet($ni, $res);
+  $comb = STAT_PURE;
+  $t = $tstat cmp $nstat;
+  goto O_bin_setstat if $t is zero;
+  $comb = STAT_REG;
+O_bin_setstat:
+  call ValStatSet($ni, $comb);
+  $val_ptr = $val_ptr - 1;
+  goto O_perf_end;
+O_bin_undef:
+  call ErrHalt(&StrErrUndef);   # a future reference may not appear under an operator
+
+@* Assembling an instruction. We move from the expression level to the
+instruction level. (|mmixal.w| \S2590.) |Assemble| is the forward pass over the
+input; for each line it scans an optional label, the opcode, aligns the location
+pointer, defines the label, and does the operation. (|mmixal| processes one
+semicolon-separated instruction at a time within a preprocessed line; we process
+one newline-terminated line.)
+
+Like |mmixal|, |Assemble| is a single forward pass. A label is defined the
+moment it is reached; a reference to a not-yet-defined label is scanned with
+|undefined| status and, where the field permits a forward reference (an |OCTA|
+datum or a relative branch/|JMP| address), recorded as a fixup on the symbol's
+node. When the label is later defined, |@<Define the label@>| walks its fixup
+chain and patches the assembled tetras in the memory image
+(|@<Fix prior references to this label@>|). This is the structural divergence
+inverted: where slices~1--5 substituted two passes for |mmixal|'s single pass +
+|.mmo| loader fixups, we now port that single pass faithfully, the loader records
+becoming in-place image patches.
+
+@<Procedures@>=
+def Assemble():
+  register $c, $addr, $ts, $te, $lts, $lte, $t, $v, $haslabel, $eq;
+  register $j, $o, $tt, $pp, $sp, $nl, $st, $link, $qq;
+  $i = 0;
+  $loc = 0;
+  $cur_active = 0;
+Line:
+  $t = $i cmp $src_len;
+  goto End if $t is nonneg;
+  @<Process the next MMIXAL instruction or comment@>
+  goto Line;
+End:
+  call FlushTetra();
+  return;
+end
+
+@ One line, possibly several semicolon-separated instructions. |$i| is at
+column~0. A blank line or a |%| comment line is skipped whole; otherwise we scan
+the label field (which must begin in column~0), the opcode field, and the
+per-opcode steps. (|mmixal.w| \S2596.) After an instruction, |@<Skip to the end
+of the line@>| either stops at the next |;| and re-enters at |Instr| -- where
+a label may again appear, exactly as |mmixal| loops to its |bypass| for each
+semicolon-separated instruction -- or reaches the newline and starts a fresh
+line. |$c| holds the current character throughout, so |Instr| refreshes it.
+
+@<Process the next MMIXAL instruction or comment@>=
+  $term_semi = 0;              # stale-guard for the no-operand paths below
+Instr:
+  $t = $i cmp $src_len;
+  goto End if $t is nonneg;
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $haslabel = 0;
+  $cur_local_def = 10;         # 10 = this line has no local-label digit
+  @<Scan the label field@>
+  call SkipWs();
+  @<Scan the opcode field@>
+  @<Bypass a prefix-like pseudo-operation@>
+  @<Align the location pointer@>
+  $cur_at = $loc;            # the location-counter operand value for this line
+  call SkipWs();
+  @<Scan the line's operand field@>
+  @<Allocate a global register@>
+  @<Define the label@>
+  @<Do the operation@>
+Eol:
+  @<Skip to the end of the line@>
+
+@ |LOCAL|, |BSPEC|, and |ESPEC| set the local-register threshold and special-mode
+framing -- none of which change the assembled tetras, and whose operands the
+differential build never exercises -- so they are bypassed before the operand
+scan. (|mmixal.w| \S3108.) |PREFIX| is {\it not\/} bypassed: its operand is a
+symbol whose trie node becomes the new |$cur_prefix| (|@<Do the operation@>|), so
+it must be scanned like any other; with the trie in place this is the faithful
+mechanism (\S3104), not the earlier stub.
+
+@<Bypass a prefix-like pseudo-operation@>=
+  $t = $opcode - OP_BSPEC;
+  goto Eol if $t is zero;
+  $t = $opcode - OP_ESPEC;
+  goto Eol if $t is zero;
+  $t = $opcode - OP_LOCAL;
+  goto Eol if $t is zero;
+
+@ Operands are scanned once per line, before the label is defined (so |IS| can
+read its operand) and before the operation runs. (|mmixal.w| \S2611.) An
+undefined symbol yields |undefined| status, to be turned into a fixup (or an
+error) when the operation places it in a field.
+
+@<Scan the line's operand field@>=
+  call ScanOperands();
+
+@ The label field. A label is present only when column~0 is not whitespace; we
+read it as |[$lts, $lte)| and set |$haslabel|. (|mmixal.w| \S2617.) A label whose
+first character is a digit is a local label; |$cur_local_def| records its digit
+so |@<Define the label@>| and the operand scanner treat it positionally rather
+than as an ordinary symbol.
+
+@<Scan the label field@>=
+  $t = $c cmp #20;
+  goto SLFnone if $t is zero;
+  $t = $c cmp #9;
+  goto SLFnone if $t is zero;
+  $eq = call IsIdent($c);          # a non-blank line not starting with a letter
+  goto Eol if $eq is zero;       # or digit is a whole-line comment
+  $lts = $i;
+SLFtok:
+  $t = $i cmp $src_len;
+  goto SLFend if $t is nonneg;
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $eq = call IsIdent($c);
+  goto SLFend if $eq is zero;
+  $i = $i + 1;
+  goto SLFtok;
+SLFend:
+  $lte = $i;
+  $haslabel = 1;
+  $addr = $SourceBuf + $lts;       # local label? (first character a digit)
+  $c = [$addr].bu;
+  $t = $c cmp #30;
+  goto SLFnone if $t is neg;
+  $t = $c cmp #39;
+  goto SLFnone if $t is pos;
+  $cur_local_def = $c - #30;
+SLFnone:
+
+@ The opcode field, read as |[$ts, $te)|. An empty opcode (the line was only a
+label, or only whitespace) bypasses to end of line. The name is looked up in the
+opcode table (|mmixal.w| \S2635 does this in the trie); an unknown name is fatal.
+For a many-operand data directive we precompute the element width |$opsize| from
+|opcode - BYTE| (\S2855: |1 << (opcode - BYTE)|).
+
+@<Scan the opcode field@>=
+  $ts = $i;
+SOFtok:
+  $t = $i cmp $src_len;
+  goto SOFend if $t is nonneg;
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $eq = call IsIdent($c);
+  goto SOFend if $eq is zero;
+  $i = $i + 1;
+  goto SOFtok;
+SOFend:
+  $te = $i;
+  $t = $te cmp $ts;
+  goto Eol if $t is zero;        # empty opcode field: a label-only line, bypass
+  call OpLookup($ts, $te);
+  goto SOFunknown if $op_found is zero;
+  $opsize = 0;
+  $t = $op_bits & MANY_ARG_BIT;
+  goto SOFok if $t is zero;
+  $v = $opcode - OP_BYTE;
+  $opsize = 1;
+  $opsize = $opsize <<u $v;
+  goto SOFok;
+SOFunknown:
+  call ErrHalt(&StrErrOpcode);
+SOFok:
+
+@ Alignment is done before defining the label or evaluating the operand field,
+so a label takes its post-alignment address. (|mmixal.w| \S2686.) The amount is
+read straight from |op_bits|: |j = (op_bits & align_bits) >> 16| gives the
+exponent (1~wyde, 2~tetra, 3~octa; 0~none), and we round |$loc| up to a multiple
+of |1 << j|. Data directives align to their width, instructions to a tetra, and
+|LOC| / |IS| (exponent~0) leave |$loc| alone. The byte-accumulation model needs
+the pointer aligned up front, since a directive's first |EmitByte| is what
+flushes the tetra the alignment jump left behind.
+
+@<Align the location pointer@>=
+  $v = $op_bits & ALIGN_BITS;
+  goto ALPdone if $v is zero;
+  $v = $v >>u 16;
+  $t = 1;
+  $t = $t <<u $v;            # 1 << j
+  $t = $t - 1;              # the alignment mask
+  $loc = $loc + $t;
+  $loc = $loc andn $t;
+ALPdone:
+
+@ Defining the label. After alignment, a scanned label is entered into the
+symbol table with the current location --- or, for |IS|, with the operand value;
+for |GREG|, with the allocated register. (|mmixal.w| \S2720.) The label's value
+and new link code (|DEFINED| or |REGISTER|) are computed first; then the symbol
+node is found, any forward references to it are fixed
+(|@<Fix prior references to this label@>|), and the node is set. A local label
+|dH| fixes the forward-local chain and updates the backward-local node instead.
+
+@<Define the label@>=
+  goto DLdone if $haslabel is zero;
+  call FlushTetra();                     # commit prior emits so fixups see/patch them
+  $t = $cur_local_def cmp 10;
+  goto DLlocal if $t is neg;             # a local label dH: handled specially
+  $v = $loc;                             # data/instruction/LOC: the current location,
+  $nl = SYM_DEFINED;                     # defined and pure
+  $t = $opcode - OP_IS;
+  goto DLis if $t is zero;
+  $t = $opcode - OP_GREG;
+  goto DLgreg if $t is zero;
+  goto DLstore;
+DLis:
+  $v = [$ValEquiv].o;                    # IS: the label equals the first operand value,
+  $o = call ValStatGet(0);               # carrying its register status (mmixal.w S2728)
+  $t = $o - STAT_REG;
+  goto DLstore if $t is nonzero;
+  $nl = SYM_REGISTER;
+  goto DLstore;
+DLgreg:
+  $v = $cur_greg;                        # GREG: the label is the allocated register
+  $nl = SYM_REGISTER;
+DLstore:
+  $sp = $SourceBuf + $lts;               # find the symbol table node (mmixal.w S2761)
+  $tt = call SymTrieSearch($sp);
+  $pp = call NodeSym($tt);
+  goto DLhavepp if $pp is nonzero;
+  $pp = call NewSymNode(1);
+  call SetNodeSym($tt, $pp);
+DLhavepp:
+  @<Fix prior references to this label@>
+  call SetSymEquiv($pp, $v);
+  call SetSymLink($pp, $nl);
+  @<Fix references that might be in the val_stack@>
+  goto DLdone;
+DLlocal:
+  $o = $cur_local_def << 3;
+  $addr = $FwdLocal + $o;                # fix forward references to this dH
+  $pp = [$addr].o;
+  $v = $loc;
+  @<Fix prior references to this label@>
+  $addr = $BwdLocal + $o;                # dB now yields this location
+  $pp = [$addr].o;
+  call SetSymEquiv($pp, $v);
+  call SetSymLink($pp, SYM_DEFINED);
+DLdone:
+
+@ Fixing forward references. When a symbol with a pending fixup chain is defined,
+each recorded reference is patched in the memory image (where |mmixal.w| \S2770
+would emit a |.mmo| loader record). |@<Fix prior references to this label@>|
+delegates to |FixPriorRefs|, which walks the chain on |$pp|'s |link| field --- a
+fixup node while its value is a real |$SymPool| offset (at least one node), a
+status code (|DEFINED| / |REGISTER| / |PREDEFINED| / null) otherwise --- detaching
+and recycling each node as it patches. |$v| is the symbol's now-known value.
+
+@<Fix prior references to this label@>=
+  call FixPriorRefs($pp, $v);
+
+@ @<Procedures@>=
+def FixPriorRefs($pp, $v):
+  register $lk, $qq, $nx, $ft, $floc, $hi, $lo, $t;
+  $lk = call SymLink($pp);
+  $t = $lk cmpu SYM_NODE_BYTES;
+  while $t is nonneg:                     # while pp->link points to a fixup node
+    $qq = $lk;
+    $nx = call SymLink($qq);
+    call SetSymLink($pp, $nx);            # pp->link = qq->link
+    $ft = call SymSerial($qq);
+    $floc = call SymEquiv($qq);
+    if $ft is zero:                       # FIX_O: store the octabyte $v at $floc
+      $hi = $v >>u 32;
+      call ImgPatch($floc, $hi);
+      $lo = $v <<u 32;
+      $lo = $lo >>u 32;
+      $hi = $floc + 4;
+      call ImgPatch($hi, $lo);
+    else:                                 # FIX_YZ / FIX_XYZ: a relative address
+      call FixRel($floc, $v, $ft);
+    end
+    call SetSymLink($qq, $sym_avail);     # recycle_fixup(qq)
+    $sym_avail = $qq;
+    $lk = call SymLink($pp);
+    $t = $lk cmpu SYM_NODE_BYTES;
+  end
+  return;
+end
+
+@ |FixRel| splices a resolved relative address into an already-assembled
+instruction at |$floc|. (|mmixal.w| \S2789, but patching the image instead of
+emitting |lop_fixr|.) The offset is |($v - $floc) / 4| in tetras; a negative
+offset bumps the opcode to its backward variant and is biased by the field width.
+The placeholder left |YZ| (or |XYZ|) zero, so the |X| field and opcode byte are
+recovered from the stored tetra and the new field bits are OR-ed in.
+
+@<Procedures@>=
+def FixRel($floc, $v, $ft):
+  register $inst, $op, $dest, $src, $rel, $field, $rest, $newinst, $t;
+  $inst = call ImgGet($floc);
+  $op = $inst >>u 24;
+  $op = $op & #FF;
+  $dest = $v >>u 2;
+  $src = $floc >>u 2;
+  $rel = $dest - $src;
+  if $rel is neg:                         # backward branch: odd opcode, biased field
+    $op = $op + 1;
+    $t = $ft cmp FIX_XYZ;
+    if $t is zero:
+      $rel = $rel + #1000000;             # 24-bit XYZ
+    else:
+      $rel = $rel + #10000;               # 16-bit YZ
+    end
+  end
+  $rest = $inst <<u 8;                     # drop the opcode byte, keep X (YZ was 0)
+  $rest = $rest >>u 8;
+  $t = $ft cmp FIX_XYZ;
+  if $t is zero:
+    $field = $rel & TRI_MASK;
+  else:
+    $field = $rel & WYDE_MASK;
+  end
+  $newinst = $op <<u 24;
+  $newinst = $newinst | $rest;
+  $newinst = $newinst | $field;
+  call ImgPatch($floc, $newinst);
+  return;
+end
+
+@ A subtle case |mmixal| handles (\S2753): if an operand {\it on the defining
+line itself\/} is an as-yet-undefined reference to the label now being defined,
+it must be resolved in the value stack before |@<Do the operation@>| reads it
+(otherwise the operation would register a fixup against a symbol that is already
+defined, and it would never fire). |FixValStack| rewrites any such operand ---
+matched by its trie node's symbol --- to the new value and status. Skipped for
+local labels, as in |mmixal|.
+
+@<Fix references that might be in the val_stack@>=
+  call FixValStack($pp, $v, $nl);
+
+@ @<Procedures@>=
+def FixValStack($pp, $v, $nl):
+  register $j, $o, $a, $st, $ln, $sym, $t, $newst;
+  $newst = STAT_PURE;
+  $t = $nl cmp SYM_REGISTER;
+  if $t is zero: $newst = STAT_REG; end
+  $j = 0;
+  while $j < $val_ptr:
+    $o = $j << 3;
+    $a = $ValStatus + $o;
+    $st = [$a].o;
+    $t = $st cmp STAT_UNDEF;
+    if $t is zero:
+      $a = $ValLink + $o;
+      $ln = [$a].o;
+      if $ln is nonzero:
+        $sym = call NodeSym($ln);
+        $t = $sym cmp $pp;
+        if $t is zero:
+          $a = $ValEquiv + $o;
+          [$a].o = $v;
+          $a = $ValStatus + $o;
+          [$a].o = $newst;
+        end
+      end
+    end
+    $j = $j + 1;
+  end
+  return;
+end
+
+@ Do the operation. (|mmixal.w| \S2825, \S3104.) |IS| was handled in |@<Define the
+label@>|, and |GREG| in |@<Allocate a global register@>|, so both bypass here
+(a |GREG| emits nothing). |LOC| flushes any pending tetra and sets the location
+counter from its operand. |PREFIX| sets the subtrie for unqualified symbols to its
+operand's trie node. A many-operand directive runs the data loop. Everything else
+is a real instruction.
+
+@<Do the operation@>=
+  $t = $opcode - OP_LOC;
+  goto DOloc if $t is zero;
+  $t = $opcode - OP_IS;
+  goto Eol if $t is zero;
+  $t = $opcode - OP_GREG;
+  goto Eol if $t is zero;
+  $t = $opcode - OP_PREFIX;
+  goto DOprefix if $t is zero;
+  $t = $op_bits & MANY_ARG_BIT;
+  goto DOdata if $t is nonzero;
+  @<Do an instruction@>
+DOloc:
+  call FlushTetra();           # the location jumps: flush before it moves
+  $v = [$ValEquiv].o;
+  $loc = $v;
+  goto Eol;
+DOprefix:
+  $link = call ValLinkGet(0);  # the prefix operand's trie node becomes cur_prefix
+  goto DOprefixerr if $link is zero;
+  $cur_prefix = $link;
+  goto Eol;
+DOprefixerr:
+  call ErrHalt(&StrErrPrefix);
+DOdata:
+  @<Do a many-operand operation@>
+
+@ An instruction occupies one tetra, already tetra-aligned. The encoder
+|EncodeInstruction| (below) does the field placement and immediate/relative
+selection --- registering a fixup if a relative target is still undefined --- then
+|EmitData| lays the tetra down, advancing |$loc| by~4.
+
+@<Do an instruction@>=
+  call EncodeInstruction($opcode, $op_bits);
+  goto Eol;
+
+@ The many-operand operators are |BYTE|, |WYDE|, |TETRA|, and |OCTA|, each
+emitting its comma-separated operands at width |$opsize|. (|mmixal.w| \S2852.)
+The operands were scanned at the line level into |ValEquiv[0..val_ptr-1]|. A
+defined operand is emitted directly; an undefined one is a forward reference,
+legal only in an |OCTA| (the loader-fixable width), and is recorded for later
+patching.
+
+@<Do a many-operand operation@>=
+  $j = 0;
+  while $j < $val_ptr:
+    $o = $j << 3;
+    $st = call ValStatGet($j);
+    $t = $st cmp STAT_UNDEF;
+    if $t is zero:
+      @<Register an OCTA forward reference@>
+    else:
+      $addr = $ValEquiv + $o;
+      $v = [$addr].o;
+      call EmitData($v, $opsize);
+    end
+    $j = $j + 1;
+  end
+  goto Eol;
+
+@ Only |OCTA| (width~8) may hold a forward reference; a narrower undefined datum
+is an error. (|mmixal.w| \S2869.) The fixup is chained on the operand's symbol,
+and a zero placeholder is emitted at |$loc| to be patched when the symbol is
+defined.
+
+@<Register an OCTA forward reference@>=
+  $t = $opsize cmp 8;
+  if $t is nonzero:
+    call ErrHalt(&StrErrUndef);
+  end
+  $link = call ValLinkGet($j);
+  $pp = call NodeSym($link);
+  call NewFixup($pp, FIX_O, $loc);
+  call EmitData(0, 8);
+
+@ The instruction encoder. (|mmixal.w| \S2825--3101.) A real \MMIX\ instruction
+is a 4-byte word |(opcode << 24) + xyz|, with the X, Y, Z byte fields filled from
+the scanned operands and the opcode possibly bumped to an immediate or
+backward-relative variant. The number of operands selects the form:
+
+\smallskip
+\halign{\quad#\hfil&\quad#\hfil\cr
+1 operand& |XYZ| field (e.g. |JMP Addr|)\cr
+2 operands& |X| and a combined |YZ| field (e.g. |BZ \$X,Addr|, |SET \$X,YZ|)\cr
+3 operands& |X|, |Y|, |Z| fields (e.g. |ADD \$X,\$Y,\$Z|)\cr}
+
+\smallskip
+An operand still |undefined| at this point is a forward reference: if the field
+is a relative address (a branch or |JMP|) the encoder emits a zero placeholder and
+records a fixup (|NewFixup|) to be patched when the symbol is defined; anywhere
+else an undefined operand is an error. The base-register expansion of a memory
+address into |$255| (|mem_bit| under |mmixal -x|) is the one path not carried: the
+differential build does not pass |-x|, and the compiler materializes such
+addresses itself.
+
+The two-as-three widening (|mmixal.w| \S2838): a two-operand line for an opcode
+that takes three operands and is not a memory reference (e.g. |NEG \$X,\$Z|)
+inserts a zero |Y|, becoming |NEG \$X,0,\$Z|.
+
+@<Procedures@>=
+def EncodeInstruction($opcode, $op_bits):
+  register $vp, $x, $y, $z, $yz, $xyz, $st, $eq, $t, $m, $inst, $dest, $src, $rel;
+  register $best, $k, $j, $gv, $link, $pp;
+  $vp = $val_ptr;
+  $t = $vp cmp 1;
+  goto EIone if $t is zero;
+  $t = $vp cmp 2;
+  goto EItwo if $t is zero;
+  $t = $vp cmp 3;
+  goto EIthree if $t is zero;
+  call ErrHalt(&StrErrField);            # zero or more than three operands
+EItwo:
+  $m = $op_bits & THREE_ARG_BIT;
+  goto EItwo_proper if $m is zero;
+  $m = $op_bits & MEM_BIT;
+  goto EItwo_proper if $m is nonzero;
+  $eq = call ValGet(1);                  # widen: shift the Z operand to slot 2
+  $st = call ValStatGet(1);
+  call ValSet(2, $eq);
+  call ValStatSet(2, $st);
+  call ValSet(1, 0);                     # insert 0 as the Y operand
+  call ValStatSet(1, STAT_PURE);
+  $val_ptr = 3;
+  goto EIthree;
+EItwo_proper:
+  @<Do a two-operand operation@>
+EIthree:
+  @<Do a three-operand operation@>
+EIone:
+  @<Do a one-operand operation@>
+assemble_X:
+  @<Do the X field@>
+assemble_inst:
+  $inst = $opcode <<u 24;
+  $inst = $inst + $xyz;
+  call EmitData($inst, 4);
+  return;
+end
+
+@ The Z field. (|mmixal.w| \S2898.) A register operand is allowed only where the
+flags permit it; a pure operand bumps the opcode to its immediate variant when
+|immed_bit| is set, or is an error when |zr_bit| demands a register.
+
+@<Do the Z field@>=
+  $z = call ValGet(2);
+  $st = call ValStatGet(2);
+  $t = $st cmp STAT_REG;
+  goto ZFreg if $t is zero;
+  $m = $op_bits & IMMED_BIT;
+  goto ZFimm if $m is nonzero;
+  $m = $op_bits & ZR_BIT;
+  goto ZFerr if $m is nonzero;
+  goto ZFstore;
+ZFimm:
+  $opcode = $opcode + 1;
+  goto ZFstore;
+ZFreg:
+  $m = $op_bits & ZOK_MASK;
+  goto ZFstore if $m is nonzero;
+ZFerr:
+  call ErrHalt(&StrErrField);
+ZFstore:
+  $z = $z & BYTE_MASK;
+
+@ The Y field. (|mmixal.w| \S2913.) |yz = (y << 8) + z|.
+
+@<Do the Y field@>=
+  $y = call ValGet(1);
+  $st = call ValStatGet(1);
+  $t = $st cmp STAT_REG;
+  goto YFreg if $t is zero;
+  $m = $op_bits & YR_BIT;
+  goto YFerr if $m is nonzero;
+  goto YFstore;
+YFreg:
+  $m = $op_bits & YOK_MASK;
+  goto YFstore if $m is nonzero;
+YFerr:
+  call ErrHalt(&StrErrField);
+YFstore:
+  $y = $y & BYTE_MASK;
+  $yz = $y <<u 8;
+  $yz = $yz + $z;
+
+@ The X field, then assemble. (|mmixal.w| \S2928.) |xyz = (x << 16) + yz|.
+
+@<Do the X field@>=
+  $x = call ValGet(0);
+  $st = call ValStatGet(0);
+  $t = $st cmp STAT_REG;
+  goto XFreg if $t is zero;
+  $m = $op_bits & XR_BIT;
+  goto XFerr if $m is nonzero;
+  goto XFstore;
+XFreg:
+  $m = $op_bits & XOK_MASK;
+  goto XFstore if $m is nonzero;
+XFerr:
+  call ErrHalt(&StrErrField);
+XFstore:
+  $x = $x & BYTE_MASK;
+  $xyz = $x <<u 16;
+  $xyz = $xyz + $yz;
+
+@ A three-operand operation does the Z and Y fields, then falls through (via
+|assemble_X|) to the X field. (|mmixal.w| \S2884.)
+
+@<Do a three-operand operation@>=
+  @<Do the Z field@>
+  @<Do the Y field@>
+  goto assemble_X;
+
+@ A two-operand operation places the combined |YZ| from the second operand
+(|val_stack[1]|). (|mmixal.w| \S2943.) A register operand is allowed where the
+flags permit; |SET \$X,\$Y| becomes |OR \$X,\$Y,0|, and a memory opcode silently
+appends |,0|. A pure operand bumps to the immediate variant (|SET| to |SETL|),
+or, for a relative-address opcode, is encoded as a branch offset. The pure-
+address memory case (base-register relative) is slice~5.
+
+@<Do a two-operand operation@>=
+  $st = call ValStatGet(1);
+  $t = $st cmp STAT_UNDEF;
+  if $t is zero:                           # an undefined YZ: a forward reference
+    $m = $op_bits & REL_ADDR_BIT;
+    if $m is zero:
+      call ErrHalt(&StrErrField);          # only a relative address may be future
+    end
+    $link = call ValLinkGet(1);
+    $pp = call NodeSym($link);
+    call NewFixup($pp, FIX_YZ, $cur_at);
+    $yz = 0;
+    goto assemble_X;
+  end
+  $eq = call ValGet(1);
+  $st = call ValStatGet(1);
+  $t = $st cmp STAT_REG;
+  goto TWOreg if $t is zero;
+  $m = $op_bits & MEM_BIT;
+  goto TWOmem if $m is nonzero;
+  $t = $opcode - OP_SET;
+  goto TWOsetl if $t is zero;
+  $m = $op_bits & IMMED_BIT;
+  goto TWOimm if $m is nonzero;
+  $m = $op_bits & YZR_BIT;
+  goto TWOerr if $m is nonzero;
+  goto TWOrelcheck;
+TWOimm:
+  $opcode = $opcode + 1;
+  goto TWOrelcheck;
+TWOsetl:
+  $opcode = OPC_SETL;
+TWOrelcheck:
+  $m = $op_bits & REL_ADDR_BIT;
+  goto TWOrel if $m is nonzero;
+  $yz = $eq & WYDE_MASK;
+  goto assemble_X;
+TWOreg:
+  $m = $op_bits & YZOK_MASK;
+  goto TWOreg_ok if $m is nonzero;
+  goto TWOerr;
+TWOreg_ok:
+  $t = $opcode - OP_SET;
+  goto TWOset_or if $t is zero;
+  $m = $op_bits & MEM_BIT;
+  goto TWOmem_reg if $m is nonzero;
+  $yz = $eq & WYDE_MASK;
+  goto assemble_X;
+TWOset_or:
+  $yz = $eq <<u 8;                       # SET $X,$Y -> OR $X,$Y,0
+  $yz = $yz & WYDE_MASK;
+  $opcode = OPC_OR;
+  goto assemble_X;
+TWOmem_reg:
+  $yz = $eq <<u 8;                       # mem op with one register: append ,0
+  $yz = $yz & WYDE_MASK;
+  $opcode = $opcode + 1;
+  goto assemble_X;
+TWOmem:
+  @<Assemble YZ as a memory address and goto assemble_X@>
+TWOerr:
+  call ErrHalt(&StrErrField);
+TWOrel:
+  @<Assemble YZ as a relative address and goto assemble_X@>
+  goto assemble_X;
+
+@ A one-operand operation places the whole |XYZ| from the only operand. (|mmixal.w|
+\S3046.) A relative-address opcode (e.g. |JMP|) encodes a 24-bit offset.
+
+@<Do a one-operand operation@>=
+  $st = call ValStatGet(0);
+  $t = $st cmp STAT_UNDEF;
+  if $t is zero:                           # an undefined XYZ: a forward reference
+    $m = $op_bits & REL_ADDR_BIT;
+    if $m is zero:
+      call ErrHalt(&StrErrField);          # only a relative address may be future
+    end
+    $link = call ValLinkGet(0);
+    $pp = call NodeSym($link);
+    call NewFixup($pp, FIX_XYZ, $cur_at);
+    $xyz = 0;
+    goto assemble_inst;
+  end
+  $eq = call ValGet(0);
+  $st = call ValStatGet(0);
+  $t = $st cmp STAT_REG;
+  goto ONEreg if $t is zero;
+  $m = $op_bits & XYZR_BIT;
+  goto ONEerr if $m is nonzero;
+  $m = $op_bits & REL_ADDR_BIT;
+  goto ONErel if $m is nonzero;
+  goto ONExyz;
+ONEreg:
+  $m = $op_bits & XYZOK_MASK;
+  goto ONExyz if $m is nonzero;
+ONEerr:
+  call ErrHalt(&StrErrField);
+ONErel:
+  @<Assemble XYZ as a relative address and goto assemble_inst@>
+  goto assemble_inst;
+ONExyz:
+  $xyz = $eq & TRI_MASK;
+  goto assemble_inst;
+
+@ Relative addresses. (|mmixal.w| \S2986, \S3082.) The target must be tetra-
+aligned; the offset is |(target - cur_loc) / 4| in tetras. A non-negative offset
+uses the even opcode; a negative one bumps to the odd (backward) opcode and is
+biased by the field width (|#10000| for a 16-bit |YZ|, |#1000000| for a 24-bit
+|XYZ|), which in 64-bit two's-complement leaves exactly the low field bits.
+|$cur_at| is the instruction's own location.
+
+@<Assemble YZ as a relative address and goto assemble_X@>=
+  $m = $eq & 3;
+  goto YZRELok if $m is zero;
+  call ErrHalt(&StrErrRel);
+YZRELok:
+  $dest = $eq >>u 2;
+  $src = $cur_at >>u 2;
+  $rel = $dest - $src;
+  $t = $rel cmp 0;
+  goto YZRELback if $t is neg;
+  $m = $rel >>u 16;
+  goto YZRELfar if $m is nonzero;
+  $yz = $rel & WYDE_MASK;
+  goto assemble_X;
+YZRELback:
+  $m = #10000;
+  $rel = $rel + $m;
+  $opcode = $opcode + 1;
+  $m = $rel >>u 16;
+  goto YZRELfar if $m is nonzero;
+  $yz = $rel & WYDE_MASK;
+  goto assemble_X;
+YZRELfar:
+  call ErrHalt(&StrErrRel);
+
+@ @<Assemble XYZ as a relative address and goto assemble_inst@>=
+  $m = $eq & 3;
+  goto XYZRELok if $m is zero;
+  call ErrHalt(&StrErrRel);
+XYZRELok:
+  $dest = $eq >>u 2;
+  $src = $cur_at >>u 2;
+  $rel = $dest - $src;
+  $t = $rel cmp 0;
+  goto XYZRELback if $t is neg;
+  $m = $rel >>u 24;
+  goto XYZRELfar if $m is nonzero;
+  $xyz = $rel & TRI_MASK;
+  goto assemble_inst;
+XYZRELback:
+  $m = #1000000;
+  $rel = $rel + $m;
+  $opcode = $opcode + 1;
+  $m = $rel >>u 24;
+  goto XYZRELfar if $m is nonzero;
+  $xyz = $rel & TRI_MASK;
+  goto assemble_inst;
+XYZRELfar:
+  call ErrHalt(&StrErrRel);
+
+@ A memory operand written as a bare address |A| is assembled relative to the
+global register holding the closest base value at or below it. (|mmixal.w|
+\S3008.) We scan |greg_val[$greg..254]| (|$255| is reserved for the postamble's
+|Main| base and excluded), keeping the register |$k| whose offset |A - greg_val[k]|
+is smallest; if that offset fits in a byte and a base was found, the opcode bumps
+to its immediate form and |YZ = (k << 8) + offset|. Otherwise -- |mmixal| would
+expand the address into |$255| only under its |-x| flag, which the differential
+build does not pass -- it is an error.
+
+@<Assemble YZ as a memory address and goto assemble_X@>=
+  $best = $eq;                         # o: start with the address itself (no base)
+  $k = 0;
+  $j = $greg;
+MEMscan:
+  $t = $j cmp 255;
+  goto MEMdone if $t is nonneg;
+  $src = $j <<u 3;
+  $src = $greg_val + $src;
+  $gv = [$src].o;
+  goto MEMnext if $gv is zero;         # only registers given a base value
+  $m = $eq - $gv;                      # candidate offset
+  $t = $m cmpu $best;
+  goto MEMnext if $t is pos;           # keep the smallest offset
+  $best = $m;
+  $k = $j;
+MEMnext:
+  $j = $j + 1;
+  goto MEMscan;
+MEMdone:
+  $t = $best >>u 8;                    # offset must fit in one byte
+  goto MEMfail if $t is nonzero;
+  goto MEMfail if $k is zero;          # and a base register must have been found
+  $yz = $k <<u 8;
+  $yz = $yz + $best;
+  $yz = $yz & WYDE_MASK;
+  $opcode = $opcode + 1;               # the base-plus-offset (immediate) variant
+  goto assemble_X;
+MEMfail:
+  call ErrHalt(&StrErrGreg);           # no base register is close enough
+
+@ The diagnostics the instruction encoder can raise, beside its only users.
+
+@<Data segment@>=
+byte StrErrOpcode "plmmix-asm: unknown opcode", 10, 0;
+byte StrErrField  "plmmix-asm: operand field error", 10, 0;
+byte StrErrRel    "plmmix-asm: bad relative address", 10, 0;
+byte StrErrGreg   "plmmix-asm: GREG / base-register address error", 10, 0;
+
+@ Global registers. (|mmixal.w| \S2693, \S3008, \S3269.) |GREG| assigns one of
+\MMIX's global registers a fixed base value; the allocator hands them out from
+|$255| downward, so |$greg| is the number of the lowest one used so far (255 when
+none are), and |greg_val[j]| is the value given to |$j|. The base values let a
+memory operand written as a bare address be assembled relative to the nearest
+register. The array is octabyte-addressed, so it joins the alignment-sensitive
+buffers at the data-segment opener; |$greg| and |$cur_greg| are |greg| scalars,
+writable because they start at zero, and |main| sets |$greg| to 255.
+
+@<Global-register storage@>=
+greg $greg_val[2048];        # value assigned to each global register $0..$255
+greg $greg = 0;              # lowest global register allocated (255 = none)
+greg $cur_greg = 0;          # the register just allocated by GREG
+
+@ Allocating a global register for |GREG|. (|mmixal.w| \S2693.) The operand value
+is on |val_stack[0]|. A nonzero value already held by some global register is
+reused; otherwise the next register down is claimed. The single forward pass
+allocates as it goes, and |greg_val| is consulted by the base-relative memory
+addressing later on the same pass. The PL/MMIX compiler emits a single,
+unreferenced |GREG| in the whole kernel, but the mechanism is carried in full.
+
+@<Allocate a global register@>=
+  $t = $opcode - OP_GREG;
+  goto AGRdone if $t is nonzero;       # only GREG allocates
+  $v = call ValGet(0);                 # the requested base value
+  goto AGRalloc if $v is zero;         # a zero value is never reused
+  $j = $greg;                          # search existing registers for an equal value
+AGRreuse:
+  $t = $j cmp 255;
+  goto AGRalloc if $t is nonneg;
+  $o = $j << 3;
+  $addr = $greg_val + $o;
+  $c = [$addr].o;
+  $t = $c cmp $v;
+  goto AGRgot if $t is zero;
+  $j = $j + 1;
+  goto AGRreuse;
+AGRalloc:
+  $t = $greg cmp 32;                   # registers $32..$255 are available
+  goto AGRtoomany if $t is nonpos;
+  $greg = $greg - 1;
+  $o = $greg << 3;
+  $addr = $greg_val + $o;
+  [$addr].o = $v;
+  $cur_greg = $greg;
+  goto AGRdone;
+AGRgot:
+  $cur_greg = $j;
+  goto AGRdone;
+AGRtoomany:
+  call ErrHalt(&StrErrGreg);
+AGRdone:
+
+@ Skipping past the rest of an instruction. (|mmixal| discards the comment tail
+in |@<Copy the operand field@>|, \S2659; we scan in place.) We consume the
+trailing comment until either a |;| -- which separates this instruction from the
+next on the same line, so we step over it and re-enter at |Instr| -- or the
+newline, which begins a fresh line.
+
+@<Skip to the end of the line@>=
+  goto NextInstr if $term_semi is nonzero;   # operand field ended at ';'
+SkipTail:
+  $t = $i cmp $src_len;
+  goto End if $t is nonneg;
+  $addr = $SourceBuf + $i;
+  $c = [$addr].bu;
+  $i = $i + 1;
+  $t = $c cmp #0A;
+  goto LineNext if $t is zero;
+  goto SkipTail;
+NextInstr:
+  $term_semi = 0;
+  $i = $i + 1;                 # step over the ';'
+  goto Instr;
+LineNext:
+
+@* Running the program. The top-level flow: read the whole input, assemble it,
+flush the dump. (|mmixal.w| \S3143.) |mmixal| processes its command line and
+opens files (|@<Process the command line@>|); our I/O is stdin/stdout, so that
+chunk is replaced by the |ReadAll| / |@<Write output to stdout@>| pair.
+
+The backend reads the executable-output flag using its argument layout.
+The single forward pass assembles into the memory image, defining labels and
+patching forward references as it goes.
+
+@<Program@>=
+@<Constants@>
+data $DataBase:
+  @<Data segment@>
+end
+register $out = $255;
+main($argc, $argv):
+  @<Allocate the big buffers@>
+  call ScanNnixmoMode($argc, $argv);
+  call ReadAll();
+  $out_end = 0;
+  $greg = 255;
+  call SymInit();
+  call Assemble();
+  @<Emit the assembled output@>
+  @<Write output to stdout@>
+  trap 0, HALT, 0;
+end
+@<Procedures@>
+
+@ The assembled image is emitted in one of two shapes: the |NNIXMO01| loadable
+when |--nnixmo| was given (|NnixmoEmit|, the real object), or the canonical
+|ADDR: TETRA| dump otherwise (|ImgEmit|, the differential-harness oracle). Both
+fill |OutputBuf| for the single |FWRITE| below.
+
+@<Emit the assembled output@>=
+if $nnixmo_mode is nonzero:
+  call NnixmoEmit();
+else:
+  call ImgEmit();
+end
+
+@ @<Process the command line@>=
+# slice 7 (mmixal.w \S3203): replaced by the stdin/stdout model; under NNIX the
+# sim-ABI TRAP layer carries the same FREAD/FWRITE contract.
+
+@ After assembly, |$out_end| bytes of dump text wait in |OutputBuf|; one
+|FWRITE| flushes them to standard output.
+
+@<Write output to stdout@>=
+$out = $FWriteArgs;
+[$FWriteArgs].o     = $OutputBuf;
+[$FWriteArgs + 8].o = $out_end;
+trap 0, FWRITE, STDOUT;

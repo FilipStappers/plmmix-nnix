@@ -1,0 +1,2402 @@
+@* Introduction.
+
+This program implements the \.{plmmix-tangle} step for the PL/MMIX literate
+programming system: it reads a \.{.plw} source from standard input, expands
+all named chunk references recursively, and writes the resulting flat PL/MMIX
+source to standard output.
+
+\subsection*{Role in the toolchain}
+
+\.{plmmix-tangle} is the first tool in the PL/MMIX toolchain, and it is itself
+written as a PL/MMIX literate program.  So the very first copy of
+\.{plmmix-tangle} has to be made by some other tangle, an earlier version
+of this program or any compatible tool.  From then on the program can
+tangle any \.{.plw} source, including a revised version of itself.
+
+Each PL/MMIX tool reads standard input and writes standard output.  Under
+the simulator, \.{mmix -f}\textit{file} supplies the input, and the
+file name given after the object becomes |argv[1]|, which names the source
+in diagnostics and |#line| directives:
+\begin{verbatim}
+  mmix -ffoo.plw plmmix-tangle.o foo.plw > foo.plm
+\end{verbatim}
+The program consists of this book together with the routines of the tool
+library, which it calls like its own.
+
+\subsection*{The literate format}
+
+A \.{.plw} file interleaves \LaTeX{} prose sections with PL/MMIX code chunks.
+The sigils below, all beginning with an at-sign, control the structure; all
+other bytes are literal content.  Their exact recognition rules appear in the
+parsing chapter.  Because at-signs are active everywhere in \.{.plw} source,
+including inside \LaTeX{} prose, they cannot be written literally in this
+documentation without triggering the parser; the list below writes each one
+with the doubled-at escape.
+
+\begin{description}
+  \item[\.{@@*}] Begins a major section; the heading text follows on the
+    same line and is consumed by the parser.
+  \item[\.{@@} followed by whitespace] Begins a minor prose section (no heading).
+  \item[\.{@@debug} ... \.{@@end}] Inside code, each on a line of its own,
+    marks a debug-only block.  The tangler omits the enclosed lines unless
+    invoked with \texttt{--debug}; a block opened by
+    \.{@@debug(}\textit{name}\.{)} is kept only with
+    \texttt{--debug-feature=}\textit{name}.
+  \item[\.{@@<}\textit{name}\.{@@>=}] Defines (or appends to) a
+    named chunk; the body follows until the next sigil.
+  \item[\.{@@<}\textit{name}\.{@@>}] Inside code, expands a named chunk
+    inline at that position.
+  \item[\texttt{@@\textasciicircum}\textit{concept}\.{@@>}] A prose index entry (weave emits
+    \texttt{\textbackslash index}); the tangler discards it, like all prose.
+  \item[\.{@@@@}] A literal at-sign character in code or prose.
+\end{description}
+
+The root chunk is named \texttt{Program}; if defined, only that chunk is
+expanded.  Otherwise every chunk that no other chunk refers to is a root,
+and the roots are expanded in the order of their first definitions, which
+lets small files omit the root entirely.  A chunk may be defined more than
+once; the bodies are appended in definition order when the chunk is expanded.
+Chunk names are case-sensitive; internal whitespace is normalised to a single
+space, so a reference and its definition may differ in spacing without
+causing a mismatch.
+
+\subsection*{Design constraints}
+
+This program runs on bare MMIX, with no allocator to call.  Its working
+storage comes from a single arena, and nothing is ever freed; see the heap
+allocator.  Four buffers of fixed size (the raw input, the file names,
+the file table and the assembled output) are carved from it at startup;
+the normalized chunk names, the chunk table and the marks of the
+referenced chunks take what the web needs, so neither the number of
+chunks nor the length of their names has a limit of its own.  The entire source is read
+in a single |FREAD| call (each included file in one more), processed in one
+forward pass, and the output is flushed in a single |FWRITE| call.  The
+chapter on the output buffer gives the exact format of the |#line|
+directives written during expansion.
+
+The chapters follow the program: the limits, the data segment and the heap
+allocator; the main program; error handling; reading the input and the command
+line; the string utilities; the file table, include paths, loading an
+included file, and recognising include and debug lines; the chunk table;
+parsing; expansion; and output.  The last chapter holds the heap arena
+itself.
+
+@* Constants and limits.
+
+The sizes of the fixed buffers are set at compile time.  If any limit is
+exceeded the program halts immediately with a message on standard error.
+|NAME_BLOCK| and |CHUNK_INIT| are not limits but the steps in which the
+storage for chunk names and the chunk table grow.
+
+The sizes below are generous for typical PL/MMIX literate programs while
+remaining small enough to load quickly.  Raising one is mostly a matter
+of changing its constant, but not only: the big buffers must still
+fit in the heap arena (|HEAP_ARENA_BYTES|), and the two depth messages
+spell out the 64 of |MAX_DEPTH|.
+
+Each constant is defined in the section that explains it (the chunk-table
+and file-table layouts, the heap arena, the debug options, \dots); this
+chapter keeps the limits.  All the constants come out at the top of the
+program, in the order of this book, and that order matters in one way: a
+constant whose value is an expression may name only constants defined
+before it, because the compiler
+writes each |const| as an MMIXAL |IS| line in the same order, and
+\.{mmixal} rejects an |IS| whose expression uses a symbol it has not seen
+yet.
+
+@<Constants@>=
+include "plmmix-lib.plw";
+const SOURCE_MAX      = 2097152;  # 2 MB: all source files together
+const NAME_BLOCK      = 65536;    # 64 KB:  one block of normalized chunk names
+const CHUNK_INIT      = 2048;     # first size of the chunk table, in entries
+const OUT_MAX         = 4194304;  # 4 MB:   output buffer
+const MAX_DEPTH       = 64;       # max nesting of chunk references, of includes
+const FILE_MAX        = 256;      # max number of source files, the main one included
+const FILE_NAME_BUF_SIZE = 65536; # storage for interned source filenames
+const PATH_BUF_SIZE   = 2048;     # scratch for include operands and paths
+
+@* Data segment.
+
+Like the constants, the state, the scratch buffers and the strings are
+each declared in the section that explains them.  All of them lie in a
+single |data $DataBase:| block, in the order of this book.  The compiler
+aligns every |greg $X[N]| buffer to an octabyte, so a buffer that is read
+or written by octa may stand anywhere in it; this chapter declares those
+buffers first only to keep them together.
+
+The first item is the argument block of the simulator's |FOPEN| trap:
+two octas, a pointer to the file name followed by the open mode.
+|FREAD| and |FWRITE| use |FIOArgs| from the tool library.
+
+@<Data segment@>=
+greg $FOpenArgs[16];
+
+@ The working buffers (|SourceBuf|, |NameBuf|, |FileNameBuf|,
+|FileTable|, |ChunkTable|, |ChunkRefd| and |OutputBuf|) are only
+pointers here.  |Alloc| sets them from a single arena (see the heap
+allocator): the four of fixed size, about 6~MB in all, once at startup,
+the other three when they are needed.  The arena itself, the heap arena
+storage, is a |greg| array that stands after these pointers; it too is
+read by octa.
+
+The layout follows the processing pipeline: raw source enters |SourceBuf|,
+normalized chunk names accumulate in |NameBuf|, and assembled output grows
+in |OutputBuf|.  Each of the three is paired with a counter (|$src_len|,
+|$name_end|, |$out_end|) that marks its first unused byte.
+
+|SourceBuf| is filled by |ReadAll|, and grows only at its tail, when an
+included file is read in after it; nothing in it is ever overwritten.
+Chunk body pointers (|CH_BPTR|) reference slices of this buffer directly;
+no body text is ever copied.
+
+|NameBuf| is the current block of chunk names, |$name_cap| bytes long.
+During parsing, each chunk definition appends its normalized name; when
+the block has no room for a name, |NameRoom| takes a fresh block from the
+arena and leaves the old one where it is, so the parser's name pointers
+(|CH_NPTR|) remain valid to the end.  During expansion, each chunk
+reference normalizes its name into the free end of the block, only to
+look it up; that copy is not kept.
+
+|OutputBuf| is assembled entirely before any output is written.  A single
+|FWRITE| call at the end of the main program flushes it to standard output.
+
+@<Data segment@>=
+greg $SourceBuf = 0;
+greg $NameBuf = 0;
+greg $FileNameBuf = 0;
+greg $FileTable = 0;
+greg $ChunkTable = 0;
+greg $ChunkRefd = 0;
+greg $OutputBuf = 0;
+greg $src_len  = 0;
+greg $name_end = 0;
+greg $name_cap = 0;
+greg $out_end  = 0;
+@<Heap arena storage@>
+
+@ |NameRoom| returns the address of |$nr| free bytes for a name: the end of
+the current block, or of a new one, which is as long as the name when
+|NAME_BLOCK| is too short for it.
+
+@<Procedures@>=
+def NameRoom($nr) -> $p:
+  register $tmp;
+  $tmp = $name_end + $nr;
+  goto Fits if $tmp <=u $name_cap;
+  $name_cap = NAME_BLOCK;
+  if $nr >=u $name_cap:
+    $name_cap = $nr;
+  end
+  $NameBuf = call Alloc($name_cap);
+  $name_end = 0;
+  Fits:
+  $p = $NameBuf + $name_end;
+  return $p;
+end
+
+@ Two more tables are read by octa: the include stack |IncludeStack|,
+explained with the file table, and the table |FeatPtrs| of enabled debug
+features, explained with the command-line options.
+
+@<Data segment@>=
+greg $IncludeStack[8 * MAX_DEPTH];
+greg $FeatPtrs[MAX_FEATURES * 8];
+
+@* The heap allocator.
+
+The working buffers are carved from a single arena by |Alloc|, the
+bump allocator of the tool library.  The arena is a fixed |greg| array of
+|HEAP_ARENA_BYTES| in the data segment.  The four buffers below take
+about 6~MB of it; the rest, about 10~MB, is for the chunk names and the
+chunk table.  It and |HeapInit|, which points the
+allocator's cursor |$heap_next| at it, make up the last chapter of this
+book.  The data segment is therefore large, about 16~MB, but the
+simulator takes memory pages only when they are first written, and
+tangle's output depends only on its logic, not on where its buffers
+live.  Like all of the data segment, the arena starts zero-filled.
+
+@<Constants@>=
+const HEAP_ARENA_BYTES = 16777216;   # 16 MB; the four buffers below sum to ~6.2 MB
+
+@ The arena does not grow.  |$heap_limit| is set to |HEAP_ARENA_BYTES|
+past the arena base right after |HeapInit|, and the arena is exactly
+that large.  So |HeapGrow|, which |Alloc| calls when a request
+would cross |$heap_limit|, halts with a message instead of letting
+|Alloc| return a pointer past the arena.
+
+@<Procedures@>=
+def HeapGrow($needEnd):
+  call ErrHalt("plmmix-tangle: heap arena overflow (raise HEAP_ARENA_BYTES)\n");
+  return;
+end
+
+@ Claim the arena and carve the buffers of fixed size from it, once, at startup before any
+buffer is touched (|ReadAll| fills |SourceBuf|, |InitFileTable| seeds
+|FileTable|). The order is immaterial.
+
+@<Allocate the big buffers@>=
+call HeapInit();
+$heap_limit = $heap_next + HEAP_ARENA_BYTES;
+$SourceBuf   = call Alloc(SOURCE_MAX);
+$FileNameBuf = call Alloc(FILE_NAME_BUF_SIZE);
+$FileTable   = call Alloc(FILE_TABLE_SIZE);
+$OutputBuf   = call Alloc(OUT_MAX);
+
+@* Main program.
+
+The main program records the source name from |argv[1]|
+(|InitSourceName|, |FoldSourceName|), reads the debug options from the later arguments
+(|InitDebugMode|), fills the character classes of the tool library
+(|InitCharClass|), carves the big buffers, reads the entire input into
+|SourceBuf| (|ReadAll|), makes the source entry~0 of the file table
+(|InitFileTable|), parses it into the chunk table (|ParsePLW|), then expands
+the root chunk into |OutputBuf| (|ExpandRoot|) and flushes it
+(|FlushOutput|, in the tool library).  |$out_end|
+is reset before the expansion because a warning during the parse may have
+used |OutputBuf| (see the positioned diagnostics).  The program's
+constants and data segment come first, then the main program, then the
+procedures.
+
+@<Program@>=
+@<Constants@>
+data $DataBase:
+  @<Data segment@>
+end
+register $ioReg = $255;
+main($argc, $argv):
+  call InitSourceName($argc, $argv);
+  call FoldSourceName();
+  call InitDebugMode($argc, $argv);
+  call InitCharClass();
+  @<Allocate the big buffers@>
+  call ReadAll();
+  call InitFileTable();
+  call ParsePLW($SourceBuf, $src_len, 0, $SourceNameBuf, $src_name_len);
+  $out_end = 0;
+  call ExpandRoot();
+  call FlushOutput();
+  trap 0, HALT, 0;
+end
+@<Procedures@>
+
+@* Error handling.
+
+All errors in this program are fatal: once an anomaly is detected, the
+program writes a diagnostic to standard error and exits with status~1.  No
+recovery is attempted.  This is appropriate for a step of a build --- a
+partially written output file is worse than no output at all, since it might
+be silently passed to the next build step.  Only one diagnostic is a
+warning, after which tangling goes on: a section sigil after a |#| on a
+code line, probably meant as part of the comment (see the positioned
+diagnostics).
+
+|ErrHalt|, from the tool library, writes the tag \.{PLMMIX-ERROR} (the
+string |ErrTagPrefix|) and a null-terminated message to standard error
+and then halts, so
+that a tangle failure is recognised exactly as a compiler failure is.  Each call site
+passes the message address; the checks sit at the exact points where the
+error conditions arise.  The errors an author can cause also name the
+source position; the next chapter adds those diagnostics.
+
+
+@* Positioned diagnostics.
+
+|ErrHalt| prints a fixed string with no source position.  The diagnostics
+below follow the compiler's contract instead, \.{PLMMIX-ERROR}
+\textit{file}\.{:}\textit{line}\.{:} \textit{message}.  They assemble the
+message in |OutputBuf| and print it from there.  A fatal one may do so at
+any time, because it never returns to the output it overwrites.  The one
+warning, |WarnCommentAtSpace|, runs only at parse time, before expansion
+writes real output; the main program resets |$out_end| to 0 right before
+calling |ExpandRoot|, discarding whatever the warning left behind.
+
+The final flush goes through |FPUTS| on a |NUL|-terminated copy (append a
+trailing |NUL| instead of computing a separate length), matching |ErrHalt|.
+Like every fatal path, it sets |$ioReg| to~1 just before halting: the host
+simulator \.{mmix} exits with the value of |$255|, not with the halting
+trap's operand, and a caller may look only at the exit status.  A fatal
+that left |$255| at zero would pass for a successful run that had produced
+truncated output.
+
+Every message has the same shape: the tag, the file name, |ErrTagColon|,
+the line number, |ErrAtSep|, and the text.
+
+@<Data segment@>=
+byte ErrTagColon  ":", 0;
+byte ErrAtSep     ": ", 0;
+
+@ |ErrDebugSpanBoundary| reports a chunk or prose sigil, or an |include|
+line, inside a debug span that is still open, and halts; |$msg| says
+which (|ErrDebugBoundaryMsg| or |ErrDebugIncludeMsg|).  |$cur_line| is
+where the sigil or the |include| was seen, |$open_line| where the open
+|@@debug| was seen.  Both are lines of the file |$fptr|, |$flen|: each
+|ParsePLW| call, one per file, has its own |$debug_open|, and no span may
+contain an |include|, so a span never runs across a file.
+
+@<Data segment@>=
+byte ErrDebugBoundaryMsg "chunk/prose boundary inside @debug span opened at ", 0;
+byte ErrDebugIncludeMsg "include inside @debug span opened at ", 0;
+
+@<Procedures@>=
+def ErrDebugSpanBoundary($fptr, $flen, $cur_line, $open_line, $msg):
+  $out_end = 0;
+  call AppendCStr(&ErrTagPrefix);
+  call AppendBytes($fptr, $flen);
+  call AppendCStr(&ErrTagColon);
+  call AppendInt($cur_line);
+  call AppendCStr(&ErrAtSep);
+  call AppendCStr($msg);
+  call AppendBytes($fptr, $flen);
+  call AppendCStr(&ErrTagColon);
+  call AppendInt($open_line);
+  call AppendByte('\n');
+  call AppendByte(0);
+  $ioReg = $OutputBuf;
+  trap 0, FPUTS, STDERR;
+  $ioReg = 1;                     # exit status for the host simulator
+  trap 0, HALT, 1;
+end
+
+@ |ErrHaltPos| is the general positioned fatal:
+\.{PLMMIX-ERROR file:line: message}, optionally followed by a name (a chunk name or a
+path, |$nlen| bytes at |$nptr|; pass |$nlen| = 0 for none).  Every error
+an author can cause goes through it, so each one says where to look.
+Only the limits keep the bare |ErrHalt|: the buffer and table sizes (the
+2048-byte scratch for an include path among them), the number of debug
+features, and the nesting depth of chunk references, which a chunk cycle
+reaches too.
+They are properties of the build, not of a source line.
+
+@<Procedures@>=
+def ErrHaltPos($fptr, $flen, $line, $msg, $nptr, $nlen):
+  $out_end = 0;
+  call AppendCStr(&ErrTagPrefix);
+  call AppendBytes($fptr, $flen);
+  call AppendCStr(&ErrTagColon);
+  call AppendInt($line);
+  call AppendCStr(&ErrAtSep);
+  call AppendCStr($msg);
+  if $nlen is nonzero:
+    call AppendBytes($nptr, $nlen);
+  end
+  call AppendByte('\n');
+  call AppendByte(0);
+  $ioReg = $OutputBuf;
+  trap 0, FPUTS, STDERR;
+  $ioReg = 1;                     # exit status for the host simulator
+  trap 0, HALT, 1;
+end
+
+@ |WarnCommentAtSpace| is the non-fatal twin: same message assembly, but a
+plain |FWRITE| to standard error followed by |return|, not |HALT|.  Its
+tag is |WarnTagPrefix|.  The message names the escape an author should
+type in a comment, two at-signs; its source writes four, because the
+tangling of this very file collapses each doubled at-sign in code to one.
+
+@<Data segment@>=
+byte WarnTagPrefix "plmmix-tangle: warning: ", 0;
+byte WarnCommentMsg "bare @-space in comment; escape as @@@@\n", 0;
+
+@<Procedures@>=
+def WarnCommentAtSpace($fptr, $flen, $line):
+  $out_end = 0;
+  call AppendCStr(&WarnTagPrefix);
+  call AppendBytes($fptr, $flen);
+  call AppendCStr(&ErrTagColon);
+  call AppendInt($line);
+  call AppendCStr(&ErrAtSep);
+  call AppendCStr(&WarnCommentMsg);
+  $ioReg = $OutputBuf;
+  [$FIOArgs].o     = $ioReg;
+  $ioReg = $out_end;
+  [$FIOArgs + 8].o = $ioReg;
+  $ioReg = $FIOArgs;
+  trap 0, FWRITE, STDERR;
+  return;
+end
+
+@ |InCommentAt| tells whether the byte at |$p| stands in a comment of the
+code that starts at |$start|, the start of a body piece: 1 if it does,
+0 if not.  It reads the code from |$start| as weave reads it: a string
+or character literal is stepped over whole (|SkipLiteral|), a doubled
+at-sign is one unit (|IsDoubledAt|), a chunk reference is stepped over
+whole (|ChunkNameLength|), and a |#| opens a comment that runs to the end
+of its line or a hexadecimal constant, by the library's rule
+(|HashStartsComment|).  The parser calls |InCommentAt| only for a section
+sigil on a code line that holds a |#|, so the scan from the start of the
+piece is rare.
+
+@<Procedures@>=
+def InCommentAt($start, $p) -> $r:
+  register $q, $ch, $t;
+  $r = 0;
+  $q = $start;
+  Loop:
+  goto Done if $q >=u $p;
+  $ch = [$q].bu;
+  goto At if $ch == '@';
+  goto Quote if $ch == 34;
+  goto Quote if $ch == 39;
+  goto Hash if $ch == '#';
+  Byte:
+  $q = $q + 1;
+  goto Loop;
+  At:
+  $t = call IsDoubledAt($q, $p);
+  goto Pair if $t is nonzero;
+  $t = $q + 1;
+  goto Byte if $t >=u $p;
+  $ch = [$t].bu;
+  goto Byte if $ch != '<';
+  $t = $q + 2;
+  $t = call ChunkNameLength($t, $p);
+  goto Byte if $t is neg;
+  $q = $q + $t;
+  $q = $q + 4;
+  goto Loop;
+  Pair:
+  $q = $q + 2;
+  goto Loop;
+  Quote:
+  $t = call SkipLiteral($q, $p);
+  $ch = $t - $q;
+  goto Byte if $ch is zero;
+  $q = $t;
+  goto Loop;
+  Hash:
+  $t = call HashStartsComment($q, $p);
+  goto Byte if $t is zero;
+  $q = $q + 1;
+  Comment:
+  goto In if $q >=u $p;
+  $ch = [$q].bu;
+  $q = $q + 1;
+  goto Loop if $ch == '\n';
+  goto Comment;
+  In:
+  $r = 1;
+  Done:
+  return $r;
+end
+
+@* Reading the input.
+
+Reading the source is the first phase of tangling.  |ReadAll|, from the
+tool library, fills |SourceBuf| from standard input in one |FREAD| call
+and stores the byte count in |$src_len|.  A read error stops tangle with
+|ErrSrcRead|, and a source that fills all |SOURCE_MAX| bytes, which may
+have been cut off, with |ErrSrcFull|; an included file that does not fit
+in what is left of |SourceBuf| gets |ErrSrcFull| too.  |InitSourceName|,
+which records the source's name for diagnostics and |#line| directives,
+follows.
+
+@<Data segment@>=
+byte ErrSrcRead "plmmix-tangle: cannot read the source from standard input\n", 0;
+byte ErrSrcFull "plmmix-tangle: source too large\n", 0;
+
+@ |InitSourceName|, from the tool library, copies |argv[1]| into
+|SourceNameBuf| for use in diagnostics and |#line| directives, or the
+default name |stdin.plw|, kept in the data segment as
+|DefaultSourceName|, when there is none; a name too long for the copy is
+reported with |ErrSrcName|.  |FoldSourceName|, which the
+main program calls right after it, gives the name the spelling of an
+include path: backslashes become forward slashes, and |NormalizePath|
+(see the chapter on include paths) drops \.{.} segments, doubled slashes
+and the segments a \.{..} cancels.  A file is loaded once, keyed by that
+spelling, and the source is file~0 of the file table, so it must have
+the same spelling as an |include| of it: with the name \.{./main.plw},
+an |include "main.plw";| in it would be read a second time before the
+cycle was seen.  A name that normalizes to nothing (\.{.}, say) is kept
+as written.  The byte count is saved in |$src_name_len|, so that
+|InitFileTable| and the main program's call of |ParsePLW| need not
+rescan the string.
+
+@<Data segment@>=
+greg $src_name_len = 0;
+byte DefaultSourceName "stdin.plw", 0;
+byte ErrSrcName "plmmix-tangle: source name longer than 1023 bytes\n", 0;
+
+@<Procedures@>=
+def FoldSourceName():
+  register $p, $ch, $tmp;
+  $p = $SourceNameBuf;
+  Loop:
+  $ch = [$p].bu;
+  goto Done if $ch is zero;
+  $tmp = $ch - '\\';
+  goto Next if $tmp is nonzero;
+  $ch = '/';
+  [$p].bu = $ch;
+  Next:
+  $p = $p + 1;
+  goto Loop;
+  Done:
+  $src_name_len = $p - $SourceNameBuf;
+  $tmp = call NormalizePath($SourceNameBuf, $src_name_len);
+  goto Keep if $tmp is zero;
+  $src_name_len = $tmp;
+  $p = $SourceNameBuf + $tmp;
+  [$p].bu = 0;
+  Keep:
+  return;
+end
+
+@* Command-line debug options.
+
+The arguments after the source name are scanned for two debug controls.
+The bare flag |--debug| enables the cheap tier: every unnamed |@@debug ... @@end| block
+is retained.  Each |--debug-feature=NAME| flag additionally enables one named
+tier, so that |@@debug(NAME) ... @@end| blocks are retained \emph{only} when
+their |NAME| was requested.  The two are orthogonal: a run may keep the cheap
+tier without any feature, or enable a single heavy feature without the cheap
+tier.  Any other argument is ignored.
+
+The flag |$debug_mode| records |--debug|.  The enabled features are kept
+as |$feat_cnt| octa pointers in |$FeatPtrs| (declared with the octa tables
+of the data segment), each into an |argv| string just past the prefix
+|--debug-feature=|.  A name given twice takes one entry, so a flag may be
+repeated freely; at most |MAX_FEATURES| distinct names fit, and one more
+stops tangle with a message rather than leave some blocks out unasked.
+
+@<Constants@>=
+const MAX_FEATURES = 16;
+
+@<Data segment@>=
+greg $debug_mode = 0;
+greg $feat_cnt = 0;
+byte StrDebugFlag "--debug", 0;
+byte StrDebugFeatPrefix "--debug-feature=", 0;
+
+@<Procedures@>=
+def InitDebugMode($argc, $argv):
+  register $idx, $argp, $tmp, $eq, $rest, $slot, $rlen;
+  $debug_mode = 0;
+  $feat_cnt = 0;
+  $idx = 2;
+  Loop:
+  goto Done if $idx >=u $argc;
+  $tmp = $idx << 3;
+  $argp = $argv + $tmp;
+  $argp = [$argp].o;
+  goto Next if $argp is zero;
+  $eq = call StrEqZ($argp, &StrDebugFlag);
+  goto Enable if $eq is nonzero;
+  # --debug-feature=NAME: $rest points at NAME (just past the prefix).
+  $rest = call StrAfterPrefix($argp, &StrDebugFeatPrefix);
+  goto Next if $rest is zero;
+  $rlen = call StrLen($rest);
+  $tmp = call IsFeatureEnabled($rest, $rlen);
+  goto Next if $tmp is nonzero;    # already enabled: no second entry
+  $tmp = $feat_cnt cmpu MAX_FEATURES;
+  if $tmp is nonneg:
+    call ErrHalt("plmmix-tangle: more than MAX_FEATURES = 16 distinct debug features\n");
+  end
+  $slot = $feat_cnt << 3;
+  $slot = $FeatPtrs + $slot;
+  [$slot].o = $rest;
+  $feat_cnt = $feat_cnt + 1;
+  goto Next;
+  Enable:
+  $debug_mode = 1;
+  Next:
+  $idx = $idx + 1;
+  goto Loop;
+  Done:
+  return;
+end
+
+@ |IsFeatureEnabled| reports whether the |$nlen|-byte feature name at |$nptr|
+(the text inside a |@@debug(...)|) was enabled on the command line.  The table
+is tiny, so a linear scan comparing against each stored, null-terminated name
+is more than fast enough.
+
+@<Procedures@>=
+def IsFeatureEnabled($nptr, $nlen) -> $r:
+  register $i, $fp, $flen, $eq, $tmp;
+  $i = 0;
+  Loop:
+  $tmp = $i cmpu $feat_cnt;
+  goto No if $tmp is nonneg;
+  $tmp = $i << 3;
+  $fp = $FeatPtrs + $tmp;
+  $fp = [$fp].o;
+  $flen = call StrLen($fp);
+  $eq = call StrEq($nptr, $nlen, $fp, $flen);
+  goto Yes if $eq is nonzero;
+  $i = $i + 1;
+  goto Loop;
+  Yes:
+  return 1;
+  No:
+  return 0;
+end
+
+@* String utilities.
+
+Two small subroutines, with |StrLen|, |StrEq| and |StrEqZ| from the tool
+library, form the string library of this program.  |StrEq| and |StrLen| serve the table
+lookups and |AppendCStr|; |StrEqZ| and |StrAfterPrefix| read the
+command line; |NormName| serves both the parser
+(when storing chunk-definition names) and the expander (when normalizing
+reference names for lookup).
+
+The key invariant established by |NormName| is: two chunk names that differ
+only in the amount or kind of whitespace between tokens will normalize to the
+same byte string and therefore be treated as identical.  For example,
+|@<Foo  bar@>| and |@<Foo bar@>| refer to the same chunk.  Whitespace here
+means any byte with value $\le32$.
+
+@ |StrAfterPrefix| returns a pointer to the byte of |$s| immediately after a
+matching null-terminated |$prefix|, or 0 if |$s| does not start with the
+prefix.  |InitDebugMode| uses it to find the feature name in a
+|--debug-feature=NAME| argument.
+
+@<Procedures@>=
+def StrAfterPrefix($s, $prefix) -> $rest:
+  register $c, $pc, $tmp;
+  Loop:
+  $pc = [$prefix].bu;
+  goto Match if $pc is zero;
+  $c = [$s].bu;
+  goto No if $c is zero;
+  $tmp = $c - $pc;
+  goto No if $tmp is nonzero;
+  $s = $s + 1;
+  $prefix = $prefix + 1;
+  goto Loop;
+  Match:
+  return $s;
+  No:
+  return 0;
+end
+
+@ |NormName| copies at most |$slen| bytes from |$src| into |$dst|,
+collapsing interior whitespace runs to a single space and stripping leading
+and trailing whitespace.  Returns the normalized length.
+
+The implementation uses a single flag |$prev_ws| that tracks whether the last
+emitted or skipped character was whitespace.  It starts as~1 to suppress
+leading whitespace without a special case.  The trailing-space trim at
+|Done| handles the one remaining case: a name that ends with whitespace,
+where |$prev_ws| would have already been set but one space byte was emitted.
+
+@<Procedures@>=
+def NormName($src, $slen, $dst) -> $nlen:
+  register $i, $ch, $prev_ws, $tmp;
+  $i = 0;
+  $nlen = 0;
+  $prev_ws = 1;   # pretend leading whitespace already seen
+  Loop:
+  goto Done if $i >=u $slen;
+  $ch = [$src].bu;
+  $src = $src + 1;
+  $i = $i + 1;
+  $tmp = $ch cmpu 32;
+  goto WS if $tmp is nonpos;
+  # Non-whitespace character
+  $prev_ws = 0;
+  [$dst].bu = $ch;
+  $dst = $dst + 1;
+  $nlen = $nlen + 1;
+  goto Loop;
+  WS:
+  goto Loop if $prev_ws is nonzero;  # skip run
+  $prev_ws = 1;
+  [$dst].bu = 32;  # emit single space
+  $dst = $dst + 1;
+  $nlen = $nlen + 1;
+  goto Loop;
+  Done:
+  # Trim trailing space, if any
+  if $nlen is zero:
+    return $nlen;
+  end
+  $tmp = $dst - 1;
+  $ch = [$tmp].bu;
+  $tmp = $ch cmpu 32;
+  if $tmp is nonzero:
+    return $nlen;
+  end
+  return $nlen - 1;
+end
+
+@* The file table and the include stack.
+
+The include mechanism interns each source filename once, records the
+defining file's name on every chunk entry, and loads included files into the
+tail of |SourceBuf| before parsing them recursively.  An include directive
+is recognized only when it occupies an entire code line, possibly with
+leading whitespace and an optional trailing comment.  Each file is loaded at
+most once per build: re-including a file that has already been processed is
+silently ignored, so diamond-shaped include graphs are harmless.  An include that points (directly
+or transitively) at a file currently on the active include stack is a hard
+error.  This chapter keeps the file table and the include stack; the next
+two resolve an include's path and load the file.
+
+@ Each file-table entry stores a pointer and length into |FileNameBuf|
+plus a one-word state flag, set once the file has been loaded.  The names
+stay where they are until the end of the run, so |#line| directives can
+name the defining file of each chunk body.  |$file_cnt| counts the entries, and |$file_name_end| is the first free byte
+of |FileNameBuf|.
+
+@<Constants@>=
+const FILE_ENTRY_SIZE = 24;
+const FILE_TABLE_SIZE = FILE_MAX * FILE_ENTRY_SIZE;
+const FILE_NPTR  = 0;
+const FILE_NLEN  = 8;
+const FILE_STATE = 16;
+const FILE_STATE_LOADED = 1;
+
+@<Data segment@>=
+greg $file_cnt = 0;
+greg $file_name_end = 0;
+
+@ |InitFileTable| makes the main source entry~0 of the file table, under
+the name |InitSourceName| recorded, already loaded and at the bottom of the
+include stack.
+
+@<Procedures@>=
+def InitFileTable():
+  register $dst, $src, $left, $entry, $ch, $tmp;
+  $tmp = $src_name_len + 1;
+  $tmp = $tmp cmpu FILE_NAME_BUF_SIZE;
+  if $tmp is nonneg:
+    call ErrHalt("plmmix-tangle: file name buffer overflow\n");
+  end
+  $dst = $FileNameBuf;
+  $src = $SourceNameBuf;
+  $left = $src_name_len;
+  Loop:
+  goto Done if $left is zero;
+  $ch = [$src].bu;
+  [$dst].bu = $ch;
+  $dst = $dst + 1;
+  $src = $src + 1;
+  $left = $left - 1;
+  goto Loop;
+  Done:
+  [$dst].bu = 0;
+  $file_name_end = $src_name_len + 1;
+  $entry = $FileTable;
+  [$entry + FILE_NPTR].o = $FileNameBuf;
+  [$entry + FILE_NLEN].o = $src_name_len;
+  [$entry + FILE_STATE].o = FILE_STATE_LOADED;
+  $file_cnt = 1;
+  [$IncludeStack].o = 0;
+  $include_depth = 1;
+  return;
+end
+
+@ |FindFileName| returns the file-table index of a name, or $-1$ when the
+name has not been interned.  The table is small (|FILE_MAX| entries), so a
+linear scan suffices.
+
+@<Procedures@>=
+def FindFileName($nptr, $nlen) -> $idx:
+  register $i, $entry, $cptr, $clen, $eq;
+  $i = 0;
+  $entry = $FileTable;
+  Loop:
+  if $i >=u $file_cnt:
+    return -1;
+  end
+  $cptr = [$entry + FILE_NPTR].o;
+  $clen = [$entry + FILE_NLEN].o;
+  $eq = call StrEq($nptr, $nlen, $cptr, $clen);
+  if $eq is nonzero:
+    return $i;
+  end
+  $entry = $entry + FILE_ENTRY_SIZE;
+  $i = $i + 1;
+  goto Loop;
+end
+
+@ |InternFileName| returns the index of a name, adding it to the file table
+first if it is new.  The name is copied into |FileNameBuf|, followed by a
+null byte, and a new entry starts in the not-yet-loaded state.
+
+@<Procedures@>=
+def InternFileName($nptr, $nlen) -> $idx:
+  register $entry, $dst, $src, $left, $tmp, $ch;
+  $idx = call FindFileName($nptr, $nlen);
+  goto Add if $idx is neg;
+  return $idx;
+  Add:
+  $tmp = $file_cnt cmpu FILE_MAX;
+  if $tmp is nonneg:
+    call ErrHalt("plmmix-tangle: too many included files\n");
+  end
+  $tmp = $file_name_end + $nlen;
+  $tmp = $tmp + 1;
+  $tmp = $tmp cmpu FILE_NAME_BUF_SIZE;
+  if $tmp is nonneg:
+    call ErrHalt("plmmix-tangle: file name buffer overflow\n");
+  end
+  $idx = $file_cnt;
+  $entry = $idx * FILE_ENTRY_SIZE;
+  $entry = $FileTable + $entry;
+  $dst = $FileNameBuf + $file_name_end;
+  [$entry + FILE_NPTR].o = $dst;
+  [$entry + FILE_NLEN].o = $nlen;
+  [$entry + FILE_STATE].o = 0;
+  $src = $nptr;
+  $left = $nlen;
+  Copy:
+  goto Done if $left is zero;
+  $ch = [$src].bu;
+  [$dst].bu = $ch;
+  $src = $src + 1;
+  $dst = $dst + 1;
+  $left = $left - 1;
+  goto Copy;
+  Done:
+  [$dst].bu = 0;
+  $file_name_end = $file_name_end + $nlen;
+  $file_name_end = $file_name_end + 1;
+  $file_cnt = $file_cnt + 1;
+  return $idx;
+end
+
+@ |FileIsLoaded| reads an entry's state flag: nonzero once the file has been
+loaded, so a second |include| of it is skipped.
+
+@<Procedures@>=
+def FileIsLoaded($fid) -> $loaded:
+  register $entry;
+  $entry = $fid * FILE_ENTRY_SIZE;
+  $entry = $FileTable + $entry;
+  $loaded = [$entry + FILE_STATE].o;
+  return $loaded;
+end
+
+@ The include stack holds the files being parsed, outermost first; the
+main source is entry~0.  |$IncludeStack| (declared with the octa tables of
+the data segment) holds their file-table indices, and |$include_depth|
+counts them.  |PushIncludeFile| enters a file before it is parsed and reports a
+nesting deeper than |MAX_DEPTH|.
+
+@<Data segment@>=
+greg $include_depth = 0;
+
+@<Procedures@>=
+def PushIncludeFile($fid):
+  register $tmp, $slot;
+  $tmp = $include_depth cmpu MAX_DEPTH;
+  if $tmp is nonneg:
+    call ErrHalt("plmmix-tangle: includes nest deeper than MAX_DEPTH = 64 levels\n");
+  end
+  $slot = $include_depth * 8;
+  $slot = $IncludeStack + $slot;
+  [$slot].o = $fid;
+  $include_depth = $include_depth + 1;
+  return;
+end
+
+@ |PopIncludeFile| leaves the innermost file once its parse is complete.
+
+@<Procedures@>=
+def PopIncludeFile():
+  if $include_depth is zero:
+    return;
+  end
+  $include_depth = $include_depth - 1;
+  return;
+end
+
+@ |FileOnIncludeStack| tells whether a file is still being parsed: an
+|include| of such a file is a cycle.
+
+@<Procedures@>=
+def FileOnIncludeStack($fid) -> $found:
+  register $i, $slot, $cur, $tmp;
+  $found = 0;
+  $i = 0;
+  Loop:
+  if $i >=u $include_depth:
+    return $found;
+  end
+  $slot = $i * 8;
+  $slot = $IncludeStack + $slot;
+  $cur = [$slot].o;
+  $tmp = $cur - $fid;
+  if $tmp is zero:
+    return 1;
+  end
+  $i = $i + 1;
+  goto Loop;
+end
+
+@* Resolving include paths.
+
+|ResolveIncludePath| turns the path written in an |include| into the path
+that names the file.  An absolute path (a leading slash or backslash, or a
+drive letter) is used as written; any other path is taken relative to the
+directory of the including file, whose name is in the file table.
+Backslashes become forward slashes, and |NormalizePath| then gives the
+result its one canonical spelling.  The result is written to |$dst| with a
+trailing null, and its length is returned.
+
+@<Procedures@>=
+def ResolveIncludePath($owner_fid, $rel_ptr, $rel_len, $dst) -> $out_len:
+  register $entry, $src, $src_len, $i, $copy_len, $ch, $tmp, $start;
+  $start = $dst;
+  $entry = $owner_fid * FILE_ENTRY_SIZE;
+  $entry = $FileTable + $entry;
+  $src = [$entry + FILE_NPTR].o;
+  $src_len = [$entry + FILE_NLEN].o;
+  $out_len = 0;
+  goto Absolute if $rel_len is zero;
+  $ch = [$rel_ptr].bu;
+  $tmp = $ch - '\\';
+  goto Slash if $tmp is zero;
+  $tmp = $ch - '/';
+  goto Slash if $tmp is zero;
+  goto Drive;
+  Absolute:
+  Slash:
+  $src = $rel_ptr;
+  $src_len = $rel_len;
+  goto CopyTail;
+  Drive:
+  goto Relative if $rel_len < 2;
+  $ch = [$rel_ptr + 1].bu;
+  $tmp = $ch - ':';
+  goto Relative if $tmp is nonzero;
+  $src = $rel_ptr;
+  $src_len = $rel_len;
+  goto CopyTail;
+  Relative:
+  $i = $src_len;
+  FindBase:
+  goto BaseDone if $i is zero;
+  $i = $i - 1;
+  $ch = [$src + $i].bu;
+  $tmp = $ch - '\\';
+  goto BaseSlash if $tmp is zero;
+  $tmp = $ch - '/';
+  goto FindBase if $tmp is nonzero;
+  BaseSlash:
+  $i = $i + 1;
+  BaseDone:
+  $copy_len = $i + $rel_len;
+  $copy_len = $copy_len + 1;
+  $tmp = $copy_len cmpu PATH_BUF_SIZE;
+  if $tmp is nonneg:
+    call ErrHalt("plmmix-tangle: include path too long\n");
+  end
+  BaseCopy:
+  goto BaseCopied if $i is zero;
+  $ch = [$src].bu;
+  $tmp = $ch - '\\';
+  goto StoreBase if $tmp is nonzero;
+  $ch = '/';
+  StoreBase:
+  [$dst].bu = $ch;
+  $dst = $dst + 1;
+  $src = $src + 1;
+  $i = $i - 1;
+  $out_len = $out_len + 1;
+  goto BaseCopy;
+  BaseCopied:
+  $src = $rel_ptr;
+  $src_len = $rel_len;
+  CopyTail:
+  $copy_len = $out_len + $src_len;
+  $copy_len = $copy_len + 1;
+  $tmp = $copy_len cmpu PATH_BUF_SIZE;
+  if $tmp is nonneg:
+    call ErrHalt("plmmix-tangle: include path too long\n");
+  end
+  TailLoop:
+  goto Done if $src_len is zero;
+  $ch = [$src].bu;
+  $tmp = $ch - '\\';
+  goto StoreTail if $tmp is nonzero;
+  $ch = '/';
+  StoreTail:
+  [$dst].bu = $ch;
+  $dst = $dst + 1;
+  $src = $src + 1;
+  $src_len = $src_len - 1;
+  $out_len = $out_len + 1;
+  goto TailLoop;
+  Done:
+  $out_len = call NormalizePath($start, $out_len);
+  $tmp = $start + $out_len;
+  [$tmp].bu = 0;
+  return $out_len;
+end
+
+@ A file is loaded once, keyed by its resolved path, so one file must have
+one spelling.  |NormalizePath| rewrites a resolved path in place, segment by
+segment: it drops a \.{.} segment and an empty one (a doubled slash), and a
+\.{..} cancels the segment before it.  A leading slash and a drive prefix
+such as \.{C:} stay, and so does a \.{..} with nothing left to cancel (a
+path that climbs above where it started).  Letter case is left alone: on a
+case-insensitive file system \.{A.plw} and \.{a.plw} are still two keys.
+
+Output never outruns input, so the write index |$w| trails the read index
+|$r| and the copy is safe.  Every copied segment that has a successor ends
+in a slash, so when a \.{..} cancels, |LastStart| walks back from that
+slash to where the last segment began.
+
+@<Procedures@>=
+def NormalizePath($p, $len) -> $w:
+  register $r, $e, $n, $ch, $t, $q, $root, $a;
+  $r = 0;
+  $w = 0;
+  $root = 0;
+  goto Loop if $len is zero;
+  $ch = [$p].bu;
+  $t = $ch - '/';
+  goto Drive if $t is nonzero;
+  $r = 1;
+  $w = 1;
+  $root = 1;
+  goto Loop;
+  Drive:
+  goto Loop if $len < 2;
+  $ch = [$p + 1].bu;
+  $t = $ch - ':';
+  goto Loop if $t is nonzero;
+  $r = 2;
+  $w = 2;
+  $root = 2;
+  goto Loop if $len < 3;
+  $ch = [$p + 2].bu;
+  $t = $ch - '/';
+  goto Loop if $t is nonzero;
+  $r = 3;
+  $w = 3;
+  $root = 3;
+  # $r is at the start of a segment; find its end $e.
+  Loop:
+  goto Done if $r >=u $len;
+  $e = $r;
+  SegEnd:
+  goto SegFound if $e >=u $len;
+  $a = $p + $e;
+  $ch = [$a].bu;
+  $t = $ch - '/';
+  goto SegFound if $t is zero;
+  $e = $e + 1;
+  goto SegEnd;
+  SegFound:
+  $n = $e - $r;
+  goto Skip if $n is zero;
+  $a = $p + $r;
+  $ch = [$a].bu;
+  $t = $ch - '.';
+  goto Copy if $t is nonzero;
+  goto Skip if $n == 1;
+  goto Copy if $n != 2;
+  $ch = [$a + 1].bu;
+  $t = $ch - '.';
+  goto Copy if $t is nonzero;
+  # A .. segment: cancel the last output segment, if there is one.
+  goto Copy if $w <=u $root;
+  $q = $w - 1;                    # the slash ending the last segment
+  LastStart:
+  goto LastFound if $q <=u $root;
+  $a = $p + $q;
+  $a = $a - 1;
+  $ch = [$a].bu;
+  $t = $ch - '/';
+  goto LastFound if $t is zero;
+  $q = $q - 1;
+  goto LastStart;
+  LastFound:
+  $t = $w - $q;
+  goto Cancel if $t != 3;       # ".." plus its slash is 3 bytes
+  $a = $p + $q;
+  $ch = [$a].bu;
+  $t = $ch - '.';
+  goto Cancel if $t is nonzero;
+  $ch = [$a + 1].bu;
+  $t = $ch - '.';
+  goto Copy if $t is zero;
+  Cancel:
+  $w = $q;
+  goto Skip;
+  # Copy the segment and, if one follows it, its slash.
+  Copy:
+  goto Copied if $r >=u $e;
+  $a = $p + $r;
+  $ch = [$a].bu;
+  $a = $p + $w;
+  [$a].bu = $ch;
+  $r = $r + 1;
+  $w = $w + 1;
+  goto Copy;
+  Copied:
+  goto Done if $e >=u $len;
+  $a = $p + $w;
+  $ch = '/';
+  [$a].bu = $ch;
+  $w = $w + 1;
+  Skip:
+  $r = $e + 1;
+  goto Loop;
+  Done:
+  return $w;
+end
+
+@* Loading an included file.
+
+|ReadFileIntoSource| opens an included file and reads it whole into the
+free tail of |SourceBuf|, where |$read_bptr| and |$read_blen| describe it
+for the parse; the chunk bodies that point into it stay valid until the
+end of the run, because nothing in |SourceBuf| is ever overwritten.  The
+position of the |include| line is passed in for the error messages,
+|ErrIncOpenMsg| and |ErrIncReadMsg|.  The file is opened in the
+simulator's text-read mode, |TEXT_READ_MODE|.
+
+@<Constants@>=
+const TEXT_READ_MODE  = 0;        # the FOPEN mode for reading a text file
+
+@<Data segment@>=
+greg $read_bptr = 0;
+greg $read_blen = 0;
+byte ErrIncOpenMsg    "cannot open include file ", 0;
+byte ErrIncReadMsg    "cannot read include file ", 0;
+
+@<Procedures@>=
+def ReadFileIntoSource($path_ptr, $path_len, $fptr, $flen, $line):
+  register $tmp, $avail;
+  $tmp = $FOpenArgs;
+  [$tmp].o = $path_ptr;
+  [$tmp + 8].o = TEXT_READ_MODE;
+  $ioReg = $tmp;
+  trap 0, FOPEN, 3;
+  if $ioReg is neg:
+    call ErrHaltPos($fptr, $flen, $line, &ErrIncOpenMsg, $path_ptr, $path_len);
+  end
+  $read_bptr = $SourceBuf + $src_len;
+  $avail = SOURCE_MAX - $src_len;
+  if $avail is zero:
+    call ErrHalt(&ErrSrcFull);
+  end
+  $tmp = $FIOArgs;
+  [$tmp].o = $read_bptr;
+  [$tmp + 8].o = $avail;
+  $ioReg = $tmp;
+  trap 0, FREAD, 3;
+  $read_blen = $ioReg + $avail;
+  goto SizeOk if $read_blen is nonneg;
+  call ErrHaltPos($fptr, $flen, $line, &ErrIncReadMsg, $path_ptr, $path_len);
+  SizeOk:
+  $tmp = $avail;
+  if $read_blen >=u $tmp:
+    call ErrHalt(&ErrSrcFull);
+  end
+  $src_len = $src_len + $read_blen;
+  trap 0, FCLOSE, 3;
+  return;
+end
+
+@ |LoadIncludedFile| carries out one |include|: resolve the path, reject a
+cycle, skip a file already loaded, and otherwise mark the file loaded, read
+it, and parse it on the include stack.  The resolved path is built in
+|ResolvedPathBuf|, and a cycle is reported with |ErrIncCycleMsg|.  The
+chunks of the included file keep a pointer to its name until expansion,
+long after the next include has reused |ResolvedPathBuf|, so |ParsePLW|
+gets the file table's own copy of the name.
+
+@<Data segment@>=
+greg $ResolvedPathBuf[PATH_BUF_SIZE];
+byte ErrIncCycleMsg   "include cycle: file is already being included: ", 0;
+
+@<Procedures@>=
+def LoadIncludedFile($owner_fid, $path_ptr, $path_len, $fptr, $flen, $line):
+  register $fid, $tmp, $entry, $name_ptr;
+  $path_len = call ResolveIncludePath($owner_fid, $path_ptr, $path_len, $ResolvedPathBuf);
+  $fid = call InternFileName($ResolvedPathBuf, $path_len);
+  $tmp = call FileOnIncludeStack($fid);
+  if $tmp is nonzero:
+    call ErrHaltPos($fptr, $flen, $line, &ErrIncCycleMsg, $ResolvedPathBuf, $path_len);
+  end
+  $tmp = call FileIsLoaded($fid);
+  if $tmp is nonzero:
+    return;            # already included earlier in the build; silently skip
+  end
+  $entry = $fid * FILE_ENTRY_SIZE;
+  $entry = $FileTable + $entry;
+  [$entry + FILE_STATE].o = FILE_STATE_LOADED;
+  call PushIncludeFile($fid);
+  call ReadFileIntoSource($ResolvedPathBuf, $path_len, $fptr, $flen, $line);
+  $name_ptr = [$entry + FILE_NPTR].o;
+  call ParsePLW($read_bptr, $read_blen, $fid, $name_ptr, $path_len);
+  call PopIncludeFile();
+  return;
+end
+
+@* Recognising include and debug lines.
+
+Two kinds of line in a code body are directives rather than code.  An
+|include "path";| line, alone on its line, pulls another web in at that
+point; |MatchIncludeLine| recognises it and extracts the path.  A
+whole-line |@@debug|, |@@debug(name)| or |@@end| opens or closes a
+debug-only span; |MatchDebugCtl|, from the tool library, classifies
+such a line, for the parser, which tracks open spans, and for the
+expander, which hides or keeps them.  Both probes run only at the start of a
+line in a code body.
+
+@ |MatchIncludeLine| copies the quoted path to |$path_dst| (the parser
+passes |IncludePathBuf|) and reports through three globals: |$match_next|
+is where the scan resumes, past the directive's line; |$match_path_len| is
+the length of the path; and |$match_line_inc| is~1 when the directive's
+newline was consumed.  Only the whole word |include| starts a directive:
+when the seven letters are followed by a byte that may continue an
+identifier (|IsIdentCont|, from the tool library), the line starts with some other identifier, such as
+|included| or a label |includeLoop|, and is code.  A line that starts with
+the word |include| but is not a well-formed directive is reported with
+|ErrIncMalformedMsg|.  The double
+quote is named |ASCII_DQUOTE|; the output helpers use it too.
+
+@<Constants@>=
+const ASCII_DQUOTE    = 34;       # the double-quote byte
+
+@<Data segment@>=
+greg $IncludePathBuf[PATH_BUF_SIZE];
+greg $match_next = 0;
+greg $match_path_len = 0;
+greg $match_line_inc = 0;
+byte ErrIncMalformedMsg "malformed include directive; the form is: include <quoted path>;", 0;
+
+@<Procedures@>=
+def MatchIncludeLine($scan, $send, $path_dst, $fptr, $flen, $line) -> $matched:
+  register $cur, $ch, $tmp;
+  $matched = 0;
+  $match_next = $scan;
+  $match_path_len = 0;
+  $match_line_inc = 0;
+  $cur = $scan;
+  SkipWS:
+  goto No if $cur >=u $send;
+  $ch = [$cur].bu;
+  $tmp = $ch - ' ';
+  goto StepWS if $tmp is zero;
+  $tmp = $ch - '\t';
+  goto StepWS if $tmp is zero;
+  goto Keyword;
+  StepWS:
+  $cur = $cur + 1;
+  goto SkipWS;
+  Keyword:
+  $tmp = $send - $cur;
+  goto No if $tmp < 7;
+  $ch = [$cur].bu;      $tmp = $ch - 'i'; goto No if $tmp is nonzero;
+  $ch = [$cur + 1].bu;  $tmp = $ch - 'n'; goto No if $tmp is nonzero;
+  $ch = [$cur + 2].bu;  $tmp = $ch - 'c'; goto No if $tmp is nonzero;
+  $ch = [$cur + 3].bu;  $tmp = $ch - 'l'; goto No if $tmp is nonzero;
+  $ch = [$cur + 4].bu;  $tmp = $ch - 'u'; goto No if $tmp is nonzero;
+  $ch = [$cur + 5].bu;  $tmp = $ch - 'd'; goto No if $tmp is nonzero;
+  $ch = [$cur + 6].bu;  $tmp = $ch - 'e'; goto No if $tmp is nonzero;
+  $cur = $cur + 7;
+  goto Malformed if $cur >=u $send;
+  $ch = [$cur].bu;
+  $tmp = $ch cmpu 32;
+  goto Gap if $tmp is nonpos;
+  # A byte that continues an identifier: the line starts with a longer word.
+  $tmp = call IsIdentCont($ch);
+  goto No if $tmp is nonzero;
+  goto Malformed;
+  Gap:
+  goto Malformed if $cur >=u $send;
+  $ch = [$cur].bu;
+  $tmp = $ch - ' ';
+  goto GapStep if $tmp is zero;
+  $tmp = $ch - '\t';
+  goto GapStep if $tmp is zero;
+  goto Quote;
+  GapStep:
+  $cur = $cur + 1;
+  goto Gap;
+  Quote:
+  $tmp = $ch - ASCII_DQUOTE;
+  goto Malformed if $tmp is nonzero;
+  $cur = $cur + 1;
+  Path:
+  goto Malformed if $cur >=u $send;
+  $ch = [$cur].bu;
+  $tmp = $ch - ASCII_DQUOTE;
+  goto AfterQuote if $tmp is zero;
+  $tmp = $ch - '\n';
+  goto Malformed if $tmp is zero;
+  $tmp = $match_path_len + 1;
+  $tmp = $tmp cmpu PATH_BUF_SIZE;
+  if $tmp is nonneg:
+    call ErrHalt("plmmix-tangle: include path too long\n");
+  end
+  $path_dst[$match_path_len].bu = $ch;
+  $match_path_len = $match_path_len + 1;
+  $cur = $cur + 1;
+  goto Path;
+  AfterQuote:
+  $cur = $cur + 1;
+  AfterWS:
+  goto Malformed if $cur >=u $send;
+  $ch = [$cur].bu;
+  $tmp = $ch - ' ';
+  goto AfterStep if $tmp is zero;
+  $tmp = $ch - '\t';
+  goto AfterStep if $tmp is zero;
+  goto Semi;
+  AfterStep:
+  $cur = $cur + 1;
+  goto AfterWS;
+  Semi:
+  $tmp = $ch - ';';
+  goto Malformed if $tmp is nonzero;
+  $cur = $cur + 1;
+  Tail:
+  goto Done if $cur >=u $send;
+  $ch = [$cur].bu;
+  $tmp = $ch - ' ';
+  goto TailStep if $tmp is zero;
+  $tmp = $ch - '\t';
+  goto TailStep if $tmp is zero;
+  $tmp = $ch - '#';
+  goto Comment if $tmp is zero;
+  $tmp = $ch - '\n';
+  goto DoneNL if $tmp is zero;
+  goto Malformed;
+  TailStep:
+  $cur = $cur + 1;
+  goto Tail;
+  Comment:
+  $cur = $cur + 1;
+  CommentLoop:
+  goto Done if $cur >=u $send;
+  $ch = [$cur].bu;
+  $tmp = $ch - '\n';
+  goto DoneNL if $tmp is zero;
+  $cur = $cur + 1;
+  goto CommentLoop;
+  DoneNL:
+  $cur = $cur + 1;
+  $match_line_inc = 1;
+  Done:
+  $path_dst[$match_path_len].bu = 0;
+  $matched = 1;
+  $match_next = $cur;
+  return $matched;
+  Malformed:
+  call ErrHaltPos($fptr, $flen, $line, &ErrIncMalformedMsg, 0, 0);
+  No:
+  return $matched;
+end
+
+@* Chunk table operations.
+
+The chunk table is a flat array of fixed-size 56-byte entries,
+one per definition, and one more for each \.{include} line inside a
+definition: the parser stores the body before the line, when there is
+any, as an entry of its own, and the rest of the body after the
+included file as another.  Multiple entries may share the same normalized name,
+arising from repeated append definitions (same name, multiple bodies);
+|ExpandChunk| iterates over \emph{all} matching entries in definition order,
+concatenating their bodies.
+
+@ Each chunk table entry records where the chunk's name and body live in the
+fixed buffers, together with its defining file and the source line on
+which its body starts.  Seven 64-bit fields are packed into 56 bytes:
+
+\begin{center}
+\begin{tabular}{@{}rll@{}}
+\toprule
+\textbf{Offset} & \textbf{Field} & \textbf{Meaning} \\
+\midrule
+0  & |CH_NPTR| & pointer into |NameBuf| (normalized name start) \\
+8  & |CH_NLEN| & byte length of the normalized name \\
+16 & |CH_BPTR| & pointer into |SourceBuf| (raw body start) \\
+24 & |CH_BLEN| & byte length of the raw body \\
+32 & |CH_LINE| & source line of the first body byte \\
+40 & |CH_FPTR| & pointer into |FileNameBuf| for the defining source file \\
+48 & |CH_FLEN| & byte length of that source-file name \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The body is \emph{not} copied: |CH_BPTR| and |CH_BLEN| describe a slice of
+the immutable |SourceBuf|.  Only the name is copied (and normalized) into
+|NameBuf|, because normalization changes whitespace and the definition
+spelling may differ from the reference spelling.  The only memory used per
+definition beyond the entry itself is that name.  |$chunk_cnt| counts the
+entries, and |$chunk_cap| is the number the table has room for.
+
+@<Constants@>=
+const CHUNK_ENTRY_SIZE = 56;
+# Field byte offsets within a chunk entry:
+const CH_NPTR = 0;    # pointer into NameBuf  (8 bytes)
+const CH_NLEN = 8;    # name length            (8 bytes)
+const CH_BPTR = 16;   # pointer into SourceBuf (8 bytes)
+const CH_BLEN = 24;   # body length            (8 bytes)
+const CH_LINE = 32;   # source line of the first body byte
+const CH_FPTR = 40;   # defining source-file pointer into FileNameBuf
+const CH_FLEN = 48;   # defining source-file name length
+
+@<Data segment@>=
+greg $chunk_cnt = 0;
+greg $chunk_cap = 0;
+
+@ |FindChunk| returns the 0-based index of the \emph{first} entry whose
+normalized name matches the argument, or $-1$ if no match is found.
+|ExpandChunk|, which wants all matching entries, scans the table itself.
+
+@<Procedures@>=
+def FindChunk($nptr, $nlen) -> $idx:
+  register $i, $entry, $cptr, $clen, $eq;
+  $i = 0;
+  $entry = $ChunkTable;
+  Loop:
+  if $i >=u $chunk_cnt:
+    return -1;
+  end
+  $cptr = [$entry].o;              # CH_NPTR = 0
+  $clen = [$entry + CH_NLEN].o;
+  $eq = call StrEq($nptr, $nlen, $cptr, $clen);
+  if $eq is nonzero:
+    return $i;
+  end
+  $entry = $entry + CHUNK_ENTRY_SIZE;
+  $i = $i + 1;
+  goto Loop;
+end
+
+@ |AddChunk| appends one entry to the chunk table.  The caller is responsible
+for having already normalized the name and appended it to |NameBuf|; the
+|$nptr| and |$nlen| arguments point into |NameBuf|.  The body pointer
+|$bptr| points into |SourceBuf|.
+
+A full table (at first an empty one, of no entries) is replaced by one
+twice as large: the entries are copied, octa by octa, to a new table from
+the arena, and the old one is abandoned, so all the tables ever taken are
+together no more than twice the last.  Only the parser adds entries, and
+it holds no pointer into the table; the expander, which does, starts when
+the table is complete.
+
+@<Procedures@>=
+def AddChunk($nptr, $nlen, $bptr, $blen, $line, $fptr, $flen):
+  register $entry, $tmp, $new;
+  goto Room if $chunk_cnt <u $chunk_cap;
+  $chunk_cap = $chunk_cap * 2;
+  if $chunk_cap is zero:
+    $chunk_cap = CHUNK_INIT;
+  end
+  $tmp = $chunk_cap * CHUNK_ENTRY_SIZE;
+  $new = call Alloc($tmp);
+  $tmp = $chunk_cnt * CHUNK_ENTRY_SIZE;
+  Copy:
+  goto Copied if $tmp is zero;
+  $tmp = $tmp - 8;
+  $entry = [$ChunkTable + $tmp].o;
+  [$new + $tmp].o = $entry;
+  goto Copy;
+  Copied:
+  $ChunkTable = $new;
+  Room:
+  $entry = $chunk_cnt * CHUNK_ENTRY_SIZE;
+  $entry = $entry + $ChunkTable;
+  [$entry].o            = $nptr;    # CH_NPTR
+  [$entry + CH_NLEN].o  = $nlen;
+  [$entry + CH_BPTR].o  = $bptr;
+  [$entry + CH_BLEN].o  = $blen;
+  [$entry + CH_LINE].o  = $line;
+  [$entry + CH_FPTR].o  = $fptr;
+  [$entry + CH_FLEN].o  = $flen;
+  $chunk_cnt = $chunk_cnt + 1;
+  return;
+end
+
+@* Parsing the literate web source.
+
+|ParsePLW| makes one forward pass over its file's text in |SourceBuf|,
+recognizing the sigils and building the chunk table.  It is a two-state machine:
+
+\begin{description}
+  \item[State 0 --- prose.]  Bytes are silently ignored.  The parser watches
+    for an |@| sigil that begins a code chunk definition.
+  \item[State 1 --- code.]  Bytes advance the body-end marker |$bend|.  A
+    new chunk-definition sigil or a prose-section sigil flushes the current chunk to
+    the table and either starts a new chunk or returns to prose state.
+\end{description}
+
+The body of each chunk is represented as a \emph{pointer range}
+$[\mathit{bstart},\mathit{bend})$ into |SourceBuf|.  No body text is copied;
+|AddChunk| records only the two pointers.
+
+\emph{Tangling note.}  The six subchunks that follow are one procedure,
+split for the narrative: they share a single flat label namespace
+(|PMain|, |At|, |Done|, |ChunkBracket|, \dots), and jumps cross subchunk
+boundaries freely, so a subchunk read alone uses labels that its siblings
+define.  Only the first falls through into the second; every other
+subchunk ends in a jump or a halt.  The subchunk names say ``at-sign''
+rather than using a literal at-sign, so the headings remain safe to edit
+without accidentally introducing an |@@>| terminator.
+
+@ The key state variables are:
+
+\begin{description}
+  \item[|$scan|, |$send|] Read cursor and one-past-end of |SourceBuf|.
+  \item[|$state|] 0~for prose, 1~for code.
+  \item[|$bstart|, |$bend|] Start and current end of the open chunk body,
+    both pointing into |SourceBuf|.  In code state, every non-|@| byte
+    advances |$bend| to |$scan|.
+  \item[|$cur_nptr|, |$cur_nlen|, |$cur_line|] Name pointer, name length,
+    and body-start line of the chunk currently being accumulated: the line
+    after the definition's equals sign when a newline follows it (as it
+    usually does), and after an include, the line after the include.
+  \item[|$line_no|] Current source line (1-based), incremented on every
+    newline byte.  Copied to |$cur_line|, which goes to |CH_LINE| and the
+    |#line| directives.
+  \item[|$line_start|] 1 when |$scan| is at the start of a line, where the
+    include and debug probes run.
+  \item[|$at_line|] The line of the |@| being classified, for diagnostics.
+  \item[|$debug_open|, |$debug_line|] Whether a whole-line |@@debug| span
+    is open in code, and the line that opened it.
+  \item[|$comment_active|] 1 once a |#| has been seen on the current code
+    line.
+\end{description}
+
+The variable group |$ns|, |$nr|, |$nlen| is scratch used only while scanning
+a chunk name between |@<| and |@>|; |$inc_match|, |$inc_len|, |$inc_lines|
+and |$dbg_kind| hold the probes' results.
+
+@<Procedures@>=
+def ParsePLW($src_ptr, $src_len, $file_id, $file_ptr, $file_len):
+  register $scan, $send, $state, $bstart, $bend;
+  register $cur_nptr, $cur_nlen, $cur_line;
+  register $ch, $next, $tmp, $line_no, $at_line;
+  register $ns, $nr, $nlen;   # name scratch: start, raw len, normalized len
+  register $line_start, $inc_match, $inc_len, $inc_lines;
+  register $debug_open, $debug_line, $comment_active, $dbg_kind;
+  @<ParsePLW: initialize scan state@>
+  @<ParsePLW: main scan loop@>
+  @<ParsePLW: classify the sigil after an at-sign@>
+  @<ParsePLW: transition to prose state@>
+  @<ParsePLW: process chunk bracket@>
+  Done:
+  @<ParsePLW: flush final chunk and return@>
+end
+
+@ Initialization sets |$scan| to the start of |SourceBuf| and |$send| to one
+past the last valid byte.  Both |$bstart| and |$bend| begin at the same
+position; they diverge when the first code chunk opens.  |$debug_line|
+is read only while a span is open, and the span sets it, but it is set
+here too, so that no read of it sees an unwritten register.
+
+@<ParsePLW: initialize scan state@>=
+$scan   = $src_ptr;
+$send   = $src_ptr + $src_len;
+$state  = 0;
+$bstart = $src_ptr;
+$bend   = $src_ptr;
+$cur_nptr = 0;
+$cur_nlen = 0;
+$cur_line = 0;
+$line_no = 1;
+$line_start = 1;
+$debug_open = 0;
+$debug_line = 0;
+$comment_active = 0;
+
+@ In the main loop each byte falls into one of three cases: the |@| sigil
+(jump to |At|), a newline (increment |$line_no|), or any other byte.  In
+prose state other bytes are discarded.  In code state they advance |$bend|
+to include the current byte in the open body, and a |#| is remembered in
+|$comment_active| until the end of its line, so that a prose sigil after it
+can be asked about (see the transition to prose state).
+
+At the start of each line in code state two probes run first.  If
+|MatchIncludeLine| finds an include directive, the body so far is flushed
+as a piece of the chunk, the included file is loaded and parsed, and the
+rest of the body becomes a new piece of the same chunk, from the line after
+the directive, so that its |#line| directive is right.  An include inside
+an open |@@debug| span is an error (|ErrDebugSpanBoundary|): the expander
+follows a span only within one piece, so the span's text after the
+include would be copied into every tangle, its |@@end| with it, and the
+included file would be loaded whether or not the span is kept.  Otherwise
+|MatchDebugCtl| classifies the line as a whole-line |@@debug|,
+|@@debug(name)| or |@@end| control, or neither, and |$debug_open| and
+|$debug_line| follow it.  The expander drops a control line whole, and
+whatever follows the control word on it is ignored, so the parser reads
+no sigil there either: the line, its newline included, joins the body as
+it stands and the scan resumes at the next line.  An |@@end| with no
+span open is no control to the expander, which copies it as code; the
+parser reads it as code too.
+
+@<ParsePLW: main scan loop@>=
+PMain:
+goto Done if $scan >=u $send;
+goto ReadByte if $state is zero;
+goto ReadByte if $line_start is zero;
+$inc_match = call MatchIncludeLine($scan, $send, $IncludePathBuf, $file_ptr, $file_len, $line_no);
+goto DebugCtlProbe if $inc_match is zero;
+goto IncNotInDebug if $debug_open is zero;
+call ErrDebugSpanBoundary($file_ptr, $file_len, $line_no, $debug_line, &ErrDebugIncludeMsg);
+IncNotInDebug:
+$inc_len = $match_path_len;
+$inc_lines = $match_line_inc;
+$tmp = $scan - $bstart;
+goto IncNoFlush if $tmp is zero;
+call AddChunk($cur_nptr, $cur_nlen, $bstart, $tmp, $cur_line, $file_ptr, $file_len);
+IncNoFlush:
+$scan = $match_next;
+call LoadIncludedFile($file_id, $IncludePathBuf, $inc_len, $file_ptr, $file_len, $line_no);
+$bstart = $scan;
+$bend = $scan;
+$line_no = $line_no + $inc_lines;
+$cur_line = $line_no;
+$line_start = 1;
+goto PMain;
+DebugCtlProbe:
+$dbg_kind = call MatchDebugCtl($scan, $send);
+goto ReadByte if $dbg_kind is zero;
+goto DebugCtlEnd if $dbg_kind == 2;
+$debug_open = 1;
+$debug_line = $line_no;
+goto CtlLine;
+DebugCtlEnd:
+goto ReadByte if $debug_open is zero;
+$debug_open = 0;
+CtlLine:
+goto CtlLineEnd if $scan >=u $send;
+$ch = [$scan].bu;
+$scan = $scan + 1;
+goto CtlLine if $ch != '\n';
+$line_no = $line_no + 1;
+CtlLineEnd:
+$bend = $scan;
+$comment_active = 0;
+goto PMain;
+ReadByte:
+$ch = [$scan].bu;
+$scan = $scan + 1;
+$tmp = $ch - '@';
+goto At if $tmp is zero;
+# Regular character
+goto Regular if $state is zero;
+$bend = $scan;
+$tmp = $ch cmp '#';
+goto Regular if $tmp is nonzero;
+$comment_active = 1;
+Regular:
+$tmp = $ch - '\n';
+goto RegularNoNL if $tmp is nonzero;
+$line_no = $line_no + 1;
+$line_start = 1;
+$comment_active = 0;
+goto PMain;
+RegularNoNL:
+$line_start = 0;
+goto PMain;
+
+@ After seeing |@|, the parser reads one more byte to classify the sigil.
+There are four cases: the doubled at-sign (|IsDoubledAt|, from the tool
+library; kept in a code body as it stands, and |ExpandBody| turns it into
+one |@|), at-star or whitespace (starts a prose
+section), at-angle (opens a chunk name bracket), and anything else (|@| is
+literal in code and ignored in prose).  An |@| that is the last byte of the
+source is reported with |ErrBareAtMsg|.
+
+@<Data segment@>=
+byte ErrBareAtMsg     "source ends with a bare @@", 0;
+
+@<ParsePLW: classify the sigil after an at-sign@>=
+At:
+# $scan now points just past the '@'
+$at_line = $line_no;
+if $scan >=u $send:
+  # A bare '@' at end of file is always a truncated sigil.
+  call ErrHaltPos($file_ptr, $file_len, $at_line, &ErrBareAtMsg, 0, 0);
+end
+$next = [$scan].bu;
+
+# @@@@ --- literal @@
+$tmp = $scan - 1;
+$tmp = call IsDoubledAt($tmp, $send);
+goto AtAt if $tmp is nonzero;
+
+# @@* or @@<whitespace> --- prose section
+$tmp = $next - '*';
+goto StartProse if $tmp is zero;
+$tmp = $next cmpu 32;
+goto StartProse if $tmp is nonpos;
+
+# @@< --- chunk reference or definition
+$tmp = $next - '<';
+goto ChunkBracket if $tmp is zero;
+
+# Other @@x --- treat @@ as literal in code, skip in prose
+goto PMain if $state is zero;
+$bend = $scan;   # '@' was at $scan-1; body extends to include it
+$line_start = 0;
+goto PMain;
+
+AtAt:
+# @@ in code is part of the body (ExpandBody handles the escaping)
+$scan = $scan + 1;   # skip second @@
+goto PMain if $state is zero;
+$bend = $scan;
+$line_start = 0;
+goto PMain;
+
+@ When a prose-section sigil (at-star or at-whitespace) is seen, the parser
+flushes the currently open chunk (if any) to the chunk table before entering
+prose state.  The body length is |$bend - $bstart|; a zero-length body is
+valid.  After flushing, at-star skips the rest of the heading line so that
+the section title does not accidentally resemble a sigil.
+
+Two checks come first.  A prose sigil in code while a |@@debug| span is
+still open would break the span: the rest of the span would go to a fresh
+section with no memory of the pending hide, and debug-only code would leak
+into a release tangle.  That is fatal (|ErrDebugSpanBoundary|), and a
+chunk-definition sigil gets the same check.  And a prose sigil inside a
+comment was almost certainly meant as part of the comment, not as the end
+of the chunk: |WarnCommentAtSpace| warns, so that the author can escape it
+with a doubled at-sign.  Only a line that holds a |#| before the sigil
+(|$comment_active|) can hold a comment, and for such a line
+|InCommentAt| reads the body piece from its start to decide.
+
+@<ParsePLW: transition to prose state@>=
+StartProse:
+goto SPCheckComment if $state is zero;
+goto SPCheckComment if $debug_open is zero;
+call ErrDebugSpanBoundary($file_ptr, $file_len, $at_line, $debug_line, &ErrDebugBoundaryMsg);
+SPCheckComment:
+goto SPNoWarn if $comment_active is zero;
+$tmp = $scan - 1;
+$tmp = call InCommentAt($bstart, $tmp);
+goto SPNoWarn if $tmp is zero;
+call WarnCommentAtSpace($file_ptr, $file_len, $at_line);
+SPNoWarn:
+# Transition to prose state; flush any open chunk
+goto FlushDone if $state is zero;
+goto FlushDone if $cur_nlen is zero;
+$tmp = $bend - $bstart;   # body length
+call AddChunk($cur_nptr, $cur_nlen, $bstart, $tmp, $cur_line, $file_ptr, $file_len);
+FlushDone:
+$state = 0;
+$line_start = 0;
+# Skip the rest of the heading line (for @@*)
+$tmp = $next - '*';
+goto PMain if $tmp is nonzero;
+SkipHeading:
+goto PMain if $scan >=u $send;
+$ch = [$scan].bu;
+$scan = $scan + 1;
+$tmp = $ch - '\n';
+goto HeadingNL if $tmp is zero;
+goto SkipHeading;
+HeadingNL:
+$line_no = $line_no + 1;
+goto PMain;
+
+@ When |@<| is seen, the parser finds the closing |@>| with
+|ChunkNameLength|, from the tool library, which steps over a doubled
+at-sign inside the name, and counts the newlines of the name into
+|$line_no|.  The raw name occupies bytes from |$ns| up to but not
+including the two closing sigil bytes.  The byte immediately after |@>| determines whether this is a
+definition (the closing sigil followed by |=|) or a reference (no |=|).
+
+For a \emph{definition}: flush any open chunk, normalize the name into
+|NameBuf|, set |$bstart| just after the |=| (skipping an optional newline),
+and enter code state.
+
+For a \emph{reference} inside code: include the full sigil text in the
+current body by advancing |$bend|; |ExpandBody| will recurse into it later.
+References in prose state are silently ignored.  A name that is never
+closed is reported with |ErrUnclosedMsg|; the expander reports it too.
+The name gets |$nr| bytes of room, because |NormName| writes at
+most |$nr| bytes (normalization only shrinks).
+
+@<Data segment@>=
+byte ErrUnclosedMsg   "unclosed @@< (no matching @@>)", 0;
+
+@<ParsePLW: process chunk bracket@>=
+ChunkBracket:
+$scan = $scan + 1;   # skip '<'
+$ns = $scan;         # name starts here
+$nr = call ChunkNameLength($ns, $send);
+goto Unclosed if $nr is neg;
+$next = $ns + $nr;   # the closing sigil
+NameLines:
+goto NameClosed if $scan >=u $next;
+$ch = [$scan].bu;
+$scan = $scan + 1;
+goto NameLines if $ch != '\n';
+$line_no = $line_no + 1;
+goto NameLines;
+NameClosed:
+$scan = $next + 2;   # past the closing sigil
+
+# Is the next character '='?
+goto ChunkRef if $scan >=u $send;
+$ch = [$scan].bu;
+$tmp = $ch - '=';
+goto ChunkRef if $tmp is nonzero;
+
+# --- Chunk definition (at-angle name at-angle-equals) ---
+$scan = $scan + 1;   # skip '='
+# Skip optional newline immediately after '='
+goto NoNL if $scan >=u $send;
+$ch = [$scan].bu;
+$tmp = $ch - '\n';
+goto NoNL if $tmp is nonzero;
+$scan = $scan + 1;
+$line_no = $line_no + 1;
+NoNL:
+# The debug-span check of StartProse, for a chunk definition.
+goto CBNoDebugFatal if $state is zero;
+goto CBNoDebugFatal if $debug_open is zero;
+call ErrDebugSpanBoundary($file_ptr, $file_len, $at_line, $debug_line, &ErrDebugBoundaryMsg);
+CBNoDebugFatal:
+# Flush previous chunk if open
+goto NoFlush if $state is zero;
+goto NoFlush if $cur_nlen is zero;
+$tmp = $bend - $bstart;
+call AddChunk($cur_nptr, $cur_nlen, $bstart, $tmp, $cur_line, $file_ptr, $file_len);
+NoFlush:
+# Normalize and store the name in NameBuf.
+$tmp = call NameRoom($nr);
+$nlen = call NormName($ns, $nr, $tmp);
+$cur_nptr = $tmp;
+$cur_nlen = $nlen;
+$cur_line = $line_no;  # $line_no already accounts for the optional newline after '='
+$name_end = $name_end + $nlen;
+$bstart = $scan;
+$bend   = $scan;
+$state  = 1;
+$line_start = 1;
+goto PMain;
+
+ChunkRef:
+# chunk-ref inside code: body includes the whole sigil text
+goto PMain if $state is zero;
+$bend = $scan;
+$line_start = 0;
+goto PMain;
+
+Unclosed:
+call ErrHaltPos($file_ptr, $file_len, $at_line, &ErrUnclosedMsg, 0, 0);
+
+@ At end of input, any chunk still open is flushed.  A zero-length final
+chunk (a definition marker immediately followed by end-of-file) is still recorded,
+since an empty body is a valid definition.
+
+@<ParsePLW: flush final chunk and return@>=
+if $state is nonzero:
+  if $cur_nlen is nonzero:
+    $tmp = $bend - $bstart;
+    call AddChunk($cur_nptr, $cur_nlen, $bstart, $tmp, $cur_line, $file_ptr, $file_len);
+  end
+end
+return;
+
+@* Expanding chunks.
+
+Expansion is driven by three procedures, of which |ExpandChunk| and
+|ExpandBody| are mutually recursive.
+
+|ExpandRoot| chooses the starting point: if a chunk named |Program| exists it
+expands that alone.  Otherwise every name that no chunk refers to is a
+root, and the roots are expanded in the order of their first definitions;
+a chunk that some other chunk refers to comes out only where it is
+referred to.  This fallback mode lets small \.{.plw} files omit the
+|@<Program@>| root.
+
+|ExpandChunk| is the indirection layer: given a name, it finds \emph{all}
+table entries with that name and calls |ExpandBody| on each in sequence,
+implementing the append semantics of multiple definitions sharing the same name.
+
+|ExpandBody| does the byte-by-byte scan of a raw body slice.  Regular bytes
+and |@@| escapes are emitted directly.  Every chunk-reference sigil triggers a
+recursive call to |ExpandChunk|, and a |#line| directive is emitted after each
+such call to reset the compiler's notion of the current source position.
+
+A depth counter passed through the call chain limits recursion to |MAX_DEPTH|
+levels, catching cycles before the stack overflows.  For example, if chunk~A
+references chunk~B and B references~A, the counter reaches |MAX_DEPTH| and
+|ErrHalt| terminates the program.  The message names the depth limit and
+suggests a cycle, because a legitimately deeper nesting is just as possible.
+
+@ |ExpandRoot| looks for the root under the name |RootChunk|, which is
+|ROOT_LEN| bytes long.  Without it, the roots are found by expanding
+first: every name is expanded once, in definition order, and its output
+thrown away as soon as it is written, while |ExpandBody| marks in |ChunkRefd| each chunk a
+reference reaches (by the index of its first entry).  Then each name
+that is still unmarked is expanded for real.  An entry stands for its
+name only when |FindChunk| returns its own index, that is, when it is
+the first entry of its name; the lookup cannot fail, because the entry's
+own name matches.  The trial run reports an undefined chunk or a cycle
+just as the real one would.  |$out_end| is put back
+after each name, not once after them all: a chunk that several roots
+share is written by each root and once more as a name of its own, so
+the trial output of all names together can outgrow |OUT_MAX| although
+the real output fits, while one name's trial output is never longer
+than the real output that contains it.  Only a reference
+that is copied is marked: a chunk referred to only from a hidden debug
+block is a root of its own.  |ChunkRefd| holds one byte for each
+entry of the chunk table; it is carved from the arena here, when the
+table is complete, and starts out zero like all of the arena.
+
+@<Constants@>=
+const ROOT_LEN = 7;   # strlen("Program")
+
+@<Data segment@>=
+byte RootChunk "Program", 0;
+
+@<Procedures@>=
+def ExpandRoot():
+  register $rptr, $rlen, $idx, $i, $entry, $np, $nl, $found, $tmp, $pass;
+  $ChunkRefd = call Alloc($chunk_cnt);
+  # Look for a chunk named "Program"
+  $rptr = &RootChunk;
+  $rlen = ROOT_LEN;
+  $idx = call FindChunk($rptr, $rlen);
+  goto Concat if $idx is neg;
+  # Found: expand it
+  call ExpandChunk($rptr, $rlen, 0);
+  return;
+  Concat:
+  # No root: pass 0 marks the referenced chunks, pass 1 expands the others.
+  $pass = 0;
+  CPass:
+  $i = 0;
+  $entry = $ChunkTable;
+  CLoop:
+  goto CPassDone if $i >=u $chunk_cnt;
+  $np = [$entry].o;
+  $nl = [$entry + CH_NLEN].o;
+  $found = call FindChunk($np, $nl);
+  goto CNext if $found <u $i;
+  goto CExpand if $pass is zero;
+  $tmp = $ChunkRefd + $i;
+  $tmp = [$tmp].bu;
+  goto CNext if $tmp is nonzero;
+  CExpand:
+  call ExpandChunk($np, $nl, 0);
+  goto CNext if $pass is nonzero;
+  $out_end = 0;                   # the trial output is thrown away
+  CNext:
+  $entry = $entry + CHUNK_ENTRY_SIZE;
+  $i = $i + 1;
+  goto CLoop;
+  CPassDone:
+  goto CReturn if $pass is nonzero;
+  $pass = 1;
+  goto CPass;
+  CReturn:
+  return;
+end
+
+@ |ExpandChunk| finds all entries for the given name and expands their bodies
+in order, each after a |#line| directive that names the chunk, its file and
+the line on which the body starts.  Both callers have already looked the
+name up, so the final check that some entry matched is only a safeguard:
+the error an author sees for an undefined chunk comes from |ExpandBody|,
+with the position of the reference.
+
+@<Procedures@>=
+def ExpandChunk($nptr, $nlen, $depth):
+  register $i, $entry, $cptr, $clen, $bptr, $blen, $eq, $found, $tmp, $line, $file_ptr, $file_len;
+  $tmp = $depth cmpu MAX_DEPTH;
+  if $tmp is nonneg:
+    call ErrHalt("plmmix-tangle: chunk references nest deeper than MAX_DEPTH = 64 levels (a chunk cycle?)\n");
+  end
+  $found = 0;
+  $i = 0;
+  $entry = $ChunkTable;
+  Loop:
+  goto Done if $i >=u $chunk_cnt;
+  $cptr = [$entry].o;
+  $clen = [$entry + CH_NLEN].o;
+  $eq = call StrEq($nptr, $nlen, $cptr, $clen);
+  goto Next if $eq is zero;
+  $found = 1;
+  $bptr = [$entry + CH_BPTR].o;
+  $blen = [$entry + CH_BLEN].o;
+  $line = [$entry + CH_LINE].o;
+  $file_ptr = [$entry + CH_FPTR].o;
+  $file_len = [$entry + CH_FLEN].o;
+  call EmitLineDirective($cptr, $clen, $file_ptr, $file_len, $line);
+  $tmp = $depth + 1;
+  call ExpandBody($cptr, $clen, $file_ptr, $file_len, $bptr, $blen, $tmp, $line);
+  Next:
+  $entry = $entry + CHUNK_ENTRY_SIZE;
+  $i = $i + 1;
+  goto Loop;
+  Done:
+  if $found is nonzero:
+    return;
+  end
+  call ErrHalt("plmmix-tangle: referenced chunk never defined\n");
+  return;
+end
+
+@ |ExpandBody| scans a raw body slice byte by byte, from |$bptr| to |$end|.
+The body text was recorded verbatim from |SourceBuf|, including any
+chunk-reference sigils.  The expander acts on three kinds of sigil:
+whole-line debug controls, which it recognises with the parser's own
+|MatchDebugCtl|, the doubled at-sign (emit one literal |@|), and the
+chunk-reference sigil (recurse into |ExpandChunk|).  Any other |@| is
+copied literally.
+
+|$line| is the source line of the byte at |$scan|, and |$line_start| says
+that |$scan| is at the start of a line, the only place where a debug
+control is recognised.  A |#line| directive is written before the body (by
+|ExpandChunk|), after each chunk reference, and before the first byte copied
+after a dropped debug control line or a hidden block, where the output has
+fallen behind the source; |$line_stale| marks that case.  The six
+steps below are one procedure: their labels form a single namespace, and
+each step ends in a jump, a return or a fatal error, apart from the
+bare-|@@debug| test, which falls through into the hiding of a block.
+
+@<Procedures@>=
+def ExpandBody($owner_nptr, $owner_nlen, $owner_file_ptr, $owner_file_len, $bptr, $blen, $depth, $base_line):
+  register $scan, $end, $ch, $next, $tmp, $line, $line_start, $debug_keep;
+  register $line_stale;              # a control line or hidden block was dropped
+  register $saved_scan, $saved_line;
+  register $ns, $nr, $nbuf, $nlen;   # name parsing temporaries
+  register $ref_line;                # line of the reference's opening sigil
+  $scan = $bptr;
+  $end  = $bptr + $blen;
+  $line = $base_line;
+  $line_start = 1;
+  $debug_keep = 0;
+  $line_stale = 0;
+  EBMain:
+  if $scan >=u $end:
+    return;
+  end
+  @<ExpandBody: recognise a whole-line debug control@>
+  @<ExpandBody: decide whether a debug block is kept@>
+  @<ExpandBody: skip a hidden debug block@>
+  @<ExpandBody: drop the control lines of a kept block@>
+  @<ExpandBody: copy a byte or an at-sign escape@>
+  @<ExpandBody: expand a chunk reference@>
+end
+
+@ At the start of a line, |MatchDebugCtl| tells whether the line is a
+whole-line debug control, by the rule the parser used.  If it is,
+|$saved_scan| and |$saved_line| keep the line's start, from which the
+steps below skip the control line, or a whole hidden block, without
+moving |$scan| until they are done.  Anything else is copied as text.
+
+@<ExpandBody: recognise a whole-line debug control@>=
+goto NoDebugProbe if $line_start is zero;
+$tmp = call MatchDebugCtl($scan, $end);
+goto NoDebugProbe if $tmp is zero;
+$saved_scan = $scan;
+$saved_line = $line;
+goto DHandleEnd if $tmp == 2;
+goto DHandleDebug if $tmp == 1;
+goto DFeatDecide;
+
+@ Only |--debug-feature=name|, which enables the feature |name|, keeps a
+|@@debug(name)| block, whatever |--debug| says.  A bare |@@debug|
+block is kept when |--debug| was given.  A block that is not kept falls
+through to the next step.
+
+@<ExpandBody: decide whether a debug block is kept@>=
+DFeatDecide:
+$tmp = call IsFeatureEnabled($debug_feat_ptr, $debug_feat_len);
+goto DKeepDebug if $tmp is nonzero;
+goto DHideSkipLine;
+DHandleDebug:
+goto DKeepDebug if $debug_mode is nonzero;
+
+@ A hidden block is skipped whole: the rest of the |@@debug| line, every
+line up to the next |@@end| control line, and that line too.  Blocks do not
+nest; the first |@@end| line ends the block.  |$saved_scan| and |$saved_line|
+walk the skipped text, so |$line| is right when the scan resumes, and
+|$line_stale| is set: the output no longer matches the source, and the next
+copied byte is preceded by a |#line| directive.  A body that ends inside
+a hidden block ends the expansion (|DDoneEOF|).
+
+@<ExpandBody: skip a hidden debug block@>=
+DHideSkipLine:
+goto DSearchEnd if $saved_scan >=u $end;
+$ch = [$saved_scan].bu;
+$saved_scan = $saved_scan + 1;
+goto DHideSkipLine if $ch != '\n';
+$saved_line = $saved_line + 1;
+DSearchEnd:
+goto DDoneEOF if $saved_scan >=u $end;
+$tmp = call MatchDebugCtl($saved_scan, $end);
+goto DHideHandleEnd if $tmp == 2;
+DNextLine:
+goto DDoneEOF if $saved_scan >=u $end;
+$ch = [$saved_scan].bu;
+$saved_scan = $saved_scan + 1;
+goto DNextLine if $ch != '\n';
+$saved_line = $saved_line + 1;
+goto DSearchEnd;
+DHideHandleEnd:
+goto DDoneEOF if $saved_scan >=u $end;
+$ch = [$saved_scan].bu;
+$saved_scan = $saved_scan + 1;
+goto DHideHandleEnd if $ch != '\n';
+$saved_line = $saved_line + 1;
+$scan = $saved_scan;
+$line = $saved_line;
+$line_start = 1;
+$line_stale = 1;
+goto EBMain;
+DDoneEOF:
+$scan = $end;
+return;
+
+@ In a kept block the lines between the controls are copied and the control
+lines themselves are dropped, with the same effect on the line numbers as a
+hidden block: each dropped line sets |$line_stale|.  |DKeepDebug| sets |$debug_keep| and skips the |@@debug|
+line; at the next |@@end| line |DHandleEnd| skips that line and clears the
+flag.  An |@@end| line with no kept block open is copied as text.
+
+@<ExpandBody: drop the control lines of a kept block@>=
+DHandleEnd:
+goto NoDebugProbe if $debug_keep is zero;
+DSkipEndLine:
+goto DDoneEOF if $saved_scan >=u $end;
+$ch = [$saved_scan].bu;
+$saved_scan = $saved_scan + 1;
+goto DSkipEndLine if $ch != '\n';
+$saved_line = $saved_line + 1;
+$scan = $saved_scan;
+$line = $saved_line;
+$line_start = 1;
+$line_stale = 1;
+$debug_keep = 0;
+goto EBMain;
+DKeepDebug:
+$debug_keep = 1;
+DKeepSkipLine:
+goto DKeepDone if $saved_scan >=u $end;
+$ch = [$saved_scan].bu;
+$saved_scan = $saved_scan + 1;
+goto DKeepSkipLine if $ch != '\n';
+$saved_line = $saved_line + 1;
+DKeepDone:
+$scan = $saved_scan;
+$line = $saved_line;
+$line_start = 1;
+$line_stale = 1;
+goto EBMain;
+
+@ Any other byte is copied; a newline advances |$line| and sets
+|$line_start|.  If debug control lines or a hidden block were dropped just
+before, a |#line| directive for the owner chunk at |$line| comes first, so
+the byte is attributed to its own source line.  Consecutive control lines
+and blocks give one directive, and none is written when the body ends
+after them.  After an |@|, a second one is copied as a single |@|, and an
+opening angle bracket starts a chunk reference; before any other byte the
+|@| is copied as it stands, and that byte is scanned again.
+
+@<ExpandBody: copy a byte or an at-sign escape@>=
+NoDebugProbe:
+if $line_stale is nonzero:
+  call EmitLineDirective($owner_nptr, $owner_nlen, $owner_file_ptr, $owner_file_len, $line);
+  $line_stale = 0;
+end
+$ch = [$scan].bu;
+$scan = $scan + 1;
+$tmp = $ch - '@';
+goto At if $tmp is zero;
+call AppendByte($ch);
+$tmp = $ch - '\n';
+goto NoNL if $tmp is nonzero;
+$line = $line + 1;
+$line_start = 1;
+goto EBMain;
+NoNL:
+$line_start = 0;
+goto EBMain;
+At:
+# '@' seen; check what follows
+if $scan >=u $end:
+  return;
+end
+$next = [$scan].bu;
+# @@@@ -> emit single @@
+$tmp = $scan - 1;
+$tmp = call IsDoubledAt($tmp, $end);
+goto AtAt if $tmp is nonzero;
+# @@< -> chunk reference
+$tmp = $next - '<';
+goto Ref if $tmp is zero;
+# Other @x -> emit the '@' literally and re-process x
+call AppendByte('@');
+$line_start = 0;
+goto EBMain;
+AtAt:
+$scan = $scan + 1;
+call AppendByte('@');
+$line_start = 0;
+goto EBMain;
+
+@ A chunk reference is read as the parser reads a chunk bracket: the
+name runs to the closing sigil (|ChunkNameLength|, a doubled at-sign
+inside it being stepped over whole), and each newline in the name
+advances |$line|.  The name is normalized into the free end of |NameBuf|
+(|NameRoom|), which a reference inside the chunk will use again; so
+once the name is found, its stored copy, the definition's, stands for
+it.  An unknown
+name is reported with |ErrUndefChunkMsg|, at |$ref_line|, the line of the
+opening sigil; otherwise the chunk is marked as referenced in
+|ChunkRefd| and expanded one level deeper.  Then a
+|#line| directive names the owner chunk at |$line|, the line of the closing
+sigil, because a directive gives the line of the byte that follows it, and
+the rest of the owner's line comes next.  A name that is never closed is
+reported with |ErrUnclosedMsg|.
+
+@<Data segment@>=
+byte ErrUndefChunkMsg "chunk used but never defined: ", 0;
+
+@<ExpandBody: expand a chunk reference@>=
+Ref:
+$scan = $scan + 1;   # skip '<'
+$ref_line = $line;
+$ns = $scan;         # name starts here
+$nr = call ChunkNameLength($ns, $end);
+goto Unclosed if $nr is neg;
+$next = $ns + $nr;   # the closing sigil
+RefLines:
+goto RefClosed if $scan >=u $next;
+$ch = [$scan].bu;
+$scan = $scan + 1;
+goto RefLines if $ch != '\n';
+$line = $line + 1;
+goto RefLines;
+RefClosed:
+$scan = $next + 2;   # past the closing sigil
+$nbuf = call NameRoom($nr);
+$nlen = call NormName($ns, $nr, $nbuf);
+$tmp = call FindChunk($nbuf, $nlen);
+if $tmp is neg:
+  call ErrHaltPos($owner_file_ptr, $owner_file_len, $ref_line, &ErrUndefChunkMsg, $nbuf, $nlen);
+end
+$nr = $ChunkRefd + $tmp;
+$ch = 1;
+[$nr].bu = $ch;                  # referenced (see ExpandRoot)
+$tmp = $tmp * CHUNK_ENTRY_SIZE;
+$tmp = $tmp + $ChunkTable;
+$nbuf = [$tmp].o;                # CH_NPTR: the stored name
+call ExpandChunk($nbuf, $nlen, $depth);
+call EmitLineDirective($owner_nptr, $owner_nlen, $owner_file_ptr, $owner_file_len, $line);
+$line_start = 0;
+goto EBMain;
+Unclosed:
+call ErrHaltPos($owner_file_ptr, $owner_file_len, $ref_line, &ErrUnclosedMsg, 0, 0);
+
+@* Output buffer and \#line directives.
+
+All output accumulates in |OutputBuf| through the output routines of the
+tool library: |AppendByte|, the hot path called for every non-sigil byte
+in every chunk body, and |AppendBytes|, |AppendCStr| and |AppendInt|,
+which serve |EmitLineDirective| and the positioned diagnostics.  When
+the buffer is full they stop tangle with |ErrOutFull|.  |AppendInt|
+collects its digits in |IntBuf|, whose 32 bytes are more than the 20
+digits of the largest octa.  |ErrOutFull| is the message for a full
+output buffer.
+
+|EmitLineDirective| emits a directive in the format:
+\begin{verbatim}
+  #line "chunk-name" "source-file" line-number
+\end{verbatim}
+It says that the next output line is line |line-number| of |source-file|.
+The compiler uses it to report errors at their place in the literate
+source, and the debugger to show that source.  It is
+emitted once before each chunk body (by |ExpandChunk|), once after each
+inline chunk expansion, and once where copying resumes after dropped debug
+lines (both by |ExpandBody|).  It always stands at the start of a line.
+
+@<Data segment@>=
+byte ErrOutFull "plmmix-tangle: output buffer full\n", 0;
+greg $IntBuf[32];
+
+@ |AppendQuoted| writes a directive field between double quotes.  The
+fields have no escape convention, and a reader (the compiler's
+|AppendSourcePos|, the debugger) takes the next double quote as the end of
+the field, so a double quote inside a chunk name is written as a single
+quote.  The name stays recognisable and the directive stays well formed.
+
+A chunk name is stored as the web spells it, so that a definition and a
+reference written alike find each other, and a doubled at-sign in it is
+still two bytes there.  Tangle writes such a pair as one at-sign, in a
+name as in a body, so for a chunk name (|$is_name| nonzero) the pair is
+written as one (|IsDoubledAt|).  A file name has no escapes and is
+written as it stands.
+
+@<Procedures@>=
+def AppendQuoted($ptr, $len, $is_name):
+  register $end, $ch, $tmp;
+  call AppendByte(ASCII_DQUOTE);
+  $end = $ptr + $len;
+  Loop:
+  goto Done if $ptr >=u $end;
+  goto Byte if $is_name is zero;
+  $tmp = call IsDoubledAt($ptr, $end);
+  goto Byte if $tmp is zero;
+  $ptr = $ptr + 1;                # the pair's first at-sign
+  Byte:
+  $ch = [$ptr].bu;
+  $ptr = $ptr + 1;
+  $tmp = $ch - ASCII_DQUOTE;
+  if $tmp is zero:
+    $ch = 39;                     # a single quote
+  end
+  call AppendByte($ch);
+  goto Loop;
+  Done:
+  call AppendByte(ASCII_DQUOTE);
+  return;
+end
+
+@ |EmitLineDirective| writes one directive in the format described above.
+Its fixed prefix is |StrLineHash|.
+
+The compiler and the debugger recognise a directive only at the start of a
+line, so the directive must begin one.  The output does not always stand at
+the start of a line when a directive is due.  Before a reference indented
+in its chunk, the blanks in front of it have been copied, and a body
+that ends without a newline (the last line of a web or an included file)
+leaves its last line open when the directive after the expansion follows.
+Before writing, |EmitLineDirective| looks back over the current output
+line.  If it holds only blanks and tabs, they are dropped: the expansion
+starts its own lines, and nothing else would stand on that one.  If it holds
+text, a newline ends it there.  That line keeps its attribution, because a
+directive counts lines from the one after it.
+
+@<Data segment@>=
+byte StrLineHash "#line ", 0;
+
+@<Procedures@>=
+def EmitLineDirective($nptr, $nlen, $fptr, $flen, $line):
+  register $tmp, $p, $ch;
+  $p = $out_end;
+  Back:
+  goto Cut if $p is zero;
+  $p = $p - 1;
+  $tmp = $OutputBuf + $p;
+  $ch = [$tmp].bu;
+  goto LineStart if $ch == '\n';
+  goto Back if $ch == ' ';
+  goto Back if $ch == '\t';
+  call AppendByte('\n');          # text on the line: end it
+  goto Write;
+  LineStart:
+  $p = $p + 1;
+  Cut:
+  $out_end = $p;                  # drop the blanks, if any
+  Write:
+  $tmp = &StrLineHash;
+  call AppendCStr($tmp);
+  call AppendQuoted($nptr, $nlen, 1);
+  call AppendByte(' ');
+  call AppendQuoted($fptr, $flen, 0);
+  call AppendByte(' ');
+  call AppendInt($line);
+  call AppendByte('\n');
+  return;
+end

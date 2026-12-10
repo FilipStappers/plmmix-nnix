@@ -1,0 +1,732 @@
+@* edit: a line editor.
+
+|edit| is a small editor in the manner of Unix |ed|. It holds a file in memory
+as a list of lines and changes it by commands typed one line at a time:
+|edit /notes| loads |/notes|, and |edit| alone starts with an empty buffer. It
+works on lines, not on a screen, so it needs nothing from the terminal but
+cooked mode. On the console, cooked mode echoes what is typed and lets
+backspace correct a line before the editor reads it. In an |nterm| window
+there is no line discipline, and a backspace reaches the editor as a byte of
+the line.
+
+A command is an optional address followed by one letter. An address is a line
+number, or |$| for the last line, or two of these joined by a comma, a range;
+a comma alone means the whole buffer. The editor keeps a current line, {\it
+dot\/}. A bare address makes its line current and prints it, and an empty
+line moves dot to the next line and prints that. |p| prints the addressed line
+or range. |a| reads lines of text, up to a line holding only a period, and
+puts them after the addressed line; |i| puts them before it. |d| deletes the
+addressed line or range, and |c| deletes a line and reads text to take its
+place. |w| writes the buffer to the file it came from, or to the path that
+follows it, which becomes the file from then on. |q| quits, but when the
+buffer holds changes not yet written it prints |?| instead, and a second |q|
+straight after quits. |Q| quits at once. An error, or a command the editor
+does not know, draws a bare |?|.
+
+The buffer lives in fixed static storage: an arena of text, to which lines are
+only ever appended, and a table of each line's offset and length. Inserting or
+deleting a line moves entries of the table, never text, so the bytes of a
+deleted line stay in the arena until the editor is started again.
+
+@<Program@>=
+@<Declare edit constants@>
+data $DataBase:
+  @<Reserve edit static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-bytes.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-path.plw";
+include "lib/stdlib-argv.plw";
+@<Define edit procedures@>
+
+@ The limits are small: |MAX_LINES| lines, |TEXT_CAP| bytes of text, and
+|CMD_CAP| bytes in a line, so that all of the editor's data fits in one page
+of 8~KB.
+
+@<Declare edit constants@>=
+const SYS_HALT      = 0;
+const MAX_LINES     = 64;
+const TEXT_CAP      = 4096;
+const CMD_CAP       = 128;
+const SAVE_NAME_CAP = 128;
+
+@ The line table is |LineOff| and |LineLen|, an octabyte of each for every
+line, and |TextArena| holds the text; |$TextEnd| is the arena's first free
+byte and |$LineCount| the number of lines. |CmdBuf| holds the command or the
+line of text being read. |SaveName|, of |$SaveNameLen| bytes, is the path a
+plain |w| writes to, and |TmpName| the temporary file beside it.
+
+|$Dot| is the current line, counted from~1, and 0 before the first line.
+|$Dirty| is set by every change and cleared by a write. |$QuitArmed| is set
+when a |q| has warned about unsaved changes. |$NoFinalNewline| says that the
+loaded file did not end with a linefeed, and |$Partial| that it did not fit
+and the buffer holds only part of it.
+
+@<Reserve edit static data@>=
+byte EditErrQ "?\n", 0;
+byte EditNL #0A, 0;
+byte EditTmpSuffix ".tmp", 0;
+greg $LineOff[MAX_LINES * 8];
+greg $LineLen[MAX_LINES * 8];
+greg $TextArena[TEXT_CAP];
+greg $CmdBuf[CMD_CAP];
+greg $SaveName[SAVE_NAME_CAP];
+greg $TmpName[SAVE_NAME_CAP + len EditTmpSuffix];
+greg $TextEnd = 0;
+greg $LineCount = 0;
+greg $Dot = 0;
+greg $Dirty = 0;
+greg $SaveNameLen = 0;
+greg $QuitArmed = 0;
+greg $NoFinalNewline = 0;
+greg $Partial = 0;
+
+@ |EditInsertLine| appends |$srcLen| bytes from |$srcPtr| to the text arena
+and splices a new slot of offset and length into the line table at index
+|$atIdx|, counted from~0; the slots at and above it move up by one. It sets
+|$Dirty| and answers 0, or $-1$ when the line table or the text arena would
+overflow or |$atIdx| is not between 0 and |$LineCount|, the only places a
+line can go. The table has room for |MAX_LINES| slots and the arrays after
+it belong to other data, so the position is checked here whatever the
+caller did.
+
+@<Define edit procedures@>=
+def EditInsertLine($srcPtr, $srcLen, $atIdx) -> $rc:
+  register $cap, $j, $a, $b, $off, $t;
+  $t = $LineCount cmp MAX_LINES;
+  goto Full if $t is nonneg;
+  goto Full if $atIdx is neg;
+  $t = $atIdx cmp $LineCount;
+  goto Full if $t is pos;
+  $cap = TEXT_CAP;
+  $a = $TextEnd + $srcLen;
+  $t = $a cmp $cap;
+  goto Full if $t is pos;
+  $off = $TextEnd;
+  $a = $TextArena + $off;
+  call StdlibBytes_Copy($a, $srcPtr, $srcLen);
+  $TextEnd = $TextEnd + $srcLen;
+  $j = $LineCount;
+  Shift:
+  $t = $j cmp $atIdx;
+  goto Shifted if $t is nonpos;
+  $a = $j << 3;
+  $b = $j - 1;
+  $b = $b << 3;
+  $t = [$LineOff + $b].o;
+  [$LineOff + $a].o = $t;
+  $t = [$LineLen + $b].o;
+  [$LineLen + $a].o = $t;
+  $j = $j - 1;
+  goto Shift;
+  Shifted:
+  $a = $atIdx << 3;
+  [$LineOff + $a].o = $off;
+  [$LineLen + $a].o = $srcLen;
+  $LineCount = $LineCount + 1;
+  $Dirty = 1;
+  $rc = 0;
+  return $rc;
+  Full:
+  $rc = -1;
+  return $rc;
+end
+
+@ |EditDeleteLine| removes the table slot at index |$atIdx| by moving the
+slots above it down by one, and sets |$Dirty|. The text of the line stays in
+the arena.
+
+@<Define edit procedures@>=
+def EditDeleteLine($atIdx):
+  register $j, $lim, $a, $b, $t;
+  $lim = $LineCount - 1;
+  $j = $atIdx;
+  Shift:
+  $t = $j cmp $lim;
+  goto Done if $t is nonneg;
+  $a = $j << 3;
+  $b = $j + 1;
+  $b = $b << 3;
+  $t = [$LineOff + $b].o;
+  [$LineOff + $a].o = $t;
+  $t = [$LineLen + $b].o;
+  [$LineLen + $a].o = $t;
+  $j = $j + 1;
+  goto Shift;
+  Done:
+  $LineCount = $LineCount - 1;
+  $Dirty = 1;
+  return;
+end
+
+@ |EditPrintLine| prints line |$n|. Line numbers are 1-based, as they are in
+every |ed|-style editor, and a number outside the buffer draws the same bare
+|?| the command parser uses.
+
+@<Define edit procedures@>=
+def EditPrintLine($n):
+  register $t, $a, $off, $len;
+  $t = $n cmp 1;
+  goto Bad if $t is neg;
+  $t = $n cmp $LineCount;
+  goto Bad if $t is pos;
+  $a = $n - 1;
+  $a = $a << 3;
+  $off = [$LineOff + $a].o;
+  $len = [$LineLen + $a].o;
+  $a = $TextArena + $off;
+  call StdlibCore_Puts($a, $len);
+  call StdlibCore_Puts(&EditNL, 1);
+  return;
+  Bad:
+  call StdlibCore_Puts(&EditErrQ, len EditErrQ);
+  return;
+end
+
+@ |EditPrintRange| prints lines |$lo| through |$hi|, or |?| when they are not
+a range inside the buffer.
+
+@<Define edit procedures@>=
+def EditPrintRange($lo, $hi):
+  register $n, $t;
+  $t = $lo cmp 1;
+  goto Bad if $t is neg;
+  $t = $hi cmp $LineCount;
+  goto Bad if $t is pos;
+  $t = $lo cmp $hi;
+  goto Bad if $t is pos;
+  $n = $lo;
+  Loop:
+  $t = $n cmp $hi;
+  goto Done if $t is pos;
+  call EditPrintLine($n);
+  $n = $n + 1;
+  goto Loop;
+  Done:
+  return;
+  Bad:
+  call StdlibCore_Puts(&EditErrQ, len EditErrQ);
+  return;
+end
+
+@ |EditSetSaveName| copies the |$len| bytes at |$ptr| into |SaveName| and
+records the length. A name longer than |SAVE_NAME_CAP| is not shortened,
+which would save the buffer under a name nobody asked for: the procedure
+answers $-1$ and leaves the old name as it was, and 0 otherwise.
+
+@<Define edit procedures@>=
+def EditSetSaveName($ptr, $len) -> $rc:
+  register $t;
+  $rc = -1;
+  $t = $len cmp SAVE_NAME_CAP;
+  goto Done if $t is pos;
+  call StdlibBytes_Copy($SaveName, $ptr, $len);
+  $SaveNameLen = $len;
+  $rc = 0;
+  Done:
+  return $rc;
+end
+
+@ |EditPutText| writes the whole buffer to |$fd|, adding a linefeed after
+each line except the last when |$NoFinalNewline| is set. It checks every
+write against its length and answers 0 for success or $-1$ for failure.
+
+@<Define edit procedures@>=
+def EditPutText($fd) -> $rc:
+  register $i, $a, $off, $len, $t;
+  $i = 0;
+  Loop:
+  $t = $i cmp $LineCount;
+  goto Written if $t is nonneg;
+  $a = $i << 3;
+  $off = [$LineOff + $a].o;
+  $len = [$LineLen + $a].o;
+  $a = $TextArena + $off;
+  $rc = call StdlibFile_Write($fd, $a, $len);
+  $t = $rc cmp $len;
+  goto Failed if $t is nonzero;
+  $i = $i + 1;
+  $t = $i cmp $LineCount;
+  goto Newline if $t is nonzero;
+  goto Written if $NoFinalNewline is nonzero;
+  Newline:
+  $rc = call StdlibFile_Write($fd, &EditNL, 1);
+  $t = $rc cmp 1;
+  goto Failed if $t is nonzero;
+  goto Loop;
+  Written:
+  $rc = 0;
+  return $rc;
+  Failed:
+  $rc = -1;
+  return $rc;
+end
+
+@ |EditWrite| first saves the buffer to a temporary file, then empties and
+rewrites the target. A failure after the target has been emptied can leave
+it empty or partial. The temporary holds the complete new text for recovery.
+Rewriting an existing target keeps its inode, hard links, owner and mode.
+
+The temporary lives beside the target, with |EditTmpSuffix| appended to
+|SaveName|. |StdlibFile_CreatePath| creates it exclusively, so if that name
+already exists, the save fails and leaves it alone. A failure while writing
+or closing the temporary, or while emptying the target, discards the
+temporary. The editor prints |?| on a failed save or when no save name has
+been set. It clears |$Dirty| only after writing and closing the target
+successfully.
+
+@<Define edit procedures@>=
+def EditWrite():
+  register $fd, $a, $t, $rc, $tlen;
+  goto Bad if $SaveNameLen is nonpos;
+  call StdlibBytes_Copy($TmpName, $SaveName, $SaveNameLen);
+  $a = $TmpName + $SaveNameLen;
+  call StdlibBytes_Copy($a, &EditTmpSuffix, len EditTmpSuffix);
+  $tlen = $SaveNameLen + len EditTmpSuffix;
+  $rc = call StdlibFile_CreatePath($TmpName, $tlen);
+  goto Bad if $rc is neg;
+  $fd = call StdlibFile_OpenPath($TmpName, $tlen, OPEN_W);
+  goto Discard if $fd is neg;
+  $rc = call EditPutText($fd);
+  goto Failed if $rc is neg;
+  $rc = call StdlibFile_Close($fd);
+  goto Discard if $rc is neg;
+
+  $rc = call StdlibFile_Replace($SaveName, $SaveNameLen);
+  goto Discard if $rc is neg;
+  $fd = call StdlibFile_OpenPath($SaveName, $SaveNameLen, OPEN_W);
+  goto Bad if $fd is neg;
+  $rc = call EditPutText($fd);
+  $t = call StdlibFile_Close($fd);
+  goto Bad if $rc is neg;
+  goto Bad if $t is neg;
+  $Dirty = 0;
+  $Partial = 0;
+  $rc = call StdlibPath_Unlink($TmpName, $tlen);
+  return;
+
+  Failed:
+  $rc = call StdlibFile_Close($fd);
+  Discard:
+  $rc = call StdlibPath_Unlink($TmpName, $tlen);
+  Bad:
+  call StdlibCore_Puts(&EditErrQ, len EditErrQ);
+  return;
+end
+
+@ |EditLoadFile| opens |$path| and splits it into the line table, one slot
+per line. The buffer remembers whether the loaded file ends with a
+linefeed, and a save keeps it so. A missing file leaves an empty buffer, and
+|edit /new| starts fresh. The buffer then matches the file on disk, and
+|$Dirty| is cleared.
+
+A file may not fit: a line longer than |CMD_CAP| is cut, and loading stops
+when the line table or the text arena is full. The editor then sets
+|$Partial|, prints |?|, and goes on with what it has, but a plain |w| is
+refused, so the shortened buffer is not saved over the original unless the
+user names where it goes. An open error other than a missing file, a read
+error, or a failed close also marks the buffer partial and warns:
+incomplete input must not replace its source.
+
+@<Define edit procedures@>=
+def EditLoadFile($path, $plen):
+  register $fd, $n, $idx, $rc, $t;
+  $Partial = 0;
+  $NoFinalNewline = 0;
+  $fd = call StdlibFile_OpenPath($path, $plen, OPEN_R);
+  $t = -ERR_NOENT;
+  $t = $fd cmp $t;
+  goto Done if $t is zero;
+  goto LoadError if $fd is neg;
+  $idx = 0;
+  Loop:
+  $n = call StdlibFile_ReadLine($fd, $CmdBuf, CMD_CAP, 0);
+  $t = $n cmp -2;
+  goto ReadError if $t is zero;
+  goto Close if $n is neg;
+  $t = $n cmp CMD_CAP;
+  goto Fits if $t is nonpos;
+  $Partial = 1;
+  $n = CMD_CAP;
+  Fits:
+  $rc = call EditInsertLine($CmdBuf, $n, $idx);
+  goto Full if $rc is neg;
+  $idx = $idx + 1;
+  $t = [&StdlibFileLineByte].bu;
+  $t = $t cmp FILE_CH_LF;
+  goto Loop if $t is zero;
+  $NoFinalNewline = 1;
+  goto Close;
+  Full:
+  ReadError:
+  $Partial = 1;
+  Close:
+  $rc = call StdlibFile_Close($fd);
+  goto LoadError if $rc is neg;
+  goto Done if $Partial is zero;
+  LoadError:
+  $Partial = 1;
+  call StdlibCore_Puts(&EditErrQ, len EditErrQ);
+  Done:
+  $Dirty = 0;
+  return;
+end
+
+@ |EditInputMode| reads the text of |a|, |i| and |c|, and splices each line
+into the table, starting at index |$idx|, until a line that is a period
+alone or the end of the input. |$Dot| is left on the last inserted line. A
+full buffer ends input with a |?|. A line longer than |CMD_CAP| is refused
+with a |?| and not inserted, and input goes on.
+
+@<Define edit procedures@>=
+def EditInputMode($idx):
+  register $n, $tmp, $byte, $rc;
+  Loop:
+  $n = call StdlibFile_ReadLine(STDIN_FD, $CmdBuf, CMD_CAP, 0);
+  goto End if $n is neg;
+  $tmp = $n cmp CMD_CAP;
+  goto Long if $tmp is pos;
+  $tmp = $n cmp 1;
+  goto Insert if $tmp is nonzero;
+  $byte = [$CmdBuf].bu;
+  $tmp = $byte cmp CH_DOT;
+  goto End if $tmp is zero;
+  Insert:
+  $rc = call EditInsertLine($CmdBuf, $n, $idx);
+  goto Full if $rc is neg;
+  $idx = $idx + 1;
+  goto Loop;
+  Long:
+  call StdlibCore_Puts(&EditErrQ, len EditErrQ);
+  goto Loop;
+  Full:
+  call StdlibCore_Puts(&EditErrQ, len EditErrQ);
+  End:
+  $Dot = $idx;
+  return;
+end
+
+@ @<Declare edit constants@>=
+const STDIN_FD      = 0;
+const CH_DOT    = #2E;
+
+@ |EditAddress| reads an address from |CmdBuf| at offset |$i|: a decimal
+line number, held at |EDIT_ADDR_MAX| once it grows past it, or |$| for the
+last line. It answers the offset after the address, the line, and whether
+there was an address at all.
+
+@<Define edit procedures@>=
+def EditAddress($i, $cmdLen) -> $next, $line, $found:
+  register $c, $tmp;
+  $line = 0;
+  $found = 0;
+  Digit:
+  $tmp = $i cmp $cmdLen;
+  goto Done if $tmp is nonneg;
+  $c = [$CmdBuf + $i].bu;
+  $tmp = $c cmp CH_0;
+  goto Dollar if $tmp is neg;
+  $tmp = $c cmp CH_9;
+  goto Dollar if $tmp is pos;
+  $tmp = $c - CH_0;
+  $line = $line * 10;
+  $line = $line + $tmp;
+  $tmp = $line cmp EDIT_ADDR_MAX;
+  $line = EDIT_ADDR_MAX if $tmp is pos;
+  $found = 1;
+  $i = $i + 1;
+  goto Digit;
+  Dollar:
+  $tmp = $c cmp CH_DOLLAR;
+  goto Done if $tmp is nonzero;
+  $line = $LineCount;
+  $found = 1;
+  $i = $i + 1;
+  Done:
+  $next = $i;
+  return $next, $line, $found;
+end
+
+@ |EDIT_ADDR_MAX| is larger than any line number the buffer can hold, so an
+address held there is out of range instead of wrapping to a small number.
+
+@<Declare edit constants@>=
+const EDIT_ADDR_MAX = 100000;
+const CH_0      = #30;
+const CH_9      = #39;
+const CH_DOLLAR = #24;
+
+@ |EditDispatch| parses the command of |$cmdLen| bytes in |CmdBuf| and runs
+it: first an address, then a comma and a second address, each part
+optional, and last the command letter.
+
+@<Define edit procedures@>=
+def EditDispatch($cmdLen):
+  register $i, $c, $addr1, $addr2, $hasAddr, $hasRange, $hasA2;
+  register $tmp, $a, $idx, $target, $plen, $pptr, $line;
+
+  @<Read the addresses@>
+  @<Select the editor command@>
+  @<Print or insert at the addressed line@>
+  @<Delete or change addressed text@>
+  @<Write the buffer under its current or a supplied name@>
+  @<Warn about unsaved text before quitting@>
+  @<Advance or select the current line without a command letter@>
+end
+
+@ A comma introduces a range. An omitted first address starts it at line~1,
+and an omitted second address ends it at the last line.
+
+@<Read the addresses@>=
+  $i, $addr1, $hasAddr = call EditAddress(0, $cmdLen);
+  $hasRange = 0;
+  $addr2 = $addr1;
+  $tmp = $i cmp $cmdLen;
+  goto Cmd if $tmp is nonneg;
+  $c = [$CmdBuf + $i].bu;
+  $tmp = $c cmp CH_COMMA;
+  goto Cmd if $tmp is nonzero;
+  $hasRange = 1;
+  $addr1 = 1 if $hasAddr is zero;
+  $i = $i + 1;
+  $i, $addr2, $hasA2 = call EditAddress($i, $cmdLen);
+  $addr2 = $LineCount if $hasA2 is zero;
+
+@ @<Declare edit constants@>=
+const CH_COMMA  = #2C;
+
+@ The next byte selects the command. Any command other than |q| clears the
+pending warning for a modified buffer.
+
+@<Select the editor command@>=
+  Cmd:
+  $tmp = $i cmp $cmdLen;
+  goto EmptyOrNum if $tmp is nonneg;
+  $a = $CmdBuf + $i;
+  $c = [$a].bu;
+  $tmp = $c cmp CH_q;
+  goto DoQ if $tmp is zero;
+  $QuitArmed = 0;
+  $tmp = $c cmp CH_Q;
+  goto Exit if $tmp is zero;
+  $tmp = $c cmp CH_p;
+  goto DoP if $tmp is zero;
+  $tmp = $c cmp CH_a;
+  goto DoA if $tmp is zero;
+  $tmp = $c cmp CH_i;
+  goto DoI if $tmp is zero;
+  $tmp = $c cmp CH_d;
+  goto DoD if $tmp is zero;
+  $tmp = $c cmp CH_c;
+  goto DoC if $tmp is zero;
+  $tmp = $c cmp CH_w;
+  goto DoW if $tmp is zero;
+  goto Bad;
+
+@ @<Declare edit constants@>=
+const CH_a = #61;
+const CH_i = #69;
+const CH_d = #64;
+const CH_c = #63;
+const CH_p = #70;
+const CH_q = #71;
+const CH_Q = #51;
+const CH_w = #77;
+
+@ A print with a range leaves the current line at the end of that range.
+Append inserts after its target and insert places input before it.
+
+@<Print or insert at the addressed line@>=
+  DoP:
+  goto PRange if $hasRange is nonzero;
+  $Dot = $addr1 if $hasAddr is nonzero;
+  call EditPrintLine($Dot);
+  goto Done;
+  PRange:
+  call EditPrintRange($addr1, $addr2);
+  $Dot = $addr2;
+  goto Done;
+
+  DoA:
+  $target = $Dot;
+  $target = $addr1 if $hasAddr is nonzero;
+  $tmp = $target cmp $LineCount;
+  goto Bad if $tmp is pos;
+  call EditInputMode($target);
+  goto Done;
+
+  DoI:
+  $target = $Dot;
+  $target = $addr1 if $hasAddr is nonzero;
+  $tmp = $target cmp $LineCount;
+  goto IInRange if $tmp is nonpos;
+  $tmp = $target cmp 1;
+  goto Bad if $tmp is pos;
+  IInRange:
+  $idx = $target - 1;
+  $idx = 0 if $idx is neg;
+  call EditInputMode($idx);
+  goto Done;
+
+@ The delete loop validates both endpoints before removing any lines. It
+keeps deleting at the same index as subsequent lines close the gap.
+Change removes one line and reads new text in its place.
+
+@<Delete or change addressed text@>=
+  DoD:
+  goto DValidate if $hasRange is nonzero;
+  $line = $Dot;
+  $line = $addr1 if $hasAddr is nonzero;
+  $addr1 = $line;
+  $addr2 = $line;
+  DValidate:
+  $tmp = $addr1 cmp 1;
+  goto Bad if $tmp is neg;
+  $tmp = $addr2 cmp $LineCount;
+  goto Bad if $tmp is pos;
+  $tmp = $addr1 cmp $addr2;
+  goto Bad if $tmp is pos;
+  $idx = $addr1 - 1;
+  $tmp = $addr2 - $addr1;
+  $tmp = $tmp + 1;
+  DLoop:
+  goto DDone if $tmp is nonpos;
+  call EditDeleteLine($idx);
+  $tmp = $tmp - 1;
+  goto DLoop;
+  DDone:
+  $Dot = $addr1;
+  $tmp = $Dot cmp $LineCount;
+  $Dot = $LineCount if $tmp is pos;
+  goto Done;
+
+  DoC:
+  $line = $Dot;
+  $line = $addr1 if $hasAddr is nonzero;
+  $tmp = $line cmp 1;
+  goto Bad if $tmp is neg;
+  $tmp = $line cmp $LineCount;
+  goto Bad if $tmp is pos;
+  $idx = $line - 1;
+  call EditDeleteLine($idx);
+  call EditInputMode($idx);
+  goto Done;
+
+@ The remainder of the command, after spaces, supplies an optional name.
+After a partial load a plain |w| is refused: the write needs a name.
+
+@<Write the buffer under its current or a supplied name@>=
+  DoW:
+  $i = $i + 1;
+  WSkip:
+  $tmp = $i cmp $cmdLen;
+  goto WGo if $tmp is nonneg;
+  $a = $CmdBuf + $i;
+  $c = [$a].bu;
+  $tmp = $c cmp CH_SPACE;
+  goto WGo if $tmp is nonzero;
+  $i = $i + 1;
+  goto WSkip;
+  WGo:
+  $plen = $cmdLen - $i;
+  goto WPlain if $plen is nonpos;
+  $pptr = $CmdBuf + $i;
+  $tmp = call EditSetSaveName($pptr, $plen);
+  goto Bad if $tmp is neg;
+  goto WWrite;
+  WPlain:
+  goto Bad if $Partial is nonzero;
+  WWrite:
+  call EditWrite();
+  goto Done;
+
+@ @<Declare edit constants@>=
+const CH_SPACE  = #20;
+
+@ The first |q| on a dirty buffer warns. A repeat quits, and |Q| exits
+immediately.
+
+@<Warn about unsaved text before quitting@>=
+  DoQ:
+  goto Exit if $Dirty is zero;
+  goto Exit if $QuitArmed is nonzero;
+  $QuitArmed = 1;
+  call StdlibCore_Puts(&EditErrQ, len EditErrQ);
+  goto Done;
+  Exit:
+  call StdlibCore_Exit(0);
+  goto Done;
+
+@ A bare address selects and prints that line. An empty line advances one
+line, printing it when it exists. An invalid command prints |?|.
+
+@<Advance or select the current line without a command letter@>=
+  EmptyOrNum:
+  $QuitArmed = 0;
+  goto Empty if $cmdLen is zero;
+  goto Done if $hasAddr is zero;
+  $tmp = $addr1 cmp 1;
+  goto Bad if $tmp is neg;
+  $tmp = $addr1 cmp $LineCount;
+  goto Bad if $tmp is pos;
+  $Dot = $addr1;
+  call EditPrintLine($Dot);
+  goto Done;
+  Empty:
+  $Dot = $Dot + 1;
+  $tmp = $Dot cmp $LineCount;
+  goto EmptyBad if $tmp is pos;
+  $tmp = $Dot cmp 1;
+  goto EmptyBad if $tmp is neg;
+  call EditPrintLine($Dot);
+  goto Done;
+  EmptyBad:
+  $Dot = $LineCount;
+  call StdlibCore_Puts(&EditErrQ, len EditErrQ);
+  goto Done;
+
+  Bad:
+  call StdlibCore_Puts(&EditErrQ, len EditErrQ);
+  Done:
+  return;
+
+@ When the first argument names a file, the editor takes it as the file to
+write and loads it; otherwise it starts with an empty buffer. Dot starts on
+the last line, as in |ed|. Then the editor reads and runs one command at a
+time until it quits or its input ends.
+
+@<Define edit procedures@>=
+def ProgramMain():
+  register $argc, $path, $plen, $n, $t;
+  $argc = call StdlibArgv_Argc();
+  $t = $argc cmp 2;
+  goto NoFile if $t is neg;
+  $path = call StdlibArgv_Argv(1);
+  $plen = call StdlibArgv_ArgvLen(1);
+  $t = call EditSetSaveName($path, $plen);
+  goto BadName if $t is neg;
+  call EditLoadFile($path, $plen);
+  goto NoFile;
+  BadName:
+  call StdlibCore_Puts(&EditErrQ, len EditErrQ);
+  NoFile:
+  $Dot = $LineCount;
+  Loop:
+  $n = call StdlibFile_ReadLine(STDIN_FD, $CmdBuf, CMD_CAP, 0);
+  goto Exit if $n is neg;
+  $t = $n cmp CMD_CAP;
+  goto TooLong if $t is pos;
+  call EditDispatch($n);
+  goto Loop;
+  TooLong:
+  call StdlibCore_Puts(&EditErrQ, len EditErrQ);
+  goto Loop;
+  Exit:
+  call StdlibCore_Exit(0);
+  return;
+end

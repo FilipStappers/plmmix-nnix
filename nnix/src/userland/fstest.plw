@@ -1,0 +1,120 @@
+@* fstest — the path and descriptor wrappers report every failure as a negative number.
+
+The library keeps one contract for the calls that answer with a filesystem
+status: zero for success and a negative number for any failure. The kernel's
+own answers are positive for most failures, and |Mkdir| answers with an inode
+number or zero, so the wrappers have to translate them; a tool that tests only
+the sign relies on it. This program, run as |/init| on a fresh disk, makes
+each wrapper fail in a way the kernel reports with a positive status (a
+missing name, a name taken, a directory with entries, a descriptor that is not
+open) and requires a negative result, then makes the same calls succeed and
+requires zero.
+
+It prints |FSOK| and exits 0 when every check holds, or prints |FSBAD| and
+exits 1 at the first that does not.
+
+@<Program@>=
+@<Declare fstest constants@>
+data $DataBase:
+  @<Reserve fstest static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-dir.plw";
+include "lib/stdlib-path.plw";
+@<Define fstest procedures@>
+
+@<Declare fstest constants@>=
+const SYS_HALT  = 0;
+const FT_NO_FD  = 99;
+
+@ The paths name a directory |/d| that the program makes and removes, a file
+and its new name inside it, and two names that never exist.
+
+@<Reserve fstest static data@>=
+byte OkText "FSOK", #0A, 0;
+byte BadText "FSBAD", #0A, 0;
+byte PathMissing "/nofile", 0;
+byte PathMissing2 "/nofile2", 0;
+byte PathNoDir "/nodir/x", 0;
+byte PathDir "/d", 0;
+byte PathFile "/d/f", 0;
+byte PathMoved "/d/g", 0;
+octa StatBuf0 0;
+octa StatBuf1 0;
+octa StatBuf2 0;
+
+@ Each check ends in a test of the result's sign or of zero. A failure leaves
+by |ftBad| before any other call is made.
+
+@<Define fstest procedures@>=
+def ProgramMain():
+  register $rc, $fd;
+
+  $rc = call StdlibPath_Unlink(&PathMissing, len PathMissing);
+  goto ftBad if $rc is nonneg;
+  $rc = call StdlibPath_Rmdir(&PathMissing, len PathMissing);
+  goto ftBad if $rc is nonneg;
+  $rc = call StdlibPath_Rename(&PathMissing, len PathMissing, &PathMissing2, len PathMissing2);
+  goto ftBad if $rc is nonneg;
+  $rc = call StdlibPath_Link(&PathMissing, len PathMissing, &PathMissing2, len PathMissing2);
+  goto ftBad if $rc is nonneg;
+  $rc = call StdlibPath_Chmod(&PathMissing, len PathMissing, 420);
+  goto ftBad if $rc is nonneg;
+  $rc = call StdlibPath_Chown(&PathMissing, len PathMissing, 0, 0);
+  goto ftBad if $rc is nonneg;
+  $rc = call StdlibDir_StatPath(&PathMissing, len PathMissing, &StatBuf0);
+  goto ftBad if $rc is nonneg;
+
+  # mkdir answers with an inode number: success is zero, not that number.
+  $rc = call StdlibPath_Mkdir(&PathDir, len PathDir);
+  goto ftBad if $rc is nonzero;
+  $rc = call StdlibPath_Mkdir(&PathDir, len PathDir);
+  goto ftBad if $rc is nonneg;
+  $rc = call StdlibPath_Mkdir(&PathNoDir, len PathNoDir);
+  goto ftBad if $rc is nonneg;
+
+  $rc = call StdlibFile_CreatePath(&PathFile, len PathFile);
+  goto ftBad if $rc is nonzero;
+  $rc = call StdlibFile_CreatePath(&PathFile, len PathFile);
+  goto ftBad if $rc is nonneg;
+  $rc = call StdlibFile_CreatePath(&PathFile, len PathFile);
+  goto ftBad if $rc is nonneg;
+
+  # A directory with entries cannot be removed, and a directory is not unlinked.
+  $rc = call StdlibPath_Rmdir(&PathDir, len PathDir);
+  goto ftBad if $rc is nonneg;
+  $rc = call StdlibPath_Unlink(&PathDir, len PathDir);
+  goto ftBad if $rc is nonneg;
+
+  $rc = call StdlibFile_Close(FT_NO_FD);
+  goto ftBad if $rc is nonneg;
+  $fd = call StdlibFile_OpenPath(&PathFile, len PathFile, OPEN_R);
+  goto ftBad if $fd is neg;
+  $rc = call StdlibFile_Close($fd);
+  goto ftBad if $rc is nonzero;
+  $rc = call StdlibFile_Close($fd);
+  goto ftBad if $rc is nonneg;
+
+  $rc = call StdlibDir_StatPath(&PathFile, len PathFile, &StatBuf0);
+  goto ftBad if $rc is nonzero;
+  $rc = call StdlibPath_Rename(&PathFile, len PathFile, &PathMoved, len PathMoved);
+  goto ftBad if $rc is nonzero;
+  $rc = call StdlibPath_Unlink(&PathMoved, len PathMoved);
+  goto ftBad if $rc is nonzero;
+  $rc = call StdlibPath_Rmdir(&PathDir, len PathDir);
+  goto ftBad if $rc is nonzero;
+
+  call StdlibCore_Puts(&OkText, len OkText);
+  call StdlibCore_Exit(0);
+  return;
+
+  ftBad:
+  call StdlibCore_Puts(&BadText, len BadText);
+  call StdlibCore_Exit(1);
+  return;
+end

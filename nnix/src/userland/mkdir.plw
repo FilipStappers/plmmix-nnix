@@ -1,0 +1,9 @@
+@ |mkdir| makes the directory with the library's |Mkdir|, the |mkdir| system
+call of {\it System calls: paths\/}.
+
+@<Program@>=
+include "nametools.plw";
+def NameCall($path, $len) -> $rc:
+  $rc = call StdlibPath_Mkdir($path, $len);
+  return $rc;
+end

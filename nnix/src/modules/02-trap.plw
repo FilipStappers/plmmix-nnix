@@ -1,0 +1,4655 @@
+@* Traps and system calls.
+
+Once programs are running, the kernel gets control back only through a
+trap@^trap@>, and traps come in by two doors. A {\it dynamic\/}
+trap@^dynamic trap@> is a fault, the timer or a device; it goes to the
+handler at |rTT|. A {\it forced\/} trap@^forced trap@> is a program's own
+|TRAP| instruction; it goes to the handler at |rT|. Every system call comes
+in by that second door, and so does every request a program makes of the
+simulator's I/O. Each door is a vector word at a fixed address the machine
+knows, holding a single jump to its handler.
+
+@<Trap vector stubs@>=
+code:
+  loc DYN_TRAP_VECTOR;
+  DynTrapVector:
+  goto DynTrapHandler;
+end
+
+code:
+  loc FORCED_TRAP_VECTOR;
+  ForcedTrapVector:
+  goto ForcedTrapHandler;
+end
+
+@* The dynamic-trap handler.
+
+A dynamic trap@^dynamic trap@> is anything that stops a running process without
+the process asking: a page fault, a protection violation, a key pressed, the
+interval timer running out. All of them arrive at |DynTrapHandler| through
+|rTT|, and the handler learns what happened from rQ, where the machine
+sets one bit per cause. More than one bit can be set at once; a keystroke
+and a timer tick can arrive together.
+
+The handler runs seven steps in order. It repairs a register-stack growth
+fault, enters the kernel, repairs a page fault, drains input and runs the
+timer tick, each of the middle three doing nothing if its own bits of rQ are
+clear; then it judges whatever is left, and returns:
+
+@<Procedures@>=
+def DynTrapHandler():
+  @<Repair a register-stack growth fault in place@>
+  @<Enter the kernel@>
+  @<Repair a copy-on-write or zero-fill page fault@>
+  @<Drain the keyboard and the input device@>
+  @<Run the timer tick@>
+  @<Deal with a fault nothing above repaired@>
+  @<Return to the interrupted process@>
+end
+
+@ For a wide context the handler begins with the entry dance of {\it
+Processes\/}, which exchanges the process's window for the kernel's register
+stack, and it ends by exchanging them back. For a flat context the handler runs
+on the register stack exactly as it found it. The flag
+|UserWideContextActive| says which kind we have.
+
+The handler keeps one {\it call rule\/}: on a stack it has not saved, it makes
+no call. The reason is that a trap does not switch register stacks. The
+handler starts on the interrupted program's own register stack, and |RESUME|
+restores only the program counter, rK and |$255|, never rL, rO or rS. A call
+|$h = call F()| is a |PUSHJ| that hides registers |$0| to |$h| and a |POP|
+that brings them back. That |POP| sets rL to $h+1$ (the hole plus the one
+returned value), not to whatever rL was before, so every local register above
+the hole stops being local, and MMIX reads it as zero. A call that never
+returns is worse still, since it leaves rO advanced as well. So while the
+handler is on the interrupted program's stack, a single call destroys that
+program's live locals.
+
+That is the case before the entry dance, after the exit |UNSAVE|, and for the
+whole handler when the context is flat. After the entry dance a wide context
+is safe in memory and calls are free. Because a flat context can take a timer
+tick or a transient fault at any moment, every path that such traps take
+stays free of calls until it knows it has real work to do. Where such a path
+needs a kernel service, it enters a routine with |GO|, which touches no
+register window, or it only takes note and leaves the work to a place where
+calls are allowed.
+
+Throughout, the scratch registers of {\it Returning to a process\/} do the
+handler's work: |$state_addr|, |$trap_word| and |$trap_tmp|, which are |$2|,
+|$3| and |$4|. After the entry, |$trap_word| holds the snapshot of rQ. A call
+may clobber it, so every step that makes a call reloads it from |TrapCause|
+afterwards.
+
+@ The handler tests the causes in rQ. A failed access to a page sets one of
+three protection bits in the upper half, r, w or x (bits 39, 38 and 37), for
+the kind of access that failed. An access from a user program to a negative,
+kernel address sets the n bit (bit 36) instead. The interval timer has a bit
+in the lower half, and the kernel reloads the timer with |QUANTUM| cycles.
+The console and the input device have bits of their own, defined with their
+drivers. Finally, |PTE_X_BIT| and |PTE_R_BIT| are the execute and read
+permissions in a page-table entry; the judgement of a user fault consults
+them.
+
+@<Constants@>=
+const QUANTUM = 1000;
+const PTE_X_BIT = #1;
+const PTE_R_BIT = #4;
+
+@ |TrapCause| keeps the snapshot of rQ. Every |RESUME| from this handler puts
+|USER_UNMASK| in rK, the mask under which every process runs. A return from a
+system call takes its mask from |SyscallReturnMask| instead.
+
+@<Kernel data@>=
+loc TrapCauseAddr;
+octa TrapCause 0;
+
+@* Growing the user register stack.
+
+As a call chain deepens, |PUSHJ| spills the oldest registers to memory at rS,
+climbing the user register stack in segment~1. When the spill crosses onto a
+page nothing has mapped yet, it takes a protection fault. This case has to be
+handled before anything else, because the entry dance begins with a |SAVE|,
+and a |SAVE| would write the process's registers to that same unmapped page.
+Inside the handler rK is zero, so the hardware does not trap on those stores.
+It drops them and only latches a bit in rQ, and the registers would be lost
+without a trace. So the repair runs ahead of the dance and obeys the call rule
+in its strictest form: no |PUSHJ|, no |SAVE|, only loads, stores and
+arithmetic.
+
+An example fixes the numbers. A user process starts with rS at
+|#2000000000004768|, and its bootstrap stack page ends at |#2000000000006000|.
+The spill that first reaches that address faults. That address is
+|USER_RS_GROW_LO|, the bottom of the growth window, so the repair maps a fresh
+frame there and lets the spill run again. The recursion never learns anything
+happened. The window runs 64 pages up to |USER_RS_GROW_HI|, room for about
+65536 spilled registers. A fault above it, still in segment~1, is a runaway
+recursion, and the process is killed. That too must happen here: letting the
+fault reach the entry dance would drop the |SAVE| exactly as described above,
+and the process would later be resumed with registers that were never saved.
+
+@<Repair a register-stack growth fault in place@>=
+register $mapped = $1;
+@<Leave unless rQ shows a protection fault@>
+@<Catch the repair's own spills on a page of ours@>
+@<Stash |$0| to |$12| in |DtRsScratch|@>
+@<Leave unless the address lies in the growth window@>
+$mapped = &RsMapPage;
+goto [$mapped];
+goto RsRestoreFall if $mapped is zero;
+@<Re-run the faulting spill@>
+@<Kill a process whose register stack overflowed the window@>
+RsRestoreFall:
+@<Restore |$0| to |$12| from |DtRsScratch|@>
+NormalEntry:
+
+@ Every timer tick and keystroke passes through here first, so the common case
+must cost almost nothing. Three instructions isolate the r, w and x protection
+bits of rQ (bits 37 to 39), and if none is set we go straight to the entry
+dance. They use only |$255|, which is free at trap entry: the user's own
+|$255| is waiting in rBB, and |RESUME| puts it back.
+
+@<Leave unless rQ shows a protection fault@>=
+$255 = $rQ;
+$255 = $255 << 24;
+$255 = $255 >> 61;
+goto NormalEntry if $255 is zero;
+
+@ The repair needs working registers, and they do not come free. A spill fault
+means the register ring is full, so every register the repair writes above the
+process's rL pushes one more of the process's oldest registers out to rS, and
+rS is the start of the very page that is missing. Those stores would be
+dropped like the |SAVE|'s, and the registers lost: with rL at 2, eleven of
+them would go, a return address among them. The machine has a provision for
+this case. A spill that finds its page unwritable is sent instead to the {\it
+continuation page\/} that rC names, at the same offset within the page. So for
+the length of the repair rC names a page of our own, |RS_CATCH_PHYS|, and once
+the frame is mapped we copy what landed there into it. Every way out of the
+repair puts rC back to zero, so that a spill by the process itself still
+faults.
+
+@<Catch the repair's own spills on a page of ours@>=
+$255 = RS_CATCH_TRANS;
+$rC = $255;
+
+@ The interrupted process's |$0| to |$12| are still live, so before the repair
+uses them we park them in |DtRsScratch|, with |$255| as the moving pointer.
+
+@<Stash |$0| to |$12| in |DtRsScratch|@>=
+$255 = &DtRsScratch;
+[$255].o = $0;
+$255 = $255 + 8;
+[$255].o = $1;
+$255 = $255 + 8;
+[$255].o = $2;
+$255 = $255 + 8;
+[$255].o = $3;
+$255 = $255 + 8;
+[$255].o = $4;
+$255 = $255 + 8;
+[$255].o = $5;
+$255 = $255 + 8;
+[$255].o = $6;
+$255 = $255 + 8;
+[$255].o = $7;
+$255 = $255 + 8;
+[$255].o = $8;
+$255 = $255 + 8;
+[$255].o = $9;
+$255 = $255 + 8;
+[$255].o = $10;
+$255 = $255 + 8;
+[$255].o = $11;
+$255 = $255 + 8;
+[$255].o = $12;
+
+@ |DtRsScratch| has room for those thirteen octabytes.
+
+@<Kernel data@>=
+loc DtRsScratchAddr;
+octa DtRsScratch 0;
+reserve 96;
+
+@ The faulting address is in rYY. Anything below |USER_RS_GROW_LO| is not
+ours, and we restore the scratch registers and go on to the entry dance as if
+nothing had happened. An address at or above |USER_RS_GROW_HI| goes to the
+overflow check at the end of this step. An address inside the window goes to
+|RsMapPage|, described next, which maps its page. That fails only when the
+frame pool is exhausted, and then we give up and let the fault be judged with
+the others that nothing repaired.
+
+@<Leave unless the address lies in the growth window@>=
+register $cause = $0;
+register $fault_addr = $0;
+register $test = $1;
+$cause = $rQ;
+$test = PROT_FAULT_MASK;
+$test = $cause & $test;
+goto RsRestoreFall if $test is zero;
+$fault_addr = $rYY;
+$test = USER_RS_GROW_LO;
+$test = $fault_addr cmp $test;
+goto RsRestoreFall if $test is neg;
+$test = USER_RS_GROW_HI;
+$test = $fault_addr cmp $test;
+goto RsOverflow if $test is nonneg;
+
+@ |PROT_FAULT_MASK| picks the three protection bits out of rQ.
+
+@<Constants@>=
+const PROT_FAULT_MASK = #E000000000;
+
+@ The mapping itself is a subroutine, because the entry needs it too, to make
+room for its |SAVE|. It cannot be a procedure, since a |PUSHJ| would break the
+call rule. So it is a stretch of code entered with |GO|, the machine's plain
+jump-and-link, which leaves the return address in |$255| and touches no
+register window. |RsMapPage| takes an address in the growth window in |$0|,
+its |$addr|, and makes sure its page is mapped. A page that is already there
+only has its stale translation flushed. A missing one gets a fresh frame,
+cleared, entered in the page table and flushed, with the caller's caught
+spills copied in. On return |$1| is 1, or 0 if no frame was free, and |$2| to
+|$12| are spent. In PL/MMIX the |GO| is written |goto [$mapped]|, with the
+target's address in |$mapped|, which is |$1|, and control comes back to the
+line after it, with the answer in the same register. The return address moves
+at once to |$link|, which is |$10|, since |$255| does not survive the code
+below, and the return is |goto [$link]|.
+
+@<Procedures@>=
+code:
+  register $addr = $0;
+  register $take = $1;
+  register $mapped = $1;
+  register $frame = $2;
+  register $pte = $6;
+  register $link = $10;
+  RsMapPage:
+  $link = $255;
+  @<Find the page's entry through |rV|@>
+  $pte = [$pte_addr].o;
+  goto rsMapFlush if $pte is nonzero;
+  $take = &FrameTake;
+  goto [$take];
+  goto rsMapNone if $take is zero;
+  $frame = $take;
+  @<Clear the frame@>
+  @<Write the page-table entry@>
+  @<Copy the caught spills into the frame@>
+  rsMapFlush:
+  @<Flush the stale translation@>
+  $mapped = 1;
+  goto [$link];
+  rsMapNone:
+  $mapped = 0;
+  goto [$link];
+end
+
+@ The page belongs to the running process, so its table is the one the
+machine walks, and |rV| says where it is. The root field of |rV|, selected by
+|RV_ROOT_MASK|, holds the root's physical address already in position, and
+the |n| field holds the ASN. The
+register stack lives in segment~1, whose table sits |RS_SEG_ROOT_OFF| above
+the root. Every caller has confined the address to the growth window, inside
+segment~1, so we add the offset unconditionally, and the segment bits shift
+out of the slot index by themselves. The entry's address goes to |$pte_addr|
+and the ASN to |$asn|, which are |$11| and |$12|, where |FrameTake| leaves
+them alone. A nonzero entry means the page is mapped already.
+
+@<Find the page's entry through |rV|@>=
+register $rv_word = $3;
+register $tmp = $4;
+register $slot = $6;
+register $pte_addr = $11;
+register $asn = $12;
+$rv_word = $rV;
+$asn = ASN_MASK;
+$asn = $rv_word & $asn;
+$tmp = RV_ROOT_MASK;
+$pte_addr = $rv_word & $tmp;
+$tmp = KERNEL_WINDOW;
+$pte_addr = $pte_addr | $tmp;
+$pte_addr = $pte_addr + RS_SEG_ROOT_OFF;
+$slot = $addr >> PAGE_BITS;
+$slot = $slot & PT_MASK;
+$slot = $slot << 3;
+$pte_addr = $pte_addr + $slot;
+
+@ The frame comes from |FrameTake|, with one holder, its address in |$frame|.
+A frame fresh from the pool still holds whatever its last owner left in it,
+and the process can read every word of its register-stack page with an
+ordinary load, not only the words a spill writes. So we clear the whole frame
+through its kernel-window alias before it is mapped.
+
+@<Clear the frame@>=
+register $ptr = $3;
+register $end = $4;
+register $zero = $6;
+register $test = $1;
+$ptr = KERNEL_WINDOW;
+$ptr = $frame | $ptr;
+$end = PAGE_SIZE;
+$end = $ptr + $end;
+$zero = 0;
+rsMapZeroLoop:
+[$ptr].o = $zero;
+$ptr = $ptr + 8;
+$test = $ptr cmp $end;
+goto rsMapZeroLoop if $test is neg;
+
+@ The entry itself holds the frame's address, the ASN bits and the
+protection of a register-stack page, read-write without execute.
+
+@<Write the page-table entry@>=
+register $new_pte = $7;
+$new_pte = $frame | $asn;
+$new_pte = $new_pte | PTE_PROT_RW_NOEXEC;
+[$pte_addr].o = $new_pte;
+@<Smoke hook: count a register-stack growth page@>
+
+@ The spills the caller caused went out one octa at a time from where rS
+stood when it began, so on a page that was missing they fill the words from
+its start up to the current rS. We copy that stretch of the continuation page
+into the frame, clearing it behind us so that the next repair finds the page
+empty. If rS still lies below the page, nothing spilled and nothing is
+copied; the stretch never runs past the page's end.
+
+@<Copy the caught spills into the frame@>=
+register $left = $3;
+register $src = $4;
+register $dst = $5;
+register $word = $7;
+$left = $rS;
+$tmp = PAGE_SIZE - 1;
+$tmp = $addr andn $tmp;
+$left = $left - $tmp;
+$tmp = PAGE_SIZE;
+$test = $left cmp $tmp;
+goto rsCopyFits if $test is neg;
+$left = $tmp;
+rsCopyFits:
+$src = RsCatchKernelAddr;
+$dst = KERNEL_WINDOW;
+$dst = $frame | $dst;
+$zero = 0;
+rsCopyLoop:
+goto rsCopyDone if $left is nonpos;
+$word = [$src].o;
+[$dst].o = $word;
+[$src].o = $zero;
+$src = $src + 8;
+$dst = $dst + 8;
+$left = $left - 8;
+goto rsCopyLoop;
+rsCopyDone:
+
+@ The translation cache may still hold the empty translation that caused the
+fault, and until we flush it a retried spill will not see the entry. The
+flush operand must carry the ASN, or the search misses for any process whose
+ASN bits fall in the cache's tag (|VmLdvtsFlush| has the details).
+
+@<Flush the stale translation@>=
+register $mask = $8;
+register $key = $1;
+register $hit = $5;
+$mask = PAGE_SIZE - 1;
+$key = $addr andn $mask;
+$key = $key | $asn;
+ldvts $hit, $key;
+
+@ To re-run the spill we clear rQ, or the latched protection bits would fire
+again under the resume mask, then put back the user's scratch registers and
+resume. No entry dance has happened, so rO, rS and the user's window are just
+as the fault left them. We resume under |USER_UNMASK|.
+
+@<Re-run the faulting spill@>=
+register $zero = $3;
+$zero = 0;
+$rQ = $zero;
+@<Restore |$0| to |$12| from |DtRsScratch|@>
+$255 = USER_UNMASK;
+resume 1;
+
+@ A fault above the window kills the process, provided it is a wide context
+faulting in segment~1 (below twice |RS_SEG_BASE|, where segment~2 begins);
+anything else goes on to the entry dance. The process's registers are being
+thrown away, so instead of the entry dance we only load the kernel's register
+stack with |UNSAVE|, and never |SAVE| the user's. The kernel is then in the
+same state as after a normal entry, and we finish the entry by hand, through
+|$255|. We record the cause, clear rQ (whose latched fault bit would otherwise
+fire in the next process to run), and stop the interval timer by loading rI
+with |TIMER_PARKED| (see {\it Entering the kernel\/}). The process then
+leaves the same way as one that made an illegal access. rC is cleared first,
+as on every way out of the repair. The entry of either handler comes to
+|RsKill| as well when the process's registers have no room to be saved.
+
+@<Kill a process whose register stack overflowed the window@>=
+RsOverflow:
+$test = RS_SEG_BASE;
+$test = $test + $test;
+$test = $fault_addr cmp $test;
+goto RsRestoreFall if $test is nonneg;
+$test = [&UserWideContextActive].o;
+goto RsRestoreFall if $test is zero;
+RsKill:
+$255 = 0;
+$rC = $255;
+@<Restore the kernel stack root@>
+$255 = $rQ;
+[&TrapCause].o = $255;
+$255 = 0;
+$rQ = $255;
+$255 = TIMER_PARKED;
+$rI = $255;
+goto FaultKillProc;
+
+@ Putting the registers back is also the moment to clear rC again.
+
+@<Restore |$0| to |$12| from |DtRsScratch|@>=
+$255 = 0;
+$rC = $255;
+$255 = &DtRsScratch;
+$0 = [$255].o;
+$255 = $255 + 8;
+$1 = [$255].o;
+$255 = $255 + 8;
+$2 = [$255].o;
+$255 = $255 + 8;
+$3 = [$255].o;
+$255 = $255 + 8;
+$4 = [$255].o;
+$255 = $255 + 8;
+$5 = [$255].o;
+$255 = $255 + 8;
+$6 = [$255].o;
+$255 = $255 + 8;
+$7 = [$255].o;
+$255 = $255 + 8;
+$8 = [$255].o;
+$255 = $255 + 8;
+$9 = [$255].o;
+$255 = $255 + 8;
+$10 = [$255].o;
+$255 = $255 + 8;
+$11 = [$255].o;
+$255 = $255 + 8;
+$12 = [$255].o;
+
+@* Entering the kernel.
+
+Entering takes three moves. A wide context's register window goes to memory
+and the kernel's comes back (the entry dance). The cause in rQ is recorded and
+rQ cleared. And the interval timer is stopped for as long as we are in the
+kernel.
+
+@<Enter the kernel@>=
+@<Swap a wide context's registers for the kernel's@>
+SkipEntryDance:
+@<Record the cause and clear rQ@>
+@<Park the interval timer@>
+
+@ The test for a wide context is made in |$255| alone. Until the |SAVE| has
+happened, every local register still belongs to the interrupted process, the
+handler's three scratch registers among them, and writing even one would
+corrupt it.
+
+@<Swap a wide context's registers for the kernel's@>=
+$255 = &UserWideContextActive;
+$255 = [$255].o;
+goto SkipEntryDance if $255 is zero;
+@<Make room on the register stack for the |SAVE|@>
+
+save $255;
+[&UserSavedRs].o = $255;
+@<Checksum the global registers on entry@>
+@<Restore the kernel stack root@>
+
+@ Each wide entry starts with an empty kernel call stack. The kernel's first
+spill can overwrite the bootstrap frame that the |UNSAVE| reads, so the frame
+is rebuilt before the |UNSAVE|. The user window is already saved, or the
+overflowing process is being discarded, so |$0|, |$1| and |$255| are free,
+and the first two serve as |$base| and |$word|.
+
+@<Restore the kernel stack root@>=
+begin:
+  register $base = $0;
+  register $word = $1;
+  $base = KernelRStackBaseAddr;
+  $word = 0;
+  [$base].o = $word;
+  [$base + 8].o = $word;
+  [$base + 16].o = $word;
+  [$base + 24].o = $word;
+  [$base + 32].o = $word;
+  [$base + 40].o = $word;
+  [$base + 48].o = $word;
+  [$base + 56].o = $word;
+  [$base + 64].o = $word;
+  [$base + 72].o = $word;
+  [$base + 80].o = $word;
+  [$base + 88].o = $word;
+  [$base + 96].o = $word;
+  [$base + 104].o = $word;
+  [$base + 112].o = $word;
+  [$base + 120].o = $word;
+  $255 = KernelBootstrapRsAddr;
+  $word = RS_BOOTSTRAP_PACKED;
+  [$255].o = $word;
+  unsave $255;
+end
+
+@ The |SAVE| writes upward from rS: the whole register ring, the global
+registers and thirteen special registers. Every one of those stores must find
+its page mapped, or it is dropped as in a growth fault and the process comes
+back later to registers that were never saved. The register stack only grows
+when a spill faults, so the page above the one rS is in is usually missing,
+and a |SAVE| that starts near the end of a page would run into it.
+
+How far can a |SAVE| reach? The ring holds 256 registers, the globals are at
+most the 224 from |$32| up, and with the thirteen specials that makes 493
+octas, 3944 bytes. So if rS lies between 8 and 4096 bytes into its page, the
+|SAVE| ends within that page, and the page is mapped, because a spill has
+already landed in it. That is the common case, and |$255| alone decides it:
+the offset is rS shifted left past the page number and back, and one
+subtraction and one shift test it against the range.
+
+Otherwise the |SAVE| may need the page rS is just entering, or the next one.
+Either way it is the page holding the address |SAVE_REACH| bytes above rS, and
+we let |RsMapPage| make sure it is there. Doing so needs registers, which we
+stash and catch exactly as the growth repair does. If rS is just entering a
+missing page, their own spills are copied into it. An address below the
+growth window lies in the bootstrap page, which is always mapped. An address
+above the window leaves no room to save the process at all, so the process is
+killed, like a recursion that ran out of the window. So is a process for which
+no frame is left.
+
+@<Constants@>=
+const SAVE_REACH = 4096;
+
+@ The forced-trap handler makes room in the same way, so the jumps to |RsKill|
+name the dynamic handler's label in full.
+
+@<Make room on the register stack for the |SAVE|@>=
+$255 = $rS;
+$255 = $255 <<u 51;
+$255 = $255 >>u 51;
+$255 = $255 - 8;
+$255 = $255 >>u 12;
+goto rsRoomOk if $255 is zero;
+begin:
+  register $reach = $0;
+  register $test = $1;
+  register $mapped = $1;
+  @<Catch the repair's own spills on a page of ours@>
+  @<Stash |$0| to |$12| in |DtRsScratch|@>
+  $reach = $rS;
+  $reach = $reach + SAVE_REACH;
+  $test = USER_RS_GROW_LO;
+  $test = $reach cmp $test;
+  goto rsRoomRestore if $test is neg;
+  $test = USER_RS_GROW_HI;
+  $test = $reach cmp $test;
+  goto DynTrapHandler::RsKill if $test is nonneg;
+  $mapped = &RsMapPage;
+  goto [$mapped];
+  goto DynTrapHandler::RsKill if $mapped is zero;
+  rsRoomRestore:
+  @<Restore |$0| to |$12| from |DtRsScratch|@>
+end
+rsRoomOk:
+
+@ The optional global-register check checksums the saved
+global registers now, so that a matching check on the way out can catch a
+clobber made during the trap. It costs six instructions per saved register on
+every wide trap, which for a program with a couple of hundred globals is more
+than the trap itself, so it is a debugging aid, switched on separately.
+
+@<Checksum the global registers on entry@>=
+@debug(greg-guard)
+register $sum = $5;
+register $greg = $6;
+$state_addr = $255;
+$trap_word = [$state_addr].o;
+$trap_tmp = 56;
+$trap_tmp = $trap_word >>u $trap_tmp;
+$sum = &DebugGregEntryRg;
+[$sum].o = $trap_tmp;
+$sum = 270;
+$trap_tmp = $sum - $trap_tmp;
+$sum = 0;
+GregEntryLoop:
+$greg = [$state_addr].o;
+$sum = $sum ^ $greg;
+$sum = $sum + $greg;
+$state_addr = $state_addr - 8;
+$trap_tmp = $trap_tmp - 1;
+goto GregEntryLoop if $trap_tmp is nonzero;
+[&DebugGregEntryChecksum].o = $sum;
+@end
+
+@ The snapshot of rQ goes into |$trap_word| and into |TrapCause|, where the
+later steps reload it after any call. Then rQ is cleared, so that a cause we
+have handled does not fire again on resume.
+
+@<Record the cause and clear rQ@>=
+$trap_word = $rQ;
+$state_addr = &TrapCause;
+[$state_addr].o = $trap_word;
+
+$trap_tmp = 0;
+$rQ = $trap_tmp;
+
+@ The interval timer rI counts down on every cycle, the kernel's included. Left
+running, it would expire during any handler that takes longer than |QUANTUM|
+cycles, as a wide trap's entry and exit routinely do. It would then latch the
+timer bit in rQ again after we cleared it. That stale bit then interrupts the
+instruction the resume replays before it can retire, and the machine livelocks:
+every resume re-enters the handler and the process never advances. So we park
+rI at its maximum, |TIMER_PARKED|, here, and each way out re-arms it to
+|QUANTUM| at the last moment. The quantum then measures user time only. The
+forced-trap handler keeps the same contract, and every long path below parks
+the timer again before its work.
+
+@<Constants@>=
+const TIMER_PARKED = #7FFFFFFFFFFFFFFF;
+
+@<Park the interval timer@>=
+$trap_tmp = TIMER_PARKED;
+$rI = $trap_tmp;
+
+@* Page faults the kernel can repair.
+
+Two kinds of protection fault are not errors. A write to a page that |fork|
+left shared between parent and child is {\it copy-on-write\/}: the writer gets
+a private copy and the store runs again. A first touch of a page in a
+registered {\it zero-fill\/} range (the heap or the BSS) gets a freshly zeroed
+frame and the access runs again. Either repair ends with a resume.
+
+Both repairs obey the call rule: each first reads a count (shared pages, or
+registered ranges) and does nothing more if it is zero. A forked child's first
+access to a freshly cloned page can take a transient fault that needs no
+repair at all. With no shared pages and no ranges in the system, that fault
+costs two loads and two branches, and the resume finds the register stack
+untouched.
+
+@<Repair a copy-on-write or zero-fill page fault@>=
+@<Copy a shared page on a write fault@>
+@<Back a zero-fill page on first touch@>
+ZeroFillResume:
+goto NonTimer;
+
+@ Only a write fault (the w bit, |PW_FAULT_BIT|) can be copy-on-write. Once a
+shared page exists and the bit is set, |VmCowWriteFault| decides from the
+faulting address whether the page really is a shared one; it returns nonzero
+if it repaired the fault.
+
+@<Copy a shared page on a write fault@>=
+$state_addr = &CowSharedPageCount;
+$trap_tmp = [$state_addr].o;
+goto CowMiss if $trap_tmp is zero;
+$trap_tmp = PW_FAULT_BIT;
+$trap_tmp = $trap_word & $trap_tmp;
+goto CowMiss if $trap_tmp is zero;
+$fault_addr = $rYY;
+$trap_tmp = call VmCowWriteFault($fault_addr);
+goto ZeroFillResume if $trap_tmp is nonzero;
+$state_addr = &TrapCause;
+$trap_word = [$state_addr].o;
+CowMiss:
+
+@ |PW_FAULT_BIT| is the w bit, bit 38 of rQ.
+
+@<Constants@>=
+const PW_FAULT_BIT = #4000000000;
+
+@ Any of the three protection bits can be a zero-fill touch, and
+|VmZeroFillFault| decides from the address.
+
+@<Back a zero-fill page on first touch@>=
+$state_addr = &ZeroFillRangeCount;
+$trap_tmp = [$state_addr].o;
+goto CheckTtyRx if $trap_tmp is zero;
+$trap_tmp = PROT_FAULT_MASK;
+$trap_tmp = $trap_word & $trap_tmp;
+goto CheckTtyRx if $trap_tmp is zero;
+$fault_addr = $rYY;
+$trap_tmp = call VmZeroFillFault($fault_addr);
+goto ZeroFillResume if $trap_tmp is nonzero;
+$state_addr = &TrapCause;
+$trap_word = [$state_addr].o;
+goto CheckTtyRx;
+
+@* Draining input.
+
+Two devices interrupt when they have something for us. The console sets
+|TTY_RX_BIT| when a byte has arrived, and the input device sets
+|INPUT_EVT_BIT| when an event, one octabyte long, has arrived. Each of the
+two steps drains its device into a kernel ring. The drain is a call, so the
+step then reloads the snapshot of rQ, whose timer bit may still be waiting.
+
+@<Drain the keyboard and the input device@>=
+@<Drain the keyboard into the cooked ring@>
+@<Drain the input device into the event ring@>
+
+@ |TtyRxDrain| feeds every waiting byte through the line discipline. One of
+those bytes may be Ctrl-Z, which stops the foreground process group, and that
+group can include the very process we interrupted.
+
+@<Drain the keyboard into the cooked ring@>=
+CheckTtyRx:
+$trap_tmp = $trap_word & TTY_RX_BIT;
+goto CheckInput if $trap_tmp is zero;
+
+call TtyRxDrain();
+@<Switch away if Ctrl-Z stopped the current process@>
+@<Smoke hook: tty-rx@>
+$state_addr = &TrapCause;
+$trap_word = [$state_addr].o;
+
+@ Stopping a group only flips each PCB's state field to |PS_STOPPED|; it does
+not reschedule. Nothing later in this handler looks at the state field, so if
+the interrupted process is now stopped we must hand the CPU on ourselves, with
+|ProcessScheduleFromTrap(PS_STOPPED)|.
+
+@<Switch away if Ctrl-Z stopped the current process@>=
+$state_addr = &CurrentPid;
+$trap_tmp = [$state_addr].o;
+$trap_tmp = call ProcessPcbAddr($trap_tmp);
+$state_addr = $trap_tmp + PCB_STATE_OFF;
+$trap_tmp = [$state_addr].o;
+$trap_word = $trap_tmp cmp PS_STOPPED;
+goto TtyRxNotStopped if $trap_word is nonzero;
+call ProcessScheduleFromTrap(PS_STOPPED);
+TtyRxNotStopped:
+
+@ The input device works the same way, without the line discipline.
+
+@<Drain the input device into the event ring@>=
+CheckInput:
+$trap_tmp = $trap_word & INPUT_EVT_BIT;
+goto CheckTimer if $trap_tmp is zero;
+
+call InputRxDrain();
+@<Smoke hook: input-rx@>
+InputReload:
+$state_addr = &TrapCause;
+$trap_word = [$state_addr].o;
+
+@* The timer tick.
+
+The timer bit means a quantum has run out. The tick advances the kernel's
+clock |TickCount|, wakes every sleeper whose deadline has come, fires every
+alarm whose deadline has come, delivers a signal due to a wide process it
+interrupted, and then asks the scheduler whether the current process may go
+on running. Usually it may, and is resumed. The sleeper and alarm scans
+cannot call, so they only take note of what has fallen due, and the wakes run
+later, where calls are allowed.
+
+Two situations change that ending. If the kernel was idling because every
+process was asleep or waiting on a device, a process the tick just woke should
+run instead of the idle loop. And if a user process has used up its slice
+while another waits with an earlier deadline, the tick preempts it. If the
+timer bit is clear, a device's bit sends us to the first of those switches.
+With neither bit we have run out of known causes, and the trap goes on to be
+judged as a fault nothing repaired.
+
+@<Run the timer tick@>=
+CheckTimer:
+$trap_tmp = $trap_word & TIMER_BIT;
+goto TimerTick if $trap_tmp is nonzero;
+$trap_tmp = $trap_word & DEVICE_BITS;
+goto IdleSwitch if $trap_tmp is nonzero;
+goto UnexpectedTrap;
+
+TimerTick:
+
+$state_addr = &TickCount;
+$trap_tmp = [$state_addr].o;
+$trap_tmp = $trap_tmp + 1;
+[$state_addr].o = $trap_tmp;
+@<Note a sleeper whose deadline has come@>
+@<Fire every alarm whose deadline has come@>
+@<Re-arm the interval timer before the idle switch@>
+@<Smoke hook: dynamic-trap sentinels@>
+@<Switch to a woken sleeper if the kernel was idling@>
+ConsiderPreemption:
+@<Smoke hook: the preempt smoke's switch@>
+@<Preempt a user process whose slice is used up@>
+
+@ |TIMER_BIT| is the interval timer's bit of rQ, bit 6, and |DEVICE_BITS|
+holds the bits of the console and the input device, bits 8 and 9.
+
+@<Constants@>=
+const TIMER_BIT = #40;
+const DEVICE_BITS = #300;     # TTY_RX_BIT | INPUT_EVT_BIT
+
+@ A sleeper is a |PS_BLOCKED| process with a nonzero wake tick, the tick at or
+after which it should run again. Processes blocked on a pipe, a tty or a child
+leave the wake tick zero and are passed over. |SleeperCount| counts sleepers
+exactly, so that the usual tick, with nobody asleep, costs one load. The scan
+stops at the first sleeper whose tick has come and sets |SleeperWakeDue|.
+Later, where calls are allowed, |ProcessWakeSleepers| wakes every such
+sleeper.
+
+The scan walks the PCB table with |$pid| and its PCB address |$pcb|, keeping
+the current tick in |$now|.
+
+@<Note a sleeper whose deadline has come@>=
+register $now = $5;
+register $pid = $6;
+register $pcb = $7;
+$state_addr = &SleeperCount;
+$trap_tmp = [$state_addr].o;
+goto SleepWakeDone if $trap_tmp is zero;
+$state_addr = &TickCount;
+$now = [$state_addr].o;
+$pid = 0;
+$pcb = PcbTableAddr;
+SleepWakeScan:
+$trap_tmp = $pid cmp MAX_PROCS;
+goto SleepWakeDone if $trap_tmp is zero;
+$state_addr = $pcb + PCB_WAKE_TICK_OFF;
+$t = [$state_addr].o;
+goto SleepWakeNext if $t is zero;
+$state_addr = $pcb + PCB_STATE_OFF;
+$trap_tmp = [$state_addr].o;
+$trap_tmp = $trap_tmp cmp PS_BLOCKED;
+goto SleepWakeNext if $trap_tmp is nonzero;
+$trap_tmp = $t cmp $now;
+goto SleepWakeNext if $trap_tmp is pos;
+$state_addr = &SleeperWakeDue;
+$t = 1;
+[$state_addr].o = $t;
+goto SleepWakeDone;
+SleepWakeNext:
+$pid = $pid + 1;
+$pcb = $pcb + PCB_SIZE;
+goto SleepWakeScan;
+SleepWakeDone:
+
+@ The scan keeps each wake tick in a fourth scratch register, |$t|, which is
+|$0|. The later steps of the handler use it freely too.
+
+@<Register aliases@>=
+register $t = $0;
+
+@ Alarms are scanned the same way, with |AlarmCount| as the shortcut, but
+firing one is simpler than waking a sleeper. A process never blocks waiting
+for its own alarm, so there is nothing to make ready and nothing to enqueue.
+We only clear the alarm and record |SIG_ALRM| in the process's pending-signal
+slot. A process parked in some other wait may have to leave it to take the
+signal, and ending a wait needs calls. So for a |PS_BLOCKED| process the scan
+sets |SignalWakeDue| as well, and the first place below where calls are
+allowed ends the wait (see {\it Signals\/}).
+
+@<Fire every alarm whose deadline has come@>=
+$state_addr = &AlarmCount;
+$trap_tmp = [$state_addr].o;
+goto AlarmScanDone if $trap_tmp is zero;
+$state_addr = &TickCount;
+$now = [$state_addr].o;
+$pid = 0;
+$pcb = PcbTableAddr;
+AlarmScan:
+$trap_tmp = $pid cmp MAX_PROCS;
+goto AlarmScanDone if $trap_tmp is zero;
+$state_addr = $pcb + PCB_ALARM_TICK_OFF;
+$t = [$state_addr].o;
+goto AlarmScanNext if $t is zero;
+$trap_tmp = $t cmp $now;
+goto AlarmScanNext if $trap_tmp is pos;
+$t = 0;
+[$state_addr].o = $t;
+$state_addr = &AlarmCount;
+$t = [$state_addr].o;
+$t = $t - 1;
+[$state_addr].o = $t;
+$t = SIG_ALRM;
+$state_addr = $pcb + PCB_SIG_PENDING_OFF;
+[$state_addr].o = $t;
+$state_addr = $pcb + PCB_STATE_OFF;
+$t = [$state_addr].o;
+$t = $t cmp PS_BLOCKED;
+goto AlarmScanNext if $t is nonzero;
+$state_addr = &SignalWakeDue;
+$t = 1;
+[$state_addr].o = $t;
+AlarmScanNext:
+$pid = $pid + 1;
+$pcb = $pcb + PCB_SIZE;
+goto AlarmScan;
+AlarmScanDone:
+
+@ The tick may leave through the idle loop below rather than through a
+resume, and the idle loop needs a running timer to be woken again. So we
+re-arm rI here. The resume paths at the end of the handler re-arm it once more
+themselves.
+
+@<Re-arm the interval timer before the idle switch@>=
+$t = QUANTUM;
+$rI = $t;
+
+@ When no process is ready but one is asleep or waits on a device, the kernel
+idles in |KernelSleeperIdle|, and the timer interrupts that idle loop rather
+than a process. If the tick has just
+woken someone, resuming the idle loop would waste the wakeup, so we switch to
+the next ready process instead. The flag |KernelSleeperIdling| tells the two
+situations apart. It is zero whenever a real process is running, and then this
+step does nothing. With nobody queued we go straight back to the idle-or-halt
+decision at the end of |ProcessSwitchToNextReady|, without calling it, so
+that a long idle does not pile up one kernel frame per tick. A device
+interrupt that arrives alone, without the timer's bit, comes here as well,
+since the reader it woke should run as soon as a woken sleeper would. A sleeper
+that fell due, or an alarm that fell due for a parked process, sends the idle
+through the whole switch, whose first acts are to wake the sleepers and to
+end the waits the alarms interrupted.
+
+@<Switch to a woken sleeper if the kernel was idling@>=
+IdleSwitch:
+$state_addr = &KernelSleeperIdling;
+$trap_word = [$state_addr].o;
+goto ConsiderPreemption if $trap_word is zero;
+$state_addr = &SignalWakeDue;
+$trap_word = [$state_addr].o;
+goto IdleSwitchNow if $trap_word is nonzero;
+$state_addr = &SleeperWakeDue;
+$trap_word = [$state_addr].o;
+goto IdleSwitchNow if $trap_word is nonzero;
+$trap_word = [&SchedHeapCount].o;
+goto ProcessSwitchToNextReady::SwitchNoneReady if $trap_word is zero;
+IdleSwitchNow:
+call ProcessSwitchToNextReady();
+goto KernelHaltLoop;
+
+@ Now the preemption itself. A process that never blocks and never yields
+would otherwise keep the CPU for as long as it liked. The tick takes it away
+once the process has had its share. The switch is a yield that the process
+did not ask for, and it goes the same way: the trap frame is saved, the
+process becomes ready and rejoins the run queue, the user frame that the entry
+dance saved is recorded in its PCB, and the CPU goes to the most eligible
+process. When the preempted process is next chosen, it resumes at the
+instruction the tick interrupted, as if nothing had happened.
+
+A memory fault is judged before we consider preemption. Otherwise a
+switch requires a timer tick, a wide user context, an expired slice and a
+ready process with an earlier deadline. A due signal can be delivered to a
+wide user context before we check the slice and the run queue. The
+interrupted code must be a process's, not the kernel's. The kernel parks the
+timer while it works, and the one kernel loop that waits for a tick, the idle
+loop, has the switch above; kernel code is resumed. The context must be wide,
+because a switch needs calls. And there must be someone to switch to.
+
+@<Preempt a user process whose slice is used up@>=
+TickPreempt:
+@<Resume unless a wide user process took a plain tick@>
+@<Deliver a due signal on the way back to a wide process@>
+@<Wake the sleepers the tick found due@>
+@<Resume unless the slice is used up and another process is queued@>
+@<Charge the slice, and resume unless a queued deadline is earlier@>
+@<Requeue the current process and switch away@>
+
+@ A memory fault that came with the tick or a device interrupt, and that the
+repairs did not mend, still has to be judged, so it goes on with the timer
+parked again as for any long path. If it were resumed instead, the access
+would only fault again. A wide process whose entry dance outlasts a quantum
+brings a fresh tick with every retry, so its fault would never be judged, and
+a process that should die would loop for ever.
+
+The timer bit is tested again, from the cause recorded at entry, because a
+device interrupt that arrives alone comes this way too. The sign of rWW, the
+address of the interrupted instruction, tells whose code it was.
+
+@<Resume unless a wide user process took a plain tick@>=
+$state_addr = &TrapCause;
+$trap_word = [$state_addr].o;
+$trap_tmp = MEM_FAULT_MASK;
+$trap_tmp = $trap_word & $trap_tmp;
+goto TickNoFault if $trap_tmp is zero;
+@<Park the interval timer@>
+goto ProtFault;
+TickNoFault:
+$trap_tmp = $trap_word & TIMER_BIT;
+goto TimerResumeCurrent if $trap_tmp is zero;
+$trap_tmp = $rWW;
+goto TimerResumeCurrent if $trap_tmp is neg;
+$state_addr = &UserWideContextActive;
+$trap_tmp = [$state_addr].o;
+goto TimerResumeCurrent if $trap_tmp is zero;
+
+@ |MEM_FAULT_MASK| picks the memory-fault bits out of rQ: the three
+protection bits and the n bit.
+
+@<Constants@>=
+const MEM_FAULT_MASK = #F000000000;
+
+@ This is the timer's return to a wide process, the second boundary at which
+a signal is delivered (see {\it Signals\/}). Two loads decide whether there is
+anything to do: |SignalWakeDue|, which the alarm scan above sets, and the
+current process's pending slot. Usually both are zero and the tick goes on.
+Otherwise the timer is parked, as for any work here, and two calls follow.
+|SignalWakeParked| ends the waits the alarms have interrupted, and
+|ProcessDeliverSignal| takes the interrupted instruction's own |rXX| and
+|rZZ| and the timer's resume mask. When a handler is due, it resumes at the
+handler and does not come back. When |ProcessDeliverSignal| answers an exit
+status instead, the signal's default action ends the process, by the same way
+out as a fault.
+
+@<Deliver a due signal on the way back to a wide process@>=
+register $insn = $5;
+register $operand = $6;
+register $answer = $5;
+register $exit_pid = $5;
+register $exit_status = $7;
+$state_addr = &SignalWakeDue;
+$trap_tmp = [$state_addr].o;
+goto TickSignal if $trap_tmp is nonzero;
+$state_addr = &CurrentPid;
+$trap_tmp = [$state_addr].o;
+goto TickSignalDone if $trap_tmp is neg;
+$trap_tmp = call ProcessPcbAddr($trap_tmp);
+$state_addr = $trap_tmp + PCB_SIG_PENDING_OFF;
+$trap_tmp = [$state_addr].o;
+goto TickSignalDone if $trap_tmp is zero;
+TickSignal:
+@<Park the interval timer@>
+call SignalWakeParked();
+$insn = $rXX;
+$operand = $rZZ;
+$answer = call ProcessDeliverSignal($insn, $operand, USER_UNMASK);
+goto TickSignalDone if $answer is zero;
+$exit_status = $answer;
+$state_addr = &CurrentPid;
+$exit_pid = [$state_addr].o;
+goto ForcedTrapHandler::syscallExitCommon;
+TickSignalDone:
+
+@ A sleeper the scan found due is woken here, with the timer parked, before
+the scheduler looks at the run queue, so that it can take the CPU at once if
+its deadline is the earliest.
+
+@<Wake the sleepers the tick found due@>=
+$state_addr = &SleeperWakeDue;
+$trap_tmp = [$state_addr].o;
+goto TickSleepersDone if $trap_tmp is zero;
+@<Park the interval timer@>
+call ProcessWakeSleepers();
+TickSleepersDone:
+
+@ A process keeps the CPU for at least one base slice, |SCHED_BASE_SLICE|
+ticks, counted from |SchedRunStartTick|, the tick at which it was switched in
+or last charged. Until then, or while the run queue is empty, the tick costs
+only these few loads.
+
+@<Resume unless the slice is used up and another process is queued@>=
+$state_addr = &SchedHeapCount;
+$trap_tmp = [$state_addr].o;
+goto TimerResumeCurrent if $trap_tmp is zero;
+$state_addr = &TickCount;
+$trap_word = [$state_addr].o;
+$state_addr = &SchedRunStartTick;
+$trap_tmp = [$state_addr].o;
+$trap_word = $trap_word - $trap_tmp;
+$trap_tmp = $trap_word cmp SCHED_BASE_SLICE;
+goto TimerResumeCurrent if $trap_tmp is neg;
+
+@ The slice is up, so the process is charged for it with |SchedChargeRuntime|,
+which moves its virtual deadline on and restarts its slice. Then the scheduler
+decides, by the earliest-deadline rule. The process at the root of the run
+queue has the earliest deadline of all those waiting. Only if that deadline
+is strictly earlier than the current process's fresh one does the current
+process give way; otherwise it runs on for another slice. Calls are
+free here, since the context is wide. But the tick re-armed the interval timer
+for the idle loop, and a switch takes far longer than a quantum, so we park
+the timer again first.
+
+@<Charge the slice, and resume unless a queued deadline is earlier@>=
+register $current = $5;
+register $rival = $6;
+register $mine = $7;
+@<Park the interval timer@>
+$state_addr = &CurrentPid;
+$current = [$state_addr].o;
+call SchedChargeRuntime($current);
+$rival = SchedHeapAddr;
+$rival = [$rival].o;
+$rival = call SchedHeapVdeadline($rival);
+$mine = call SchedHeapVdeadline($current);
+$trap_tmp = $rival cmp $mine;
+goto TimerResumeCurrent if $trap_tmp is nonneg;
+
+@ The process is parked ready with its trap frame as the machine left it, so
+that it resumes at the instruction the tick interrupted.
+
+@<Requeue the current process and switch away@>=
+call ProcessScheduleFromTrap(PS_READY);
+
+@* Faults nothing repaired.
+
+We arrive here when no step above recognized the trap: the timer bit was
+clear, and any page fault was neither copy-on-write nor zero-fill. The
+question is now whose mistake it was. A process that made an illegal access
+dies. A fault in the kernel's own code is a kernel bug. Anything else is
+resumed, and a debug build traces it first.
+
+@<Deal with a fault nothing above repaired@>=
+UnexpectedTrap:
+@<Resume an unexplained trap that is not a memory fault@>
+ProtFault:
+@<Resume a fault raised by kernel code@>
+UserProtFault:
+@<Classify a user fault by its address@>
+FaultKillProc:
+@<Kill the process on an illegal access@>
+
+@ A trap with none of the memory-fault bits set and no other known cause is a
+classification failure. A release build resumes the process anyway. A debug
+build first hands the trap to |DebugUnexpectedDynTrap|, which
+traces it and halts if the same address keeps faulting.
+
+@<Resume an unexplained trap that is not a memory fault@>=
+$trap_tmp = MEM_FAULT_MASK;
+$trap_tmp = $trap_word & $trap_tmp;
+goto ProtFault if $trap_tmp is nonzero;
+@debug
+register $why = $5;
+register $bb = $6;
+register $yy = $7;
+$why = $trap_word;
+$bb = $rBB;
+$yy = $rYY;
+call DebugUnexpectedDynTrap($why, $bb, $yy);
+@end
+goto TimerResumeCurrent;
+
+@ The faulting instruction's address is in rWW, and its sign tells whose code
+faulted.
+
+@<Resume a fault raised by kernel code@>=
+$trap_tmp = $rWW;
+goto UserProtFault if $trap_tmp is nonneg;
+@debug
+$why = $trap_word;
+$bb = $rBB;
+$yy = $rYY;
+call DebugUnexpectedDynTrap($why, $bb, $yy);
+@end
+goto TimerResumeCurrent;
+
+@ For a user fault the deciding fact is the address it touched, and there are
+three cases.
+
+A data access to a negative address, in rYY, is an attempt on the kernel, and
+the process dies.
+
+A data access to a user address has already been offered to the
+copy-on-write and zero-fill repairs, which mend what can be mended. What
+reaches us may still be the transient fault a forked child can take before
+its translation cache settles, and a retry gets past that. So for a wide
+process we walk the page table at rYY, as for a fetch below. If the page is
+present and grants the access, a write or a read, we resume. If it is absent,
+or present without that permission, the retry would fault for ever, and the
+process dies instead. A flat context is resumed without the walk, because the
+call would cost it its live registers.
+
+An instruction fetch (the x bit) faults at the address in rWW, not rYY, and
+here we spend one call: |VmLookupPte| walks the real page table at the fetch
+address, rather than trusting the hardware's cached walk. If the page is
+present and executable, the fault was a stale cache and the retry will work.
+If it is present but not executable, the process broke write-xor-execute. If
+it is absent, the process jumped into unmapped memory. Both of the last two
+kill it. A plain resume would instead let the fetch execute as a no-op and run
+on through the whole page. No zero-fill range ever backs a fetch, because
+every such range is data.
+
+@<Classify a user fault by its address@>=
+$trap_tmp = $rYY;
+goto FaultKillProc if $trap_tmp is neg;
+
+$trap_tmp = PX_FAULT_BIT;
+$trap_tmp = $trap_word & $trap_tmp;
+goto UserDataFault if $trap_tmp is zero;
+
+$fault_addr = $rWW;
+$trap_tmp = call VmLookupPte($fault_addr);
+goto FaultKillProc if $trap_tmp is zero;
+$trap_tmp = $trap_tmp & PTE_X_BIT;
+goto FaultKillProc if $trap_tmp is zero;
+goto TimerResumeCurrent;
+
+UserDataFault:
+$state_addr = &UserWideContextActive;
+$trap_tmp = [$state_addr].o;
+goto TimerResumeCurrent if $trap_tmp is zero;
+$fault_addr = $rYY;
+$trap_tmp = call VmLookupPte($fault_addr);
+goto FaultKillProc if $trap_tmp is zero;
+$t = PW_FAULT_BIT;
+$t = $trap_word & $t;
+goto UserReadFault if $t is zero;
+$trap_tmp = $trap_tmp & PTE_W_BIT;
+goto FaultKillProc if $trap_tmp is zero;
+goto TimerResumeCurrent;
+UserReadFault:
+$trap_tmp = $trap_tmp & PTE_R_BIT;
+goto FaultKillProc if $trap_tmp is zero;
+goto TimerResumeCurrent;
+
+@ |PX_FAULT_BIT| is the x bit, bit 37 of rQ.
+
+@<Constants@>=
+const PX_FAULT_BIT = #2000000000;
+
+@ A process killed for a fault still leaves a zombie for its parent to reap.
+By the Unix convention of 128 plus a signal number we report 128 + 11, as for
+a segmentation fault, so that a waiting parent can tell a crash from an exit.
+
+@<Constants@>=
+const EXIT_STATUS_FAULT = 139;
+
+@ A process killed for an illegal access exits with status |EXIT_STATUS_FAULT|
+through the same path as |SYS_EXIT|: its memory is released, it becomes a
+zombie, its parent is woken or it is reaped, and the CPU goes to someone else.
+The entry dance has already put us on the kernel's register stack, just as a
+forced trap would, so that shared path runs cleanly.
+
+@<Kill the process on an illegal access@>=
+$state_addr = &CurrentPid;
+$exit_pid = [$state_addr].o;
+$exit_status = EXIT_STATUS_FAULT;
+goto ForcedTrapHandler::syscallExitCommon;
+
+@* Returning to the process.
+
+Every path that resumes the interrupted process ends here. For a wide process
+the exit restores the saved user window from |UserSavedRs|, which discards the
+kernel call chain. A flat context is resumed directly. Either way the interval
+timer is re-armed at the last moment, and |RESUME| runs under |USER_UNMASK|,
+or under the idle loop's mask for kernel code.
+
+@<Return to the interrupted process@>=
+TimerResumeCurrent:
+NonTimer:
+$state_addr = &UserWideContextActive;
+$trap_word = [$state_addr].o;
+goto ResumeFlat if $trap_word is zero;
+@<Resume a wide context@>
+ResumeFlat:
+@<Resume a flat context@>
+
+@ Moving a whole register window costs far more than |QUANTUM| cycles, so rI
+is parked at its maximum across the dance, for the reason given at entry, and
+re-armed only after the |UNSAVE|.
+
+After that |UNSAVE| every general register except |$255| belongs to the user,
+so the tail works through |$255| alone. Writing any of the scratch registers,
+|$trap_tmp| say, would leak a kernel value into the user's window. |$255| is
+safe because |RESUME| restores it from rBB.
+
+@<Resume a wide context@>=
+@<Park the interval timer@>
+
+$255 = [&UserSavedRs].o;
+unsave $255;
+
+$255 = QUANTUM;
+$rI = $255;
+$255 = USER_UNMASK;
+resume 1;
+
+@ A flat context needs only the timer re-armed and the resume. rQ is not
+cleared again here, since it has been clean since entry. A flat context may be
+kernel code, which a trap reaches only where the kernel unmasks interrupts, in
+the idle spin. Then rWW is negative, and the resume restores the idle loop's
+own mask, |IDLE_UNMASK|. The user mask would enable the program bits as well,
+and kernel code at negative addresses trips them at its first instruction.
+
+@<Resume a flat context@>=
+$trap_tmp = QUANTUM;
+$rI = $trap_tmp;
+$255 = IDLE_UNMASK;
+$trap_tmp = $rWW;
+goto ResumeKernelCode if $trap_tmp is neg;
+$255 = USER_UNMASK;
+ResumeKernelCode:
+resume 1;
+
+@* The forced-trap handler.
+
+Where a dynamic trap is something that happens to a process, a forced trap is
+something the process asks for. It executes |TRAP|, the machine stops it, and
+control arrives at |ForcedTrapHandler| through |rT|. Nearly every such trap is
+a system call, and from the program's side a system call looks like an
+ordinary procedure call that came back with a result in |$255|.
+
+The handler's shape follows from what can arrive. It begins as the dynamic
+handler does, by entering the kernel. Then it looks at what was asked for. A
+trap whose |X| field is 0 is a simulator I/O call (see {\it The simulator's
+I/O traps\/}); one whose |X| field is 1 is a system call. A system call must
+pass three gates. It is then dispatched on its number to the code that
+implements it, which we call its {\it arm\/}, and it comes back through a
+single common exit. After the entry dance a wide caller's registers are safe
+in memory, so the arms may call freely. A flat caller has no such save, so by
+the call rule it cannot expect its local registers to survive a system call.
+
+@<Procedures@>=
+def ForcedTrapHandler():
+  @<Enter the kernel@>
+  @<Tell a system call from a simulator trap@>
+  @<Check the pledge, frame and unveil gates@>
+  @<Dispatch on the system-call number@>
+  @<Run a simulator I/O trap@>
+  @<System-call arms@>
+  @<Refuse a trap the kernel does not serve@>
+  @<Smoke hook: forced-trap sentinels@>
+  @<Return to the calling process@>
+end
+
+@ The |X| byte of the trapping instruction says which interface the program
+used: 0 for the simulator's I/O calls, 1 for ours. Anything else is a trap the
+kernel does not serve, which we come to with the return path. For a system
+call the number is the |Z| byte. We keep it in |$trap_tmp| for the rest of the
+handler, and also store it in |SyscallNumber|. There |rename| reads it to tell
+itself from |replacepath|, and the system-call trace pairs each call with the
+value it returned. A number past the last call, |SYSCALL_COUNT|$-1$, is then
+clamped to |SYSCALL_COUNT|, the extra last entry of the per-call tables.
+
+@<Constants@>=
+const SIM_TRAP_X = 0;
+const SYSCALL_TRAP_X = 1;
+
+@<Kernel data@>=
+loc SyscallNumberAddr;
+octa SyscallNumber 0;
+
+@ @<Tell a system call from a simulator trap@>=
+$trap_word = $rXX;
+$trap_tmp = 16;
+$trap_word = $trap_word >>u $trap_tmp;
+$trap_tmp = $trap_word & #FF;
+$trap_word = $trap_tmp cmp SIM_TRAP_X;
+goto CheckSimTrap if $trap_word is zero;
+$trap_word = $trap_tmp cmp SYSCALL_TRAP_X;
+goto UnsupportedTrap if $trap_word is nonzero;
+
+$trap_word = $rXX;
+$trap_tmp = $trap_word & #FF;
+
+$state_addr = &SyscallNumber;
+[$state_addr].o = $trap_tmp;
+$trap_word = $trap_tmp cmp SYSCALL_COUNT;
+$trap_tmp = SYSCALL_COUNT if $trap_word is nonneg;
+
+@ Three gates stand between a system call and its arm. With |pledge| a process
+gives up whole classes of calls for good; with |unveil| it narrows the part of
+the filesystem it may name. A pledge violation kills the caller; an unveil
+miss is an ordinary error return. Between the two, a frame gate makes sure
+that the call's arguments are memory the caller could read. The two system
+calls that set up the pledge and the unveil are in {\it System calls: identity
+and confinement\/}.
+
+What the gates need to know about a call is one row of the gate table, four
+bytes at four times the call's number, and |$gate|, which is |$9|, points to
+the row through all three gates. The gates use |$1| and |$5| to |$10| freely:
+nothing has run yet that could need them.
+
+@<Check the pledge, frame and unveil gates@>=
+register $gate = $9;
+register $row = $5;
+$gate = &SyscallGates;
+$row = $trap_tmp << 2;
+$gate = $gate + $row;
+@<Kill the process if the call breaks its pledge@>
+@<Refuse a frame the caller cannot read@>
+@<Kill an openpath that asks for access it gave up@>
+@<Refuse a path outside the unveiled set@>
+
+@ A pledge is made of seven promises, one bit each, and |PLEDGE_ALL| is all
+seven.
+
+@<Constants@>=
+const PLEDGE_STDIO  = 1;    # basic I/O on already-open fds, exit, sigaction
+const PLEDGE_RPATH  = 2;    # open/stat paths for reading
+const PLEDGE_WPATH  = 4;    # open existing paths for writing
+const PLEDGE_CPATH  = 8;    # create/remove/rename paths
+const PLEDGE_PROC   = 16;   # fork/wait/process-group syscalls
+const PLEDGE_EXEC   = 32;   # exec a new program image
+const PLEDGE_TTY    = 64;   # tty ioctls (raw/cooked mode, job control)
+const PLEDGE_ALL    = 127;  # union of all seven bits above
+
+@ An unveil entry allows four kinds of access, one bit each, and they match
+the four path promises: |UNVEIL_R| reading, as |RPATH|; |UNVEIL_W| writing,
+as |WPATH|; |UNVEIL_C| creating and removing, as |CPATH|; and |UNVEIL_X|
+executing, as |EXEC|. So the unveil gate classifies each call the same way as
+the pledge gate. |UNVEIL_CW| is the access of a name that is created, or that
+replaces a file by writing over it.
+
+@<Constants@>=
+const UNVEIL_R = 1;
+const UNVEIL_W = 2;
+const UNVEIL_C = 4;
+const UNVEIL_X = 8;
+const UNVEIL_CW = UNVEIL_C + UNVEIL_W;   # create, or replace by writing
+
+@ Every call has an entry in two tables, indexed by its number.
+|SyscallTargets| holds the address of its arm, for dispatch. |SyscallGates|
+holds four bytes for the gates, and the rows below are the whole of the
+system-call interface at a glance.
+
+The {\it frame\/} byte is the length of the call's argument frame in
+octabytes, plus 8 (|FRAME_PATH|) when the frame begins with a path, given as a
+pointer and a length. So 10 is a path and nothing more, as for |open|; 11 and
+12 add one or two octabytes after the path, as for |statpath| and |link|. A 0
+is a call that takes its one argument in |rBB| itself.
+
+The {\it promise\/} byte is the |PLEDGE_| promise the call needs. Most calls
+need only |STDIO|, which covers every operation on an already-open
+descriptor, whatever it was opened as; the path, process, exec and tty calls
+need their own. Exit, pledge, getpid and intr need none, so that even a
+process that has given up everything can still leave. Halt is the other way:
+it needs |PLEDGE_ALL|, every promise, so a process that has pledged anything
+is killed for calling it.
+
+The {\it path\/} byte is the |UNVEIL_| access the call needs on the path its
+frame names, and the {\it new name\/} byte the access needed on the second
+path of a link, a rename or a |replacepath|. That second path is the name
+being created, so it needs create access wherever it lands, and write access
+too where it may replace a file. |getcwd| also takes a pointer and a length,
+but they name a buffer to fill, not a path, so its frame byte is a plain 2
+and it has no access byte.
+
+Two markers stand for what a fixed byte cannot say. |GATE_ASKED| is
+|openpath|'s promise and access: they follow the access its frame asks for.
+|GATE_REFUSED| marks the two calls |open| and |fremove|, which name a file in
+the root directory by a flat name, whatever the working directory is. A path
+check that starts from the working directory would not be looking at the file
+they touch, so a process that has called |unveil| is refused them. |openpath|
+and |unlinkpath| do the same work under the gate. A number that no call uses,
+and the extra row at |SYSCALL_COUNT|, need |STDIO| and go to |UnknownCall|.
+
+The simulator's calls have a gate table of their own, |SimGates|, indexed by
+the |Y| byte of their |TRAP|, with the same four bytes to a row. |GATE_ASKED|
+there is |Fopen|'s promise, which follows its mode; {\it The simulator's I/O
+traps\/} says which.
+
+@<Constants@>=
+const SYSCALL_COUNT = 76;
+const SIM_COUNT = 11;
+const FRAME_PATH = 8;
+const GATE_ASKED = #80;
+const GATE_REFUSED = #40;
+const GATE_ACCESS = #0F;
+
+@ @<Kernel data@>=
+loc SyscallGatesAddr;
+byte SyscallGates
+     0,  PLEDGE_ALL,   0, 0,                        # 0 halt
+     0,  PLEDGE_STDIO, 0, 0,                        # 1 write
+     0,  PLEDGE_STDIO, 0, 0,                        # 2 read
+     10, PLEDGE_RPATH, GATE_REFUSED, 0,             # 3 open
+     0,  PLEDGE_STDIO, 0, 0,                        # 4 close
+     3,  PLEDGE_STDIO, 0, 0,                        # 5 fread
+     3,  PLEDGE_STDIO, 0, 0,                        # 6 fwrite
+     0,  PLEDGE_STDIO, 0, 0,                        # 7 unused
+     10, PLEDGE_CPATH, GATE_REFUSED, 0,             # 8 fremove
+     2,  PLEDGE_STDIO, 0, 0,                        # 9 lseek
+     2,  PLEDGE_STDIO, 0, 0,                        # 10 stat
+     2,  PLEDGE_STDIO, 0, 0,                        # 11 readdir
+     1,  PLEDGE_STDIO, 0, 0,                        # 12 pipe
+     1,  PLEDGE_STDIO, 0, 0,                        # 13 sigaction
+     0,  PLEDGE_STDIO, 0, 0,                        # 14 sigreturn
+     1,  PLEDGE_STDIO, 0, 0,                        # 15 sigraise
+     0,  0,            0, 0,                        # 16 exit
+     0,  0,            0, 0,                        # 17 getpid
+     0,  PLEDGE_PROC,  0, 0,                        # 18 wait
+     2,  PLEDGE_PROC,  0, 0,                        # 19 kill
+     0,  PLEDGE_PROC,  0, 0,                        # 20 fork
+     11, GATE_ASKED,   GATE_ASKED, 0,               # 21 openpath
+     2,  PLEDGE_STDIO, 0, 0,                        # 22 readdirfd
+     0,  PLEDGE_STDIO, 0, 0,                        # 23 tell
+     10, PLEDGE_CPATH, UNVEIL_C, 0,                 # 24 mkdir
+     10, PLEDGE_WPATH, UNVEIL_W, 0,                 # 25 unlinkpath
+     10, PLEDGE_WPATH, UNVEIL_W, 0,                 # 26 rmdir
+     11, PLEDGE_RPATH, UNVEIL_R, 0,                 # 27 statpath
+     12, PLEDGE_EXEC,  UNVEIL_X, 0,                 # 28 execpath
+     10, PLEDGE_RPATH, UNVEIL_R, 0,                 # 29 chdir
+     0,  PLEDGE_STDIO, 0, 0,                        # 30 sync
+     2,  PLEDGE_RPATH, 0, 0,                        # 31 getcwd
+     10, PLEDGE_CPATH, UNVEIL_C, 0,                 # 32 createpath
+     0,  PLEDGE_STDIO, 0, 0,                        # 33 dup
+     0,  PLEDGE_STDIO, 0, 0,                        # 34 sbrk
+     0,  PLEDGE_STDIO, 0, 0,                        # 35 uptime
+     0,  PLEDGE_STDIO, 0, 0,                        # 36 sleep
+     2,  PLEDGE_PROC,  0, 0,                        # 37 waitpid
+     0,  PLEDGE_STDIO, 0, 0,                        # 38 getuid
+     0,  PLEDGE_STDIO, 0, 0,                        # 39 getgid
+     0,  PLEDGE_PROC,  0, 0,                        # 40 setuid
+     0,  PLEDGE_PROC,  0, 0,                        # 41 setgid
+     11, PLEDGE_WPATH, UNVEIL_W, 0,                 # 42 chmod
+     12, PLEDGE_WPATH, UNVEIL_W, 0,                 # 43 chown
+     2,  PLEDGE_STDIO, 0, 0,                        # 44 dup2
+     12, PLEDGE_WPATH, UNVEIL_W, UNVEIL_C,          # 45 link
+     12, PLEDGE_WPATH, UNVEIL_W, UNVEIL_C,          # 46 rename
+     2,  PLEDGE_STDIO, 0, 0,                        # 47 mmap
+     2,  PLEDGE_STDIO, 0, 0,                        # 48 munmap
+     3,  PLEDGE_TTY,   0, 0,                        # 49 ioctl
+     2,  PLEDGE_STDIO, 0, 0,                        # 50 poll
+     3,  PLEDGE_STDIO, 0, 0,                        # 51 fcntl
+     3,  PLEDGE_STDIO, 0, 0,                        # 52 sigprocmask
+     0,  PLEDGE_STDIO, 0, 0,                        # 53 alarm
+     2,  PLEDGE_PROC,  0, 0,                        # 54 setpgid
+     0,  PLEDGE_PROC,  0, 0,                        # 55 getpgid
+     0,  PLEDGE_PROC,  0, 0,                        # 56 setsid
+     0,  PLEDGE_TTY,   0, 0,                        # 57 tcgetpgrp
+     0,  PLEDGE_TTY,   0, 0,                        # 58 tcsetpgrp
+     0,  PLEDGE_PROC,  0, 0,                        # 59 waitstopped
+     0,  0,            0, 0,                        # 60 pledge
+     11, PLEDGE_STDIO, 0, 0,                        # 61 unveil
+     3,  PLEDGE_STDIO, 0, 0,                        # 62 mprotect
+     0,  PLEDGE_STDIO, 0, 0,                        # 63 socket
+     2,  PLEDGE_STDIO, 0, 0,                        # 64 bind
+     2,  PLEDGE_STDIO, 0, 0,                        # 65 listen
+     0,  PLEDGE_STDIO, 0, 0,                        # 66 accept
+     2,  PLEDGE_STDIO, 0, 0,                        # 67 connect
+     0,  PLEDGE_STDIO, 0, 0,                        # 68 sched_yield
+     3,  PLEDGE_STDIO, 0, 0,                        # 69 futex
+     2,  PLEDGE_STDIO, 0, 0,                        # 70 nice
+     0,  PLEDGE_STDIO, 0, 0,                        # 71 truncate
+     10, PLEDGE_CPATH, UNVEIL_C, 0,                 # 72 mount
+     10, PLEDGE_WPATH, UNVEIL_W, 0,                 # 73 umount
+     0,  0,            0, 0,                        # 74 intr
+     12, PLEDGE_WPATH, UNVEIL_W, UNVEIL_CW,         # 75 replacepath
+     0,  PLEDGE_STDIO, 0, 0;                        # SYSCALL_COUNT
+byte SimGates
+     0,  0,            0, 0,                        # 0 Halt
+     2,  GATE_ASKED,   GATE_REFUSED, 0,             # 1 Fopen
+     0,  PLEDGE_STDIO, 0, 0,                        # 2 Fclose
+     2,  PLEDGE_STDIO, 0, 0,                        # 3 Fread
+     2,  PLEDGE_STDIO, 0, 0,                        # 4 Fgets
+     0,  PLEDGE_STDIO, 0, 0,                        # 5 Fgetws
+     2,  PLEDGE_STDIO, 0, 0,                        # 6 Fwrite
+     0,  PLEDGE_STDIO, 0, 0,                        # 7 Fputs
+     0,  PLEDGE_STDIO, 0, 0,                        # 8 Fputws
+     0,  PLEDGE_STDIO, 0, 0,                        # 9 Fseek
+     0,  PLEDGE_STDIO, 0, 0,                        # 10 Ftell
+     0,  PLEDGE_STDIO, 0, 0;                        # SIM_COUNT
+
+@ The PCB keeps the promises a process has {\it given up\/}, so that zero
+means unrestricted. A call breaks its pledge when its promise byte meets that
+mask. A violation costs the process its life, through the same exit as
+|SYS_EXIT| but with the status |EXIT_STATUS_PLEDGE|. |openpath| passes here
+whatever it asks for, since |GATE_ASKED| is no promise. Its turn comes just
+after the frame gate.
+
+@<Kill the process if the call breaks its pledge@>=
+register $given_up = $6;
+register $promise = $7;
+register $exit_pid = $5;
+register $exit_status = $7;
+$given_up = call TrapPromisesGivenUp();
+$promise = [$gate + 1].bu;
+$trap_word = $promise & $given_up;
+goto pledgeGateDone if $trap_word is zero;
+pledgeKill:
+$state_addr = &CurrentPid;
+$exit_pid = [$state_addr].o;
+$exit_status = EXIT_STATUS_PLEDGE;
+goto syscallExitCommon;
+
+@ The status is 128 + 9, that of a |SIGKILL|, since the violation is as final
+and uncatchable as that signal; |EXIT_STATUS_FAULT| of {\it Faults nothing
+repaired\/} follows the same convention.
+
+@<Constants@>=
+const EXIT_STATUS_PLEDGE = 137;
+
+@ |TrapPromisesGivenUp| answers the current process's given-up promises, and
+0 while no process is current.
+
+@<Procedures@>=
+def TrapPromisesGivenUp() -> $mask:
+  register $pid;
+  $mask = 0;
+  $pid = [&CurrentPid].o;
+  return $mask if $pid is neg;
+  $mask = call ProcessPcbAddr($pid);
+  $mask = $mask + PCB_PLEDGE_MASK_OFF;
+  $mask = [$mask].o;
+  return $mask;
+end
+
+@ Most calls take their arguments in a frame of octabytes at the address in
+|rBB|, and many frames begin with a path, a pointer and a length. All of it is
+the caller's to choose, yet the kernel reads it with its own privilege. So
+before anything reads a frame, the unveil gate included, |TrapFrameOk| checks
+that the frame, and the path it names, are memory the caller could read
+itself. If not, the call fails with |ERR_FAULT|. Pointers further into a
+frame, and the buffers a call writes, are checked by the arms that use them.
+
+@<Refuse a frame the caller cannot read@>=
+register $result = $1;
+register $shape = $5;
+pledgeGateDone:
+$shape = [$gate].bu;
+$result = call TrapFrameOk($shape);
+goto syscallFault if $result is zero;
+
+@ An |openpath| says in the third octabyte of its frame what it wants the
+descriptor for, |FS_PERM_R|, |FS_PERM_W| or both, as |open| does with its
+flags on other systems. Reading needs the promise |RPATH| and the access
+|UNVEIL_R|, and writing needs |WPATH| and |UNVEIL_W|. So a process that kept
+|RPATH| alone may still open files to read them, and is killed for asking to
+write one. The access goes on in |$access| to the unveil gate, with the
+|GATE_ASKED| bit kept, so that an |openpath| that asks for neither is still
+checked there.
+
+@<Kill an openpath that asks for access it gave up@>=
+register $access = $10;
+register $asked = $8;
+$access = [$gate + 2].bu;
+$trap_word = $access cmp GATE_ASKED;
+goto askedDone if $trap_word is nonzero;
+$state_addr = $rBB;
+$asked = [$state_addr + 16].o;
+$promise = 0;
+$trap_word = $asked & FS_PERM_R;
+goto askedNoRead if $trap_word is zero;
+$promise = PLEDGE_RPATH;
+$access = $access | UNVEIL_R;
+askedNoRead:
+$trap_word = $asked & FS_PERM_W;
+goto askedNoWrite if $trap_word is zero;
+$promise = $promise | PLEDGE_WPATH;
+$access = $access | UNVEIL_W;
+askedNoWrite:
+$given_up = call TrapPromisesGivenUp();
+$trap_word = $promise & $given_up;
+goto pledgeKill if $trap_word is nonzero;
+askedDone:
+
+@ |TrapFrameOk| takes a frame byte from either gate table and answers 1 when
+the frame at |rBB| is octabyte-aligned and that frame and its path, if
+present, pass |VmUserBufferReady| for reading.
+
+@<Procedures@>=
+def TrapFrameOk($shape) -> $ok:
+  register $frame, $len, $path;
+  $ok = 1;
+  $len = $shape & 7;
+  goto Done if $len is zero;
+  $len = $len << 3;
+  $frame = $rBB;
+  $ok = $frame & 7;
+  goto Unaligned if $ok is nonzero;
+  $ok = call VmUserBufferReady($frame, $len, 0);
+  goto Done if $ok is zero;
+  $path = $shape & FRAME_PATH;
+  goto Done if $path is zero;
+  $path = [$frame].o;
+  $len = [$frame + 8].o;
+  $ok = call VmUserBufferReady($path, $len, 0);
+  Done:
+  return $ok;
+  Unaligned:
+  $ok = 0;
+  return $ok;
+end
+
+@ Each process has a slice of the unveil table, found by |FsUnveilSlice|, and
+the slice's restricted flag says whether the process has called |unveil| at
+all. |TrapUnveiled| answers that flag for the current process, and 0 while no
+process is current.
+
+@<Procedures@>=
+def TrapUnveiled() -> $restricted:
+  register $pid;
+  $restricted = 0;
+  $pid = [&CurrentPid].o;
+  return $restricted if $pid is neg;
+  $restricted = call FsUnveilSlice($pid);
+  $restricted = [$restricted + UNVEIL_RESTRICTED_OFF].tu;
+  return $restricted;
+end
+
+@ |FsUnveilCheck| matches the path against the table. A miss is an ordinary
+failure, not a kill: the call returns what the check answered, as OpenBSD
+does. A path that no entry reaches fails with |ERR_NOENT|, so a restricted
+process cannot tell a hidden path from a missing one. A path that is unveiled
+with too little access fails with |ERR_ACCES|. A call with a new-name byte
+goes ahead only when both its paths pass.
+
+@<Refuse a path outside the unveiled set@>=
+register $restricted = $6;
+register $path = $8;
+register $path_len = $5;
+register $want = $7;
+goto unveilGateDone if $access is zero;
+$restricted = call TrapUnveiled();
+goto unveilGateDone if $restricted is zero;
+$trap_word = $access cmp GATE_REFUSED;
+goto syscallRefuse if $trap_word is zero;
+$state_addr = $rBB;
+$path = [$state_addr].o;
+$path_len = [$state_addr + 8].o;
+$want = $access & GATE_ACCESS;
+$result = call FsUnveilCheck($path, $path_len, $want);
+goto syscallReturn if $result is neg;
+
+$want = [$gate + 3].bu;
+goto unveilGateDone if $want is zero;
+$state_addr = $rBB;
+$path = [$state_addr + 16].o;
+$path_len = [$state_addr + 24].o;
+$result = call VmUserBufferReady($path, $path_len, 0);
+goto syscallFault if $result is zero;
+$result = call FsUnveilCheck($path, $path_len, $want);
+goto syscallReturn if $result is neg;
+
+@ Dispatch is one indexed jump. |SyscallTargets| holds the address of each
+call's arm at eight times its number; the numbers themselves are declared
+with the calls, family by family, in the rest of this chapter.
+
+@<Dispatch on the system-call number@>=
+register $arm = $5;
+register $index = $6;
+unveilGateDone:
+$arm = SyscallTargetsAddr;
+$index = $trap_tmp << 3;
+$arm = [$arm + $index].o;
+goto [$arm];
+
+@ Dispatch reaches the table by its fixed address, |SyscallTargetsAddr|. The
+simulator's calls have a table of their own, |SimTargets|, just after it.
+
+@ @<Procedures@>=
+data = SyscallTargetsAddr:
+octa SyscallTargets
+     ForcedTrapHandler::syscallHalt,        # 0
+     ForcedTrapHandler::syscallWrite,       # 1
+     ForcedTrapHandler::syscallRead,        # 2
+     ForcedTrapHandler::syscallOpen,        # 3
+     ForcedTrapHandler::syscallClose,       # 4
+     ForcedTrapHandler::syscallFread,       # 5
+     ForcedTrapHandler::syscallFwrite,      # 6
+     ForcedTrapHandler::UnknownCall,        # 7
+     ForcedTrapHandler::syscallFremove,     # 8
+     ForcedTrapHandler::syscallLseek,       # 9
+     ForcedTrapHandler::syscallStat,        # 10
+     ForcedTrapHandler::syscallReaddir,     # 11
+     ForcedTrapHandler::syscallPipe,        # 12
+     ForcedTrapHandler::syscallSigaction,   # 13
+     ForcedTrapHandler::syscallSigreturn,   # 14
+     ForcedTrapHandler::syscallSigraise,    # 15
+     ForcedTrapHandler::syscallExit,        # 16
+     ForcedTrapHandler::syscallGetpid,      # 17
+     ForcedTrapHandler::syscallWait,        # 18
+     ForcedTrapHandler::syscallKill,        # 19
+     ForcedTrapHandler::syscallFork,        # 20
+     ForcedTrapHandler::syscallOpenPath,    # 21
+     ForcedTrapHandler::syscallReaddirFd,   # 22
+     ForcedTrapHandler::syscallTell,        # 23
+     ForcedTrapHandler::syscallMkdir,       # 24
+     ForcedTrapHandler::syscallUnlinkPath,  # 25
+     ForcedTrapHandler::syscallRmdir,       # 26
+     ForcedTrapHandler::syscallStatPath,    # 27
+     ForcedTrapHandler::syscallExecPath,    # 28
+     ForcedTrapHandler::syscallChdir,       # 29
+     ForcedTrapHandler::syscallSync,        # 30
+     ForcedTrapHandler::syscallGetcwd,      # 31
+     ForcedTrapHandler::syscallCreatePath,  # 32
+     ForcedTrapHandler::syscallDup,         # 33
+     ForcedTrapHandler::syscallSbrk,        # 34
+     ForcedTrapHandler::syscallUptime,      # 35
+     ForcedTrapHandler::syscallSleep,       # 36
+     ForcedTrapHandler::syscallWaitpid,     # 37
+     ForcedTrapHandler::syscallGetuid,      # 38
+     ForcedTrapHandler::syscallGetgid,      # 39
+     ForcedTrapHandler::syscallSetuid,      # 40
+     ForcedTrapHandler::syscallSetgid,      # 41
+     ForcedTrapHandler::syscallChmod,       # 42
+     ForcedTrapHandler::syscallChown,       # 43
+     ForcedTrapHandler::syscallDup2,        # 44
+     ForcedTrapHandler::syscallLink,        # 45
+     ForcedTrapHandler::syscallRename,      # 46
+     ForcedTrapHandler::syscallMmap,        # 47
+     ForcedTrapHandler::syscallMunmap,      # 48
+     ForcedTrapHandler::syscallIoctl,       # 49
+     ForcedTrapHandler::syscallPoll,        # 50
+     ForcedTrapHandler::syscallFcntl,       # 51
+     ForcedTrapHandler::syscallSigprocmask, # 52
+     ForcedTrapHandler::syscallAlarm,       # 53
+     ForcedTrapHandler::syscallSetpgid,     # 54
+     ForcedTrapHandler::syscallGetpgid,     # 55
+     ForcedTrapHandler::syscallSetsid,      # 56
+     ForcedTrapHandler::syscallTcgetpgrp,   # 57
+     ForcedTrapHandler::syscallTcsetpgrp,   # 58
+     ForcedTrapHandler::syscallWaitstopped, # 59
+     ForcedTrapHandler::syscallPledge,      # 60
+     ForcedTrapHandler::syscallUnveil,      # 61
+     ForcedTrapHandler::syscallMprotect,    # 62
+     ForcedTrapHandler::syscallSocket,      # 63
+     ForcedTrapHandler::syscallBind,        # 64
+     ForcedTrapHandler::syscallListen,      # 65
+     ForcedTrapHandler::syscallAccept,      # 66
+     ForcedTrapHandler::syscallConnect,     # 67
+     ForcedTrapHandler::syscallSchedYield,  # 68
+     ForcedTrapHandler::syscallFutex,       # 69
+     ForcedTrapHandler::syscallNice,        # 70
+     ForcedTrapHandler::syscallTruncate,    # 71
+     ForcedTrapHandler::syscallMount,       # 72
+     ForcedTrapHandler::syscallUmount,      # 73
+     ForcedTrapHandler::syscallIntr,        # 74
+     ForcedTrapHandler::syscallRename,      # 75, replacepath
+     ForcedTrapHandler::UnknownCall;        # SYSCALL_COUNT
+octa SimTargets
+     ForcedTrapHandler::simHalt,            # 0
+     ForcedTrapHandler::simFopen,           # 1
+     ForcedTrapHandler::simFclose,          # 2
+     ForcedTrapHandler::simFread,           # 3
+     ForcedTrapHandler::simFgets,           # 4
+     ForcedTrapHandler::UnknownCall,        # 5 Fgetws
+     ForcedTrapHandler::simFwrite,          # 6
+     ForcedTrapHandler::simFputs,           # 7
+     ForcedTrapHandler::UnknownCall,        # 8 Fputws
+     ForcedTrapHandler::simFseek,           # 9
+     ForcedTrapHandler::simFtell,           # 10
+     ForcedTrapHandler::UnknownCall;        # SIM_COUNT
+end
+
+@ Every arm follows the same conventions.
+
+The argument arrives in the caller's |$255|, which the handler sees as |rBB|.
+A call with more than one argument passes instead a pointer to a small {\it
+frame\/} of octabytes holding them, in the order the call's description
+gives. An arm reads its frame through |$state_addr|, loaded once from |rBB|,
+at the offsets 0, 8, 16 and so on.
+
+An arm that returns puts the answer in |$result|, which is |$1|, and jumps to
+|syscallReturn|.
+The answer goes into |rBB|, and the exit's |RESUME 1| puts it back in the
+caller's |$255|, where the stock simulator leaves its results too. Every
+other register of a wide caller is as the |TRAP| left it. A failed call
+returns a negated error code, and when a helper uses that same convention,
+the arm passes its answer through. An exec has no value to return;
+|RETURN_DISPATCH_XX| tells the exit to resume at a new program counter
+instead.
+
+There are two ways to park the caller. |ProcessParkCaller| saves a frame
+that resumes after the trap, with the answer in |rBB|. A yield takes this
+path and stays ready. Console and pipe I/O, the input device, |poll| and
+|accept| use |ProcessParkRunAgain| instead: when the process wakes, it
+executes the same trap again and rechecks the condition it waited for. A
+signal that interrupts a wait makes the call answer |ERR_INTR|.
+
+To trace one call through all of this: a program asking for its pid executes
+|$255 = 0| and |TRAP 1,0,17|. Dispatch jumps through entry 17, the arm loads
+|CurrentPid|, say 4, into |$result|, and |syscallReturn| hands 4 to
+|ProcessReturnScalar|, which puts it in |rBB|. The |RESUME| at the end of the
+exit restores |$255| from |rBB|, and the instruction after the |TRAP| finds 4
+there.
+
+@ Two kinds of trap reach no arm. A |TRAP| whose |X| byte is neither 0 nor 1
+names no interface at all, and the program that executes one is broken or
+hostile. It dies as for a fault, with status |EXIT_STATUS_BADTRAP|, 128 plus
+the 12 of |SIGSYS|. A system call or simulator call whose number matches
+nothing is merely unknown, and it fails with |ERR_NOSYS|, no such call. A bad
+|X| byte is caught before the pledge gate, so a pledged process dies of it
+just the same.
+
+@<Constants@>=
+const EXIT_STATUS_BADTRAP = 140;
+const ERR_NOSYS = 18;       # no such system call
+
+@ @<Refuse a trap the kernel does not serve@>=
+UnsupportedTrap:
+@<Smoke hook: an unserved trap while the hooks are armed@>
+$state_addr = &CurrentPid;
+$exit_pid = [$state_addr].o;
+$exit_status = EXIT_STATUS_BADTRAP;
+goto syscallExitCommon;
+
+UnknownCall:
+@<Smoke hook: an unserved trap while the hooks are armed@>
+$result = -ERR_NOSYS;
+goto syscallReturn;
+
+@ Every arm that returns comes to |syscallReturn|, which hands the answer to
+|ProcessReturnScalar|. That procedure puts the answer in |rBB|, and it stores
+the rXX and the mask the exit will install in |SyscallReturnRxx| and
+|SyscallReturnMask|, unless it diverts the return to a signal's handler and
+never comes back. A nonzero result from it is the exit status of a signal's
+default action, and the process then ends through |syscallSignalExit|.
+Otherwise the exit proper, |TrapResume|, follows. It mirrors the dynamic
+handler's return: a wide caller gets the entry dance in reverse, and a flat
+caller is resumed directly.
+
+@<Return to the calling process@>=
+register $resume_mask = $2;
+syscallReturn:
+$state_addr = &UserResumeMask;
+$resume_mask = [$state_addr].o;
+$result = call ProcessReturnScalar($result, $resume_mask);
+goto syscallSignalExit if $result is nonzero;
+TrapResume:
+$state_addr = &UserWideContextActive;
+$trap_word = [$state_addr].o;
+goto ResumeFlat if $trap_word is zero;
+
+$255 = [&UserSavedRs].o;
+
+@<Checksum the global registers on exit@>
+GregExitSkip:
+unsave $255;
+
+@<Check the register-stack headroom after an exec@>
+@<Resume a wide caller with its result@>
+@<Resume a flat caller with its result@>
+@<Shared tails the arms jump to@>
+
+@ The exit half of the global-register check recomputes the checksum over the
+frame about to be unsaved, and halts if it differs from the entry value. A
+return from exec is skipped, because by then |UserSavedRs| points at the new
+program's frame, which the entry checksum never covered. The new program's own
+first system call pairs the two again. |$255| holds the frame pointer that
+|UNSAVE| reads after the check, so every cell of the check is reached through
+|$state_addr|.
+
+@<Checksum the global registers on exit@>=
+@debug(greg-guard)
+$state_addr = &ExecReturnPending;
+$trap_word = [$state_addr].o;
+goto GregExitSkip if $trap_word is nonzero;
+$state_addr = &DebugGregEntryRg;
+$trap_tmp = [$state_addr].o;
+$state_addr = $255;
+$sum = 270;
+$trap_tmp = $sum - $trap_tmp;
+$sum = 0;
+GregExitLoop:
+$greg = [$state_addr].o;
+$sum = $sum ^ $greg;
+$sum = $sum + $greg;
+$state_addr = $state_addr - 8;
+$trap_tmp = $trap_tmp - 1;
+goto GregExitLoop if $trap_tmp is nonzero;
+$state_addr = &DebugGregEntryChecksum;
+$trap_word = [$state_addr].o;
+$trap_tmp = $sum cmp $trap_word;
+goto GregExitSkip if $trap_tmp is zero;
+$state_addr = &DebugGregGuardEntry;
+[$state_addr].o = $trap_word;
+$state_addr = &DebugGregGuardExit;
+[$state_addr].o = $sum;
+$state_addr = &DebugGregGuardCode;
+$trap_word = DEBUG_GREG_GUARD_MISMATCH;
+[$state_addr].o = $trap_word;
+goto KernelHaltLoop;
+@end
+
+@ Exec sets |ExecReturnPending|, so that the exit below knows the frame it
+unsaves belongs to a new program.
+
+@<Kernel data@>=
+loc ExecReturnPendingAddr;
+octa ExecReturnPending 0;
+
+@ A freshly exec'd program must start with a shallow register ring. If it
+inherited a deep one, with rL close to rG, its global registers would be one
+|PUSHJ| away from being taken for zeroed locals, and its first procedure call
+would read a frame base of zero. So after the |UNSAVE| of an exec-return we
+check the headroom between rL and rG and halt at once if it is too small,
+rather than let the program fail later somewhere else. The check uses no call,
+since this is the window between |UNSAVE| and |RESUME|. The pending flag is
+tested through |$255| first, so that an ordinary return keeps the caller's
+restored locals. An exec return may then use |$2| to |$4|, since the new
+program has not run an instruction yet.
+
+@<Check the register-stack headroom after an exec@>=
+$255 = &ExecReturnPending;
+$255 = [$255].o;
+goto ResumeNoGuard if $255 is zero;
+$state_addr = &ExecReturnPending;
+$trap_tmp = 0;
+[$state_addr].o = $trap_tmp;
+$trap_word = $rL;
+$trap_tmp = $rG;
+$trap_tmp = $trap_tmp - $trap_word;
+$trap_tmp = $trap_tmp cmp EXEC_RS_MIN_HEADROOM;
+goto ResumeNoGuard if $trap_tmp is nonneg;
+$state_addr = &HaltDetailA;
+[$state_addr].o = $trap_word;
+$state_addr = &HaltDetailB;
+$trap_word = $rG;
+[$state_addr].o = $trap_word;
+$state_addr = &HaltReason;
+$trap_word = HALT_EXEC_RS_DEEP;
+[$state_addr].o = $trap_word;
+goto KernelHaltLoop;
+ResumeNoGuard:
+
+@ After the |UNSAVE| every general register except |$255| is the caller's, so
+the wide tail works through |$255| to re-arm rI, install the staged rXX, and
+load the mask for |RESUME|, which then restores |$255| from |rBB|.
+
+@<Resume a wide caller with its result@>=
+$255 = QUANTUM;
+$rI = $255;
+$255 = &SyscallReturnRxx;
+$255 = [$255].o;
+$rXX = $255;
+$255 = &SyscallReturnMask;
+$255 = [$255].o;
+resume 1;
+
+@ A flat caller has no window of its own to protect, and the tail may use the
+scratch registers.
+
+@<Resume a flat caller with its result@>=
+ResumeFlat:
+$state_addr = &SyscallReturnRxx;
+$trap_word = [$state_addr].o;
+$rXX = $trap_word;
+$state_addr = &SyscallReturnMask;
+$trap_word = [$state_addr].o;
+$255 = $trap_word;
+$trap_tmp = QUANTUM;
+$rI = $trap_tmp;
+resume 1;
+
+@ The arms reach a few common tails by |goto|. A call refused for memory the
+caller may not use fails with |ERR_FAULT|, and a simulator call with $-1$, the
+simulator's own failure value. A call refused for no more specific reason
+fails with |ERR_PERM|. A process that a signal's default action ends leaves by
+the exit of |SYS_EXIT|, with the status |ProcessReturnScalar| answered.
+
+@<Shared tails the arms jump to@>=
+syscallFault:
+$result = -ERR_FAULT;
+goto syscallReturn;
+
+syscallRefuse:
+$result = -ERR_PERM;
+goto syscallReturn;
+
+simRefuse:
+$result = -1;
+goto syscallReturn;
+
+syscallSignalExit:
+$exit_status = $result;
+$state_addr = &CurrentPid;
+$exit_pid = [$state_addr].o;
+goto syscallExitCommon;
+
+@ The arms, family by family, in the rest of this chapter.
+
+@<System-call arms@>=
+@<Process system calls@>
+@<Scheduling and time system calls@>
+@<Memory system calls@>
+@<Descriptor system calls@>
+@<Path system calls@>
+@<Signal and job-control system calls@>
+@<Identity and confinement system calls@>
+@<Socket system calls@>
+@<Console-byte and flat-name system calls@>
+
+@* System calls: processes.
+
+A process ends with |exit|, is created by |fork|, replaces its program with
+|exec|, and collects its children with |wait| and |waitpid|. These are the
+calls with the most to do, because each one changes which processes exist.
+
+@<Constants@>=
+const SYS_HALT = 0;         # stop the machine from a single-context program
+const SYS_EXIT = 16;        # terminate the caller with a status
+const SYS_GETPID = 17;      # return the caller's pid
+const SYS_WAIT = 18;        # wait for any child (see SYS_WAITPID)
+const SYS_FORK = 20;        # clone the caller into a new process
+const SYS_EXECPATH = 28;    # replace the caller's image, by path, with argv
+const SYS_WAITPID = 37;     # wait for a given child, optionally without blocking
+const SYS_WAITSTOPPED = 59; # did the last wait return a stopped child?
+
+@ @<Process system calls@>=
+@<Halt the machine, or exit the calling process@>
+@<Fork the calling process@>
+@<Replace the calling process's program@>
+@<Wait for a child@>
+@<Report whether the last wait returned a stopped child@>
+@<Report the caller's pid@>
+
+@ Exit takes the status in |rBB|. Every other way a process dies shares its
+teardown: a fault, a broken pledge, an unserved trap, a signal's default
+action and a simulator halt all jump to |syscallExitCommon|, with the pid in
+|$exit_pid| and the status in |$exit_status|, which are |$5| and |$7|.
+|SYS_HALT| really does stop the machine, so only pid 0 or the boot
+context's $-1$, which have the machine to themselves, may call it. Every
+other caller fails with |ERR_PERM|.
+
+@<Halt the machine, or exit the calling process@>=
+begin:
+  register $caller = $5;
+  register $child_pcb = $6;
+  syscallHalt:
+  $state_addr = &CurrentPid;
+  $caller = [$state_addr].o;
+  goto syscallRefuse if $caller is pos;
+
+  syscallHaltKernel:
+  @<Smoke hook: count a halt through the system-call interface@>
+  goto KernelHaltLoop;
+
+  syscallExit:
+  $exit_status = $rBB;
+
+  $state_addr = &CurrentPid;
+  $exit_pid = [$state_addr].o;
+
+  syscallExitCommon:
+  @<Release the dying process and make it a zombie@>
+  @<Find a parent blocked waiting for this child@>
+  @<Refuse the handoff unless the waiter asked for this child@>
+  syscallExitWake:
+  @<Give the waiting parent the child pid and free the child@>
+  syscallExitNoWaker:
+  call ProcessSwitchToNextReady();
+  goto KernelHaltLoop;
+
+  syscallExitOrphan:
+  goto syscallExitNoWaker if $exit_pid is zero;
+  $state_addr = $child_pcb + PCB_STATE_OFF;
+  [$state_addr].o = PS_FREE;
+  goto syscallExitNoWaker;
+end
+
+@ |ProcessReleaseVm| gives back all the process holds, its memory and its
+descriptors. Then the status is recorded and the process becomes a zombie.
+Last, |ProcessDetachChildren| clears the parent link of each of its children,
+so that none takes the slot's next tenant for its parent, and frees the
+children that are zombies already.
+
+@<Release the dying process and make it a zombie@>=
+register $state = $8;
+call ProcessReleaseVm($exit_pid);
+
+@<Smoke hook: record the exiting process and its status@>
+
+$child_pcb = call ProcessPcbAddr($exit_pid);
+$state_addr = $child_pcb + PCB_EXIT_STATUS_OFF;
+[$state_addr].o = $exit_status;
+$state_addr = $child_pcb + PCB_STATE_OFF;
+$state = PS_ZOMBIE;
+[$state_addr].o = $state;
+
+call ProcessDetachChildren($exit_pid);
+
+@<Smoke hook: count an exit through the system-call interface@>
+
+@ A zombie is a process that has exited and waits for its parent to reap it.
+Its exit status stays in its PCB until then.
+
+@<Constants@>=
+const PS_ZOMBIE = 4;    # exited, awaiting a parent's reap
+const PCB_EXIT_STATUS_OFF = 120;     # exit code, valid once PS_ZOMBIE
+
+@ If the parent is blocked in a wait, it can take the zombie at once. A
+process whose parent field is negative has no parent to reap it, and its slot
+is freed at once, unless it is pid~0.
+
+@<Find a parent blocked waiting for this child@>=
+register $parent = $4;
+register $parent_pcb = $3;
+register $waiting = $8;
+$state_addr = $child_pcb + PCB_PARENT_OFF;
+$parent = [$state_addr].o;
+goto syscallExitOrphan if $parent is neg;
+$trap_word = $parent cmp MAX_PROCS;
+goto syscallExitNoWaker if $trap_word is nonneg;
+
+$parent_pcb = call ProcessPcbAddr($parent);
+$waiting = [$parent_pcb + PCB_WAITING_OFF].o;
+goto syscallExitNoWaker if $waiting is zero;
+
+@ A parent that named a particular child must be woken by that child alone, so
+we hand over only when its target is any child, |PCB_WAIT_ANY|, or this one.
+Otherwise the zombie stays for a later reap and the parent stays blocked.
+
+@<Refuse the handoff unless the waiter asked for this child@>=
+register $wanted = $7;
+register $test = $8;
+$wanted = [$parent_pcb + PCB_WAIT_TARGET_OFF].o;
+$test = $wanted cmp PCB_WAIT_ANY;
+goto syscallExitWake if $test is zero;
+$test = $wanted cmp $exit_pid;
+goto syscallExitNoWaker if $test is nonzero;
+
+@ To hand over, we put the child's pid into the parent's saved return value,
+clear the parent's waiting flag, and free the child. Then the parent is made
+ready, and the CPU goes to whoever is next.
+
+@<Give the waiting parent the child pid and free the child@>=
+$state_addr = $parent_pcb + PCB_SAVED_BB_OFF;
+[$state_addr].o = $exit_pid;
+$state_addr = $parent_pcb + PCB_WAITING_OFF;
+[$state_addr].o = 0;
+$state_addr = $parent_pcb + PCB_SAVED_XX_OFF;
+$trap_word = SYSCALL_RETURN_XX;
+[$state_addr].o = $trap_word;
+
+@<Free the zombie whose control block is at |$child_pcb|@>
+
+@<Smoke hook: clear the recorded pid after waking the parent@>
+
+call ProcessWakePid($parent);
+
+@ A zombie is freed by marking its control block free and clearing its
+parent link, so the slot keeps nothing of the dead process. The exit frees a
+child its waiting parent takes at once, and a wait frees the zombie it reaps.
+
+@<Free the zombie whose control block is at |$child_pcb|@>=
+$state_addr = $child_pcb + PCB_STATE_OFF;
+$trap_word = PS_FREE;
+[$state_addr].o = $trap_word;
+$state_addr = $child_pcb + PCB_PARENT_OFF;
+$trap_word = PCB_NO_PARENT;
+[$state_addr].o = $trap_word;
+
+@ |ProcessFork| does the whole job and, on success, does not come back: it
+clones the PCB, the page table and the descriptor table, then dispatches into
+the scheduler, which picks parent or child. So the arm is only the failure
+path, reached when no slot is free or too few frames are left to copy the
+page table, and it answers |ERR_AGAIN| to the parent.
+
+@<Fork the calling process@>=
+syscallFork:
+call ProcessFork();
+$result = -ERR_AGAIN;
+@<Smoke hook: record the failed fork return@>
+goto syscallReturn;
+
+@ |SYS_EXECPATH| takes the frame |{path, len, argvPtr, argc}|, loads an
+|NNIXMO01| image, in the format {\it Exec loader\/} defines, and starts the
+new program with its own registers and arguments. For a path the open
+refuses it fails with the open's code, such as |ERR_NOENT|, and for a file
+without execute permission with |ERR_ACCES|. It fails with |ERR_NOMEM| when
+no frame is free for the argument page or the loader's staging table, and
+with |ERR_NOEXEC| for anything else the loader cannot run, from a malformed
+file to a page it cannot back. Bad arguments fail with |ERR_INVAL| or
+|ERR_FAULT| from |ExecPrepareArgPage|. On success the call also closes the
+descriptors marked close-on-exec.
+
+@<Replace the calling process's program@>=
+begin:
+  syscallExecPath:
+  @<Build the new program's argument page first@>
+  @<Load the new image, or fail@>
+  @<Point the user register stack at the new program's frame@>
+  @<Stage the new program's entry point@>
+  @<Map the argument page into the new image@>
+  @<Arm the register-stack check for the exec return@>
+end
+
+@ The argument page has to be built now, from the caller's argv, while the
+caller's page table is still active, because loading the new image releases
+that table. The
+frame is allocated but not mapped, so it survives the release. If arguments
+were given but the page cannot be built, because they are malformed or no
+frame is free, the exec fails with |ExecPrepareArgPage|'s code while the
+caller's image is still intact.
+
+@<Build the new program's argument page first@>=
+register $path = $8;
+register $path_len = $4;
+register $argv = $6;
+register $argc = $7;
+register $arg_page = $5;
+$state_addr = $rBB;
+$path = [$state_addr].o;
+$path_len = [$state_addr + 8].o;
+$argv = [$state_addr + 16].o;
+$argc = [$state_addr + 24].o;
+
+$state_addr = &ExecArgPagePhys;
+[$state_addr].o = 0;
+goto syscallExecPathNoArgv if $argv is zero;
+goto syscallExecPathNoArgv if $argc is zero;
+$arg_page = call ExecPrepareArgPage($argv, $argc);
+$result = $arg_page;
+goto syscallReturn if $result is neg;
+$state_addr = &ExecArgPagePhys;
+[$state_addr].o = $arg_page;
+syscallExecPathNoArgv:
+
+@ |ExecArgPagePhys| holds the page's physical address from here until the page
+is mapped into the new image or given back, and 0 when there are no
+arguments.
+
+@<Kernel data@>=
+loc ExecArgPagePhysAddr;
+octa ExecArgPagePhys 0;
+
+@ A failed load leaves the caller's image as it was, and the call returns
+the loader's code to it. The argument page built for the new program goes
+back to the pool.
+
+@<Load the new image, or fail@>=
+register $entry = $1;
+$entry = call ExecStageNnixmoByPath($path, $path_len);
+goto syscallExecPathLoaded if $entry is pos;
+
+$state_addr = &ExecArgPagePhys;
+$arg_page = [$state_addr].o;
+goto syscallReturn if $arg_page is zero;
+call FrameFree($arg_page);
+goto syscallReturn;
+
+syscallExecPathLoaded:
+call FsCloseCloexecFds();
+
+@ |ExecStageNnixmoByPath| has written the new program's global registers into
+exec's register frame. We copy that frame into the process's own
+register-stack page, through its kernel-window alias in
+|ExecUserRsKernelAddr|, with |MemCopyOctas|, and point |UserSavedRs| at it.
+The ordinary exit's |UNSAVE| then installs the new program's registers.
+
+@<Point the user register stack at the new program's frame@>=
+register $frame = $5;
+register $rs_page = $6;
+$frame = ExecFrameAddr;
+$state_addr = &ExecUserRsKernelAddr;
+$rs_page = [$state_addr].o;
+call MemCopyOctas($rs_page, $frame, RS_BOOTSTRAP_FRAME_SIZE_WIDE);
+$frame = UserStartRsVaddr;
+$state_addr = &UserSavedRs;
+[$state_addr].o = $frame;
+
+@ The new program starts at its entry point, which goes into rWW; the exit's
+|UNSAVE| leaves rWW alone. The exit is told to resume there rather than
+deliver a value.
+
+@<Stage the new program's entry point@>=
+register $word = $5;
+$rWW = $entry;
+
+$state_addr = &SyscallReturnRxx;
+$word = RETURN_DISPATCH_XX;
+[$state_addr].o = $word;
+$state_addr = &UserResumeMask;
+$word = [$state_addr].o;
+$state_addr = &SyscallReturnMask;
+[$state_addr].o = $word;
+
+@ If there is an argument page, |VmMapPage| maps it with |PTE_VALID| at
+|USER_ARGV_BASE| in the new image. Exit and the next exec release every page
+of segment~0, so they reclaim it too. Then its stale translation is flushed
+under the process's ASN.
+
+@<Map the argument page into the new image@>=
+register $pid = $7;
+register $vaddr = $8;
+register $asn = $9;
+$state_addr = &ExecArgPagePhys;
+$arg_page = [$state_addr].o;
+goto syscallExecPathNoArgPage if $arg_page is zero;
+$state_addr = &CurrentPid;
+$pid = [$state_addr].o;
+$vaddr = USER_ARGV_BASE;
+call VmMapPage($vaddr, $arg_page, PTE_VALID);
+$vaddr = USER_ARGV_BASE;
+$asn = call ProcessPageAsn($pid);
+call VmLdvtsFlush($vaddr, $asn);
+
+@ Finally |ExecReturnPending| asks the exit to check the new program's
+register-stack headroom, and the call leaves through the ordinary exit.
+
+@<Arm the register-stack check for the exec return@>=
+syscallExecPathNoArgPage:
+
+$state_addr = &ExecReturnPending;
+$trap_tmp = 1;
+[$state_addr].o = $trap_tmp;
+
+goto TrapResume;
+
+@ |waitpid| takes the frame |{pid, options}|, with $-1$ (|PCB_WAIT_ANY|) for
+any child. It reaps a zombie child that matches the pid, frees its slot and
+returns its pid. The exit status stays inside the kernel. With no zombie but
+live matching children, the caller blocks, and the exit path above hands it
+the first matching child to go. With no matching child at all, it fails with
+|ERR_CHILD| at once. |wait| is |waitpid| for any child with no options, and
+its arm joins |waitpid|'s with those two arguments in place of the frame.
+
+The options change the waiting in two ways. |WNOHANG| makes it a poll: 0
+means no matching child has exited yet, as distinct from |ERR_CHILD|, no such
+child at all. |WUNTRACED| also reports a child that has stopped, without
+reaping it, so that a later |SIG_CONT| can resume it. The caller's
+|PCB_WAIT_STOPPED_OFF| records which kind of return it was. A child that
+stops while its parent is blocked here is reported later, by
+|ProcessCheckWuntracedWake|. The wait target and the |WUNTRACED| bit go into
+the PCB, where the exit path and |ProcessCheckWuntracedWake| look when they
+decide whether to wake this waiter.
+
+@<Wait for a child@>=
+begin:
+  register $wanted = $8;
+  register $options = $9;
+  register $caller = $5;
+  syscallWait:
+  $wanted = PCB_WAIT_ANY;
+  $options = 0;
+  goto syscallWaitFor;
+
+  syscallWaitpid:
+  $state_addr = $rBB;
+  $wanted = [$state_addr].o;
+  $options = [$state_addr + 8].o;
+
+  syscallWaitFor:
+  $state_addr = &CurrentPid;
+  $caller = [$state_addr].o;
+  $state_addr = call ProcessPcbAddr($caller);
+  $state_addr = $state_addr + PCB_WAIT_STOPPED_OFF;
+  $trap_word = 0;
+  [$state_addr].o = $trap_word;
+  @<Find a matching child that has exited or stopped@>
+  @<Report the absence of a matching event or wait for it@>
+end
+
+@ A waiting process records in its PCB the child it waits for, or
+|PCB_WAIT_ANY|, for the exit path to consult. The wait field holds two bits.
+The first says the process is blocked in a wait at all, the only question the
+exit path asks. The second
+says the caller asked for |WUNTRACED|, and so should be woken by a matching
+child's stop as well as by its exit. It is the option's own bit, so the call
+stores the option as it finds it. The shell's |fg| waits with |WUNTRACED|, so
+that a foreground job's |^Z| returns control to the shell. Without
+|WUNTRACED| a stopped child is invisible to |waitpid|, neither reaped nor
+woken. A last field says what the process's last wait reported: 1 for a stop,
+0 otherwise. The two options have their Linux values.
+
+@<Constants@>=
+const PCB_WAITING_OFF = 136;         # nonzero while blocked in wait/waitpid
+const PCB_WAIT_STOPPED_OFF = 352;
+const PCB_WAIT_TARGET_OFF = 192;
+const PCB_WAIT_ANY = #FFFFFFFFFFFFFFFF;
+const PCB_WAITING_BIT = 1;
+const PCB_WAITING_WUNTRACED_BIT = 2;
+const WNOHANG = 1;
+const WUNTRACED = 2;
+
+@ |ERR_CHILD| says there is no child to wait for.
+
+@<Constants@>=
+const ERR_CHILD = 16;       # no child to wait for
+
+@ The scan counts the matching children as it goes. The first zombie ends
+it. A stopped child ends it too when |WUNTRACED| asks for one; that child
+stays allocated, and the caller records that the return is a stop rather than
+a reap. A complete scan tells us whether the caller has any matching children
+left.
+
+The scan skips free slots before it looks at a parent field. Control blocks
+are initialised lazily, so a never-used slot reads parent 0 from the image and
+would otherwise count as a child of pid 0.
+
+@<Find a matching child that has exited or stopped@>=
+register $child = $4;
+register $child_pcb = $6;
+register $matches = $7;
+$child = 0;
+$child_pcb = PcbTableAddr;
+$matches = 0;
+
+syscallWaitpidScan:
+$trap_word = $child cmp MAX_PROCS;
+goto syscallWaitpidNoZombie if $trap_word is zero;
+
+$state_addr = $child_pcb + PCB_STATE_OFF;
+$trap_word = [$state_addr].o;
+$trap_word = $trap_word cmp PS_FREE;
+goto syscallWaitpidAdvance if $trap_word is zero;
+
+$state_addr = $child_pcb + PCB_PARENT_OFF;
+$trap_word = [$state_addr].o;
+$trap_word = $trap_word cmp $caller;
+goto syscallWaitpidAdvance if $trap_word is nonzero;
+
+$trap_word = $wanted cmp PCB_WAIT_ANY;
+goto syscallWaitpidPidOk if $trap_word is zero;
+$trap_word = $child cmp $wanted;
+goto syscallWaitpidAdvance if $trap_word is nonzero;
+
+syscallWaitpidPidOk:
+$matches = $matches + 1;
+$state_addr = $child_pcb + PCB_STATE_OFF;
+$trap_word = [$state_addr].o;
+$trap_word = $trap_word cmp PS_ZOMBIE;
+goto syscallWaitpidReap if $trap_word is zero;
+
+$trap_word = $options & WUNTRACED;
+goto syscallWaitpidAdvance if $trap_word is zero;
+$state_addr = $child_pcb + PCB_STATE_OFF;
+$trap_word = [$state_addr].o;
+$trap_word = $trap_word cmp PS_STOPPED;
+goto syscallWaitpidStopped if $trap_word is zero;
+
+syscallWaitpidAdvance:
+$child = $child + 1;
+$child_pcb = $child_pcb + PCB_SIZE;
+goto syscallWaitpidScan;
+
+syscallWaitpidReap:
+@<Smoke hook: record the zombie reaped by wait@>
+@<Free the zombie whose control block is at |$child_pcb|@>
+$result = $child;
+goto syscallReturn;
+
+syscallWaitpidStopped:
+$state_addr = call ProcessPcbAddr($caller);
+$state_addr = $state_addr + PCB_WAIT_STOPPED_OFF;
+$trap_word = 1;
+[$state_addr].o = $trap_word;
+
+$result = $child;
+goto syscallReturn;
+
+syscallWaitpidNoZombie:
+
+@ If no child matches the pid, we answer |ERR_CHILD|. A poll with a match
+returns zero, while a blocking call records its target and flags and parks.
+While it is parked, the exit path can put the child pid into its saved frame.
+
+@<Report the absence of a matching event or wait for it@>=
+register $pcb = $6;
+goto syscallWaitpidNoChildren if $matches is zero;
+$trap_word = $options & WNOHANG;
+goto syscallWaitpidPoll if $trap_word is nonzero;
+
+$pcb = call ProcessPcbAddr($caller);
+$state_addr = $pcb + PCB_WAIT_TARGET_OFF;
+[$state_addr].o = $wanted;
+
+$state_addr = $pcb + PCB_WAITING_OFF;
+$trap_word = $options & WUNTRACED;
+$trap_word = $trap_word | PCB_WAITING_BIT;
+[$state_addr].o = $trap_word;
+
+call ProcessParkCaller(PS_BLOCKED, 0);
+
+syscallWaitpidPoll:
+$result = 0;
+goto syscallReturn;
+
+syscallWaitpidNoChildren:
+$result = -ERR_CHILD;
+goto syscallReturn;
+
+@ A |WUNTRACED| wait returns a pid either way, so whether it reaped an exit or
+reported a stop is a separate question, and its frame has only two octas. The
+answer is a call of its own.
+
+@<Report whether the last wait returned a stopped child@>=
+syscallWaitstopped:
+$state_addr = &CurrentPid;
+$result = [$state_addr].o;
+$state_addr = call ProcessPcbAddr($result);
+$state_addr = $state_addr + PCB_WAIT_STOPPED_OFF;
+$result = [$state_addr].o;
+
+goto syscallReturn;
+
+@ @<Report the caller's pid@>=
+syscallGetpid:
+$state_addr = &CurrentPid;
+$result = [$state_addr].o;
+
+goto syscallReturn;
+
+@* System calls: scheduling and time.
+
+Programs need to tell the time, to wait for a while, and to share the CPU
+fairly. The kernel's only clock is |TickCount|, which counts timer interrupts,
+one every |QUANTUM| cycles. Sleep deadlines, alarms and any timing a program
+does for itself are counted in ticks.
+
+A process gives up the CPU by blocking, by yielding, or at a timer tick, once
+it has used up its slice and another process waits with an earlier deadline
+(see {\it The timer tick\/}). A program that serves several
+descriptors, like the window manager's event loop, should wait in |poll| when
+none of them has anything. Preemption keeps the processes it serves from
+starving if it spins instead, but they then get the CPU only a slice at a
+time, while the spinner spends its own slices on nothing.
+
+@<Constants@>=
+const SYS_UPTIME = 35;      # the tick count
+const SYS_SLEEP = 36;       # block for a number of ticks
+const SYS_SCHED_YIELD = 68; # go back to the run queue
+const SYS_FUTEX = 69;       # wait on, or wake, a word in memory
+const FUTEX_WAIT = 0;
+const FUTEX_WAKE = 1;
+const SYS_NICE = 70;        # adjust a process's niceness
+const SCHED_NICE_MIN = -20;
+const SCHED_NICE_MAX = 19;
+
+@ @<Scheduling and time system calls@>=
+@<Report the tick count@>
+@<Sleep for a number of ticks@>
+@<Yield the CPU@>
+@<Adjust a process's niceness@>
+@<Wait on, or wake, a futex@>
+
+@ @<Report the tick count@>=
+syscallUptime:
+$state_addr = &TickCount;
+$result = [$state_addr].o;
+
+@<Smoke hook: record syscall uptime@>
+
+goto syscallReturn;
+
+@ Sleep is the one block that waits on a deadline rather than an event. The
+caller writes a wake tick into its PCB, and that makes it a sleeper. It also
+counts itself in |SleeperCount|, without which the timer's wake scan would not
+run at all. The count goes down again when the sleeper is woken. A
+non-positive request returns 0 at once. The 0 a sleeper receives on waking is
+staged in its saved frame by the park, because the waker only changes its
+state.
+
+@<Sleep for a number of ticks@>=
+begin:
+  register $ticks = $8;
+  register $wake_tick = $7;
+  register $pid = $5;
+  register $pcb = $6;
+  syscallSleep:
+  $ticks = $rBB;
+  goto syscallSleepReturnZero if $ticks is nonpos;
+
+  $state_addr = &TickCount;
+  $wake_tick = [$state_addr].o;
+  $wake_tick = $wake_tick + $ticks;
+
+  $state_addr = &CurrentPid;
+  $pid = [$state_addr].o;
+  $pcb = call ProcessPcbAddr($pid);
+  $state_addr = $pcb + PCB_WAKE_TICK_OFF;
+  [$state_addr].o = $wake_tick;
+
+  $state_addr = &SleeperCount;
+  $trap_word = [$state_addr].o;
+  $trap_word = $trap_word + 1;
+  [$state_addr].o = $trap_word;
+
+  call ProcessParkCaller(PS_BLOCKED, 0);
+
+  syscallSleepReturnZero:
+  $result = 0;
+  goto syscallReturn;
+end
+
+@ A yield is a sleep without the deadline. The caller is marked ready rather
+than blocked and rejoins the run queue, where the deadline heap places it by
+its virtual deadline. The CPU goes to the most eligible process, which may be
+the caller again.
+
+@<Yield the CPU@>=
+syscallSchedYield:
+call ProcessParkCaller(PS_READY, 0);
+
+@ |nice| takes the frame |{pid, incr}|. The increment is relative, as in
+POSIX. The pid must be the caller's own (0 also means the caller) or one of
+its children. That rule is narrower than |setpgid|'s, since niceness
+allocates CPU. The increment is first clamped to $\pm39$, the width of the
+range, so that adding it to the old niceness cannot wrap; an increment of
+$2^{63}-1$ would otherwise turn a niceness of 1 negative. The sum is clamped
+to $-20\ldots19$, and permission is judged on the outcome: only root may make
+a niceness lower. The result is stored, converted to the scheduler's weight
+with |SchedWeightForNice|, and returned. A pid that |ProcessLookupPid|
+refuses fails with |ERR_SRCH|. A pid that is neither the caller nor its
+child, or a lower niceness asked by anyone but root, fails with |ERR_PERM|.
+
+@<Adjust a process's niceness@>=
+begin:
+  register $target = $6;
+  register $incr = $7;
+  register $nice = $7;
+  register $caller = $10;
+  register $pcb = $8;
+  register $old = $9;
+  register $parent = $11;
+  register $bound = $11;
+  register $caller_pcb = $11;
+  register $uid = $11;
+  syscallNice:
+  $state_addr = $rBB;
+  $target = [$state_addr].o;
+  $incr = [$state_addr + 8].o;
+
+  $state_addr = &CurrentPid;
+  $caller = [$state_addr].o;
+  $target = $caller if $target is zero;
+  $result = -ERR_SRCH;
+  $pcb = call ProcessLookupPid($target);
+  goto syscallNiceReturn if $pcb is zero;
+
+  $result = -ERR_PERM;
+  $trap_word = $target cmp $caller;
+  goto syscallNicePermOk if $trap_word is zero;
+  $state_addr = $pcb + PCB_PARENT_OFF;
+  $parent = [$state_addr].o;
+  $trap_word = $parent cmp $caller;
+  goto syscallNiceReturn if $trap_word is nonzero;
+  syscallNicePermOk:
+
+  $state_addr = $pcb + PCB_NICE_OFF;
+  $old = [$state_addr].o;
+  $bound = SCHED_NICE_MAX - SCHED_NICE_MIN;
+  $trap_word = $incr cmp $bound;
+  goto syscallNiceIncrHiOk if $trap_word is nonpos;
+  $incr = $bound;
+  syscallNiceIncrHiOk:
+  $bound = SCHED_NICE_MIN - SCHED_NICE_MAX;
+  $trap_word = $incr cmp $bound;
+  goto syscallNiceIncrLoOk if $trap_word is nonneg;
+  $incr = $bound;
+  syscallNiceIncrLoOk:
+
+  $nice = $old + $incr;
+  $trap_word = $nice cmp SCHED_NICE_MIN;
+  goto syscallNiceMinOk if $trap_word is nonneg;
+  $nice = SCHED_NICE_MIN;
+  syscallNiceMinOk:
+  $trap_word = $nice cmp SCHED_NICE_MAX;
+  goto syscallNiceMaxOk if $trap_word is nonpos;
+  $nice = SCHED_NICE_MAX;
+  syscallNiceMaxOk:
+
+  $trap_word = $nice cmp $old;
+  goto syscallNiceRaiseOk if $trap_word is nonneg;
+  $caller_pcb = call ProcessPcbAddr($caller);
+  $state_addr = $caller_pcb + PCB_UID_OFF;
+  $uid = [$state_addr].o;
+  $trap_word = $uid cmp ROOT_UID;
+  goto syscallNiceReturn if $trap_word is nonzero;
+  syscallNiceRaiseOk:
+
+  $state_addr = $pcb + PCB_NICE_OFF;
+  [$state_addr].o = $nice;
+  $result = call SchedWeightForNice($nice);
+  $state_addr = $pcb + PCB_SCHED_WEIGHT_OFF;
+  [$state_addr].o = $result;
+  $result = $nice;
+
+  syscallNiceReturn:
+  goto syscallReturn;
+end
+
+@ A futex is the slow path of a user-space lock. The frame is |{addr, op,
+val}|. A wait blocks only if the word still holds |val|, which means the
+caller's own compare-and-swap lost the race. A wake readies up to |val|
+waiters on the same word. With one CPU, nothing can run between the load and
+the decision to block, so the compare is atomic.
+
+A futex is identified by the word's {\it physical\/} address, since two
+processes sharing a page may in general see it at different virtual
+addresses. A wait records that address in the caller's PCB, where
+|ProcessFutexWake| matches it, and parks the caller. A word its caller could
+not read, whether unmapped or on a page without read permission, makes a wait
+return at once and a wake do nothing, so that a wait cannot disclose the
+contents of an inaccessible word.
+
+@<Wait on, or wake, a futex@>=
+begin:
+  register $uaddr = $9;
+  register $op = $10;
+  register $val = $11;
+  register $pte = $12;
+  register $phys = $13;
+  register $kaddr = $14;
+  register $word = $15;
+  register $pid = $5;
+  register $pcb = $6;
+  syscallFutex:
+  $state_addr = $rBB;
+  $uaddr = [$state_addr].o;
+  $op = [$state_addr + 8].o;
+  $val = [$state_addr + 16].o;
+
+  $pte = call VmLookupPte($uaddr);
+  $trap_word = $pte & PTE_R_BIT;
+  goto futexReturnZero if $trap_word is zero;
+  $trap_word = PAGE_SIZE - 1;
+  $phys = $pte andn $trap_word;     # the futex word's page
+  $phys = $phys <<u 16;             # drop the PTE_COW mark
+  $phys = $phys >>u 16;
+  $trap_word = $uaddr & $trap_word; # in-page byte offset
+  $phys = $phys + $trap_word;
+
+  $trap_word = $op cmp FUTEX_WAKE;
+  goto futexWake if $trap_word is zero;
+
+  $kaddr = call FrameKernelAddr($phys);
+  $word = [$kaddr].o;
+  $trap_word = $word cmp $val;
+  goto futexReturnZero if $trap_word is nonzero;
+
+  $state_addr = &CurrentPid;
+  $pid = [$state_addr].o;
+  $pcb = call ProcessPcbAddr($pid);
+  $state_addr = $pcb + PCB_FUTEX_PHYS_OFF;
+  [$state_addr].o = $phys;
+  call ProcessParkCaller(PS_BLOCKED, 0);
+
+  futexWake:
+  $result = call ProcessFutexWake($phys, $val);
+
+  goto syscallReturn;
+
+  futexReturnZero:
+  $result = 0;
+  goto syscallReturn;
+end
+
+@* System calls: memory.
+
+A program that needs more memory than its image gave it can ask for it in two
+ways: |sbrk| moves the heap's break, and |mmap| reserves a separate anonymous
+region. |mprotect| changes the protection of pages already mapped.
+
+@<Constants@>=
+const SYS_SBRK = 34;        # move the heap break
+const SYS_MMAP = 47;        # reserve an anonymous zero-filled region
+const SYS_MUNMAP = 48;      # release one
+const SYS_MPROTECT = 62;    # change the protection of mapped pages
+
+@ @<Memory system calls@>=
+@<Move the heap break@>
+@<Reserve and release an anonymous region@>
+@<Change the protection of mapped pages@>
+
+@ |sbrk| takes a signed increment and, as in POSIX, returns the {\it
+previous\/} break, so an increment of 0 is a query. The new break must stay
+between |USER_HEAP_BASE| and |USER_HEAP_MAX|. Both are small positive numbers,
+so one signed comparison each catches an underflow and an overflow, and either
+fails with |ERR_NOMEM|. A shrink leaves the pages mapped. Nothing is mapped on
+growth either: the heap is a registered zero-fill range, so a page appears on
+first touch.
+
+@<Move the heap break@>=
+begin:
+  register $incr = $6;
+  register $brk_slot = $5;
+  register $old_brk = $7;
+  register $new_brk = $8;
+  syscallSbrk:
+  $incr = $rBB;
+
+  $state_addr = &CurrentPid;
+  $brk_slot = [$state_addr].o;
+  $brk_slot = call ProcessPcbAddr($brk_slot);
+  $brk_slot = $brk_slot + PCB_BRK_OFF;
+
+  $old_brk = [$brk_slot].o;
+  $new_brk = $old_brk + $incr;
+
+  $trap_word = USER_HEAP_BASE;
+  $trap_tmp = $new_brk cmp $trap_word;
+  goto syscallSbrkFail if $trap_tmp is neg;
+  $trap_word = USER_HEAP_MAX;
+  $trap_tmp = $new_brk cmp $trap_word;
+  goto syscallSbrkFail if $trap_tmp is pos;
+
+  [$brk_slot].o = $new_brk;
+  $result = $old_brk;
+  goto syscallSbrkReturn;
+
+  syscallSbrkFail:
+  $result = -ERR_NOMEM;
+  @<Smoke hook: record syscall sbrk err@>
+
+  syscallSbrkReturn:
+  @<Smoke hook: record syscall sbrk ret@>
+
+  goto syscallReturn;
+end
+
+@ |mmap| takes the frame |{len, flags}|, where the flags choose |MAP_PRIVATE|
+or |MAP_SHARED|, and returns the region's base. Unlike the heap, the region
+gets its frames at once. A region the page tables cannot cover fails with
+|ERR_INVAL|, and a pool too empty for it with |ERR_NOMEM|. |munmap| takes
+|{addr, len}|, with |addr| page-aligned, and returns 0, or fails with
+|ERR_INVAL| for a range outside what the page tables cover.
+
+@<Reserve and release an anonymous region@>=
+begin:
+  register $size = $8;
+  register $flags = $4;
+  register $addr = $8;
+  register $length = $4;
+  syscallMmap:
+  $state_addr = $rBB;
+  $size = [$state_addr].o;
+  $flags = [$state_addr + 8].o;
+  $result = call VmMmapAnon($size, $flags);
+
+  goto syscallReturn;
+
+  syscallMunmap:
+  $state_addr = $rBB;
+  $addr = [$state_addr].o;
+  $length = [$state_addr + 8].o;
+  $result = call VmMunmap($addr, $length);
+
+  goto syscallReturn;
+end
+
+@ |mprotect| takes |{addr, len, prot}| and changes the pages of the range in
+order, stopping at the first one that is unmapped or cannot be made private.
+The call is not atomic: the pages before that one keep their new protection.
+|prot| is the raw three-bit protection field of a page-table
+entry, not a POSIX |PROT_*| mask, and it must grant something: a field of zero
+is refused. Its only callers are user programs managing their own
+write-xor-execute discipline, and no existing ABI needs a translation. It
+returns 0, or fails with |ERR_INVAL| for a range or protection it refuses and
+|ERR_NOMEM| for an unmapped page or a copy the pool cannot back.
+
+@<Change the protection of mapped pages@>=
+begin:
+  register $addr = $8;
+  register $length = $4;
+  register $prot = $9;
+  syscallMprotect:
+  $state_addr = $rBB;
+  $addr = [$state_addr].o;
+  $length = [$state_addr + 8].o;
+  $prot = [$state_addr + 16].o;
+
+  $result = call VmMprotect($addr, $length, $prot);
+
+  goto syscallReturn;
+end
+
+@* System calls: descriptors.
+
+These calls work on a file descriptor the process already holds, whatever it
+refers to: a file, a directory, a pipe, the console, the framebuffer, a
+socket. The procedures of {\it Open files\/} tell the kinds apart, so the
+arms here only unpack their frames and call them.
+
+@<Constants@>=
+const SYS_CLOSE = 4;        # close a descriptor
+const SYS_FREAD = 5;        # read into a buffer
+const SYS_FWRITE = 6;       # write from a buffer
+const SYS_LSEEK = 9;        # set a descriptor's offset
+const SYS_STAT = 10;        # stat an open descriptor
+const SYS_PIPE = 12;        # create a pipe: {read fd, write fd}
+const SYS_TELL = 23;        # report a descriptor's offset
+const SYS_SYNC = 30;        # flush the buffer cache to disk
+const SYS_DUP = 33;         # duplicate onto the lowest free descriptor
+const SYS_DUP2 = 44;        # duplicate onto a chosen descriptor
+const SYS_IOCTL = 49;       # tty mode, framebuffer control
+const SYS_POLL = 50;        # readiness of a set of descriptors, waiting if asked
+const SYS_FCNTL = 51;       # descriptor flags
+const SYS_TRUNCATE = 71;    # empty an open file
+
+@ @<Descriptor system calls@>=
+@<Read and write a descriptor@>
+@<Close and duplicate descriptors@>
+@<Move and report a descriptor's offset@>
+@<Stat an open descriptor@>
+@<Empty an open file@>
+@<Control a descriptor@>
+@<Poll a set of descriptors@>
+@<Create a pipe@>
+@<Flush the buffer cache@>
+
+@ |fread| and |fwrite| take |{fd, buf, len}| and return the count transferred.
+Before any bytes move, each checks the caller's buffer. |fread| checks the
+destination with |VmUserBufferOk|, and |FsRead| then prepares the bytes it
+will actually fill. |fwrite| uses |VmUserBufferReady| to prepare the source
+for reading. If either check fails, as it does for a negative count, the call
+returns |ERR_FAULT|. The transfer itself fails with the codes of |FsRead| and
+|FsWrite|: |ERR_BADF| for a descriptor not open for the direction,
+|ERR_ISDIR| for a read from a directory, |ERR_AGAIN| when a non-blocking
+descriptor would block, |ERR_PIPE| for a pipe with no reader, |ERR_NOTCONN|
+for a socket that is not connected, |ERR_NOSPC| for a write that finds room
+for no byte, and |ERR_IO| when the disk refuses. A read from an empty pipe or
+console blocks inside |FsRead|, which parks the caller without returning
+here; when data arrives, the caller's |TRAP| runs again.
+
+A call that stores an aligned record, such as |stat| or |pipe|, uses
+|VmUserRecordReady| instead, to check alignment and prepare its pages.
+
+@<Read and write a descriptor@>=
+begin:
+  register $fd = $8;
+  register $buf = $4;
+  register $len = $5;
+  syscallFread:
+  $state_addr = $rBB;
+  $fd = [$state_addr].o;
+  $buf = [$state_addr + 8].o;
+  $len = [$state_addr + 16].o;
+
+  @<Smoke hook: record syscall fread fd and buf and len@>
+
+  $result = call VmUserBufferOk($buf, $len, 1);
+  goto syscallFault if $result is zero;
+  $result = call FsRead($fd, $buf, $len);
+
+  @<Smoke hook: record the result and bytes of fread@>
+
+  goto syscallReturn;
+
+  syscallFwrite:
+  $state_addr = $rBB;
+  $fd = [$state_addr].o;
+  $buf = [$state_addr + 8].o;
+  $len = [$state_addr + 16].o;
+
+  @<Smoke hook: record syscall fwrite fd and buf and len@>
+  $result = call VmUserBufferReady($buf, $len, 0);
+  goto syscallFault if $result is zero;
+  @<Smoke hook: record the first byte to be written@>
+  $result = call FsWrite($fd, $buf, $len);
+
+  @<Smoke hook: record syscall fwrite ret@>
+
+  goto syscallReturn;
+end
+
+@ |close| and |dup| take the descriptor directly in |rBB|. |dup| picks the
+lowest free descriptor; |dup2| takes |{old, new}| and uses the one asked for.
+All three fail with |ERR_BADF| for a descriptor that is not open, and |dup|
+with |ERR_MFILE| when no descriptor is free.
+
+@<Close and duplicate descriptors@>=
+begin:
+  register $fd = $8;
+  register $new_fd = $9;
+  syscallClose:
+  $fd = $rBB;
+  @<Smoke hook: record syscall close fd@>
+  $result = call FsClose($fd);
+  @<Smoke hook: record syscall close err@>
+
+  goto syscallReturn;
+
+  syscallDup:
+  $fd = $rBB;
+  @<Smoke hook: record syscall dup old fd@>
+  $result = call FsDup($fd);
+  @<Smoke hook: record syscall dup new fd@>
+
+  goto syscallReturn;
+
+  syscallDup2:
+  $state_addr = $rBB;
+  $fd = [$state_addr].o;
+  $new_fd = [$state_addr + 8].o;
+  @<Smoke hook: record syscall dup old fd for dup2@>
+  $result = call FsDup2($fd, $new_fd);
+  @<Smoke hook: record syscall dup new fd for dup2@>
+
+  goto syscallReturn;
+end
+
+@ |lseek| takes |{fd, offset}| and returns the new offset; |tell| takes the
+descriptor in |rBB| and returns its offset. Both fail with |ERR_BADF| for a
+descriptor that is not open, and with |ERR_SPIPE| for one that has no
+position: a pipe, a socket or a stream device. |lseek| also fails with
+|ERR_INVAL| for a negative offset.
+
+@<Move and report a descriptor's offset@>=
+begin:
+  register $fd = $8;
+  register $offset = $4;
+  syscallLseek:
+  $state_addr = $rBB;
+  $fd = [$state_addr].o;
+  $offset = [$state_addr + 8].o;
+
+  @<Smoke hook: record syscall lseek fd and offset@>
+
+  $result = call FsSeek($fd, $offset);
+
+  @<Smoke hook: record syscall lseek ret@>
+
+  goto syscallReturn;
+
+  syscallTell:
+  $fd = $rBB;
+  @<Smoke hook: record syscall tell fd@>
+
+  $result = call FsTell($fd);
+
+  @<Smoke hook: record syscall tell ret@>
+
+  goto syscallReturn;
+end
+
+@ |stat| takes |{fd, buf}|, fills the caller's stat buffer and returns 0, or
+fails with |ERR_BADF|.
+
+@<Stat an open descriptor@>=
+begin:
+  register $fd = $8;
+  register $buf = $4;
+  syscallStat:
+  $state_addr = $rBB;
+  $fd = [$state_addr].o;
+  $buf = [$state_addr + 8].o;
+
+  @<Smoke hook: record syscall stat fd and buf@>
+
+  $result = call VmUserRecordReady($buf, 24, 1);
+  goto syscallFault if $result is zero;
+  $result = call FsStat($fd, $buf);
+
+  @<Smoke hook: record the result and fields of stat@>
+
+  goto syscallReturn;
+end
+
+@ |truncate| takes the descriptor itself in |rBB| and returns 0, or fails
+with |FsTruncate|'s codes: |ERR_BADF|, |ERR_INVAL| and |ERR_IO|.
+Everything it needs was settled when the descriptor was opened, so, like a
+write, it needs no promise beyond |STDIO| and no unveil check.
+
+@<Empty an open file@>=
+begin:
+  register $fd = $8;
+  syscallTruncate:
+  $fd = $rBB;
+  $result = call FsTruncate($fd);
+
+  goto syscallReturn;
+end
+
+@ |fcntl| and |ioctl| both take |{fd, cmd, arg}|. |FsFcntl| does all of
+|fcntl|. For |ioctl| the descriptor's kind decides first. A framebuffer has
+its own commands in |FsFbIoctl|, so the two sets of commands need no common
+numbering. The console, through its input side, its output side or
+|/dev/console|, is the only tty. It has a single mode word, which
+|TTY_IOCTL_GETMODE| reads and |TTY_IOCTL_SETMODE| sets; this is how the
+editor gets raw mode. Every other kind, a file, a pipe or a socket, has no
+commands, and an |ioctl| on it fails with |ERR_INVAL|. An unknown command
+fails with |ERR_INVAL| too, and so do the |fcntl| commands for the
+non-blocking flag on a console descriptor, which has no description to hold
+it. A descriptor that is not open fails both calls
+with |ERR_BADF|, before |ioctl| looks at the command.
+
+@<Control a descriptor@>=
+begin:
+  register $fd = $9;
+  register $cmd = $10;
+  register $arg = $11;
+  register $kind = $12;
+  register $test = $13;
+  syscallFcntl:
+  $state_addr = $rBB;
+  $fd = [$state_addr].o;
+  $cmd = [$state_addr + 8].o;
+  $arg = [$state_addr + 16].o;
+  $result = call FsFcntl($fd, $cmd, $arg);
+
+  goto syscallReturn;
+
+  syscallIoctl:
+  $state_addr = $rBB;
+  $fd = [$state_addr].o;
+  $cmd = [$state_addr + 8].o;
+  $arg = [$state_addr + 16].o;
+
+  $kind = call FsFdKind($fd);
+  $result = $kind;
+  goto syscallIoctlDone if $kind is neg;
+  $test = $kind cmp FD_KIND_FB;
+  goto syscallIoctlFb if $test is zero;
+
+  $result = -ERR_INVAL;
+  $test = $kind cmp FD_KIND_CONSOLE_IN;
+  goto syscallIoctlTty if $test is zero;
+  $test = $kind cmp FD_KIND_CONSOLE;
+  goto syscallIoctlTty if $test is zero;
+  $test = $kind cmp FD_KIND_CONSOLE_OUT;
+  goto syscallIoctlDone if $test is nonzero;
+  syscallIoctlTty:
+  $state_addr = &TtyMode;
+  $trap_word = $cmd cmp TTY_IOCTL_GETMODE;
+  goto syscallIoctlGet if $trap_word is zero;
+  $trap_word = $cmd cmp TTY_IOCTL_SETMODE;
+  goto syscallIoctlSet if $trap_word is zero;
+  goto syscallIoctlDone;
+  syscallIoctlGet:
+  $result = [$state_addr].o;
+  goto syscallIoctlDone;
+  syscallIoctlSet:
+  [$state_addr].o = $arg;
+  call TtyEndLine();
+  $result = 0;
+  goto syscallIoctlDone;
+
+  syscallIoctlFb:
+  $result = call FsFbIoctl($fd, $cmd, $arg);
+
+  syscallIoctlDone:
+  @<Smoke hook: record syscall ioctl ret@>
+
+  goto syscallReturn;
+end
+
+@ The two tty commands are 0, which reads the mode word, and 1, which installs
+a new one.
+
+@<Constants@>=
+const TTY_IOCTL_GETMODE = 0; # SYS_IOCTL subcommand: read the mode word
+const TTY_IOCTL_SETMODE = 1; # SYS_IOCTL subcommand: install a new mode word
+
+@ |poll| takes |{fds, nfds, timeout}|. The arm first checks the array as an
+aligned record of 24 bytes per entry. A failed check returns |ERR_FAULT|, as
+it does for an |nfds| of $-1$, whose computed length is negative. If the
+array passes that check, |FsPollOrBlock| rejects a positive timeout or a
+count outside 0 through |FS_MAX_FDS| with |ERR_INVAL|. The readiness pass
+writes each entry's |revents| and counts the ready entries. A timeout of
+0 returns after one pass. With a negative timeout, a caller that finds
+nothing ready parks and runs the call again when woken.
+
+@<Poll a set of descriptors@>=
+begin:
+  register $fds = $9;
+  register $nfds = $10;
+  register $timeout = $12;
+  register $bytes = $11;
+  syscallPoll:
+  $state_addr = $rBB;
+  $fds = [$state_addr].o;
+  $nfds = [$state_addr + 8].o;
+  $timeout = [$state_addr + 16].o;
+
+  $bytes = $nfds * 24;
+  $result = call VmUserRecordReady($fds, $bytes, 1);
+  goto syscallFault if $result is zero;
+  $result = call FsPollOrBlock($fds, $nfds, $timeout);
+
+  syscallPollReturn:
+  goto syscallReturn;
+end
+
+@ |pipe| takes a pointer to two octabytes, writes the read and write
+descriptors there and returns 0, or fails with |ERR_NOSPC| when no pipe is
+free and |ERR_MFILE| when no descriptor or open-file description is.
+
+@<Create a pipe@>=
+begin:
+  register $pair = $8;
+  syscallPipe:
+  $state_addr = $rBB;
+  $pair = [$state_addr].o;
+
+  @<Smoke hook: record syscall pipe buf@>
+
+  $result = call VmUserRecordReady($pair, 16, 1);
+  goto syscallFault if $result is zero;
+  $result = call FsPipe($pair);
+
+  @<Smoke hook: record the result and descriptors of pipe@>
+
+  goto syscallReturn;
+end
+
+@ |sync| returns 0, or fails with |ERR_IO| when the disk refuses a write.
+
+@<Flush the buffer cache@>=
+syscallSync:
+$result = call NnfsSync();
+goto syscallSyncOk if $result is zero;
+$result = -ERR_IO;
+syscallSyncOk:
+
+@<Smoke hook: record syscall sync ret@>
+
+goto syscallReturn;
+
+@* System calls: paths.
+
+Most of these calls name a file by a path, given as a pointer and a length at
+the head of their frame. The filesystem resolves the path relative to the
+caller's working directory. They are the calls the unveil gate checks. Most
+return 0; the exceptions are named with each call. The codes they fail with
+come from the name tree's routines: |ERR_NOENT| for a path that misses,
+|ERR_NOTDIR| for a path that goes through something other than a directory,
+|ERR_ACCES| for a refused permission, |ERR_BADNAME| for a name that cannot be
+made, |ERR_EXIST|, |ERR_NOSPC|, |ERR_ISDIR|, |ERR_NOTEMPTY|, |ERR_XDEV|,
+|ERR_BUSY| and |ERR_IO|, each where {\it The name tree\/} gives it. A buffer
+the caller could not use itself fails with |ERR_FAULT|.
+
+@<Constants@>=
+const SYS_OPENPATH = 21;    # open by path
+const SYS_READDIRFD = 22;   # read the next entry of an open directory
+const SYS_MKDIR = 24;       # create a directory
+const SYS_UNLINKPATH = 25;  # remove a name
+const SYS_RMDIR = 26;       # remove an empty directory
+const SYS_STATPATH = 27;    # stat by path
+const SYS_CHDIR = 29;       # change the working directory
+const SYS_GETCWD = 31;      # report the working directory
+const SYS_CREATEPATH = 32;  # create an empty file
+const SYS_CHMOD = 42;       # change a file's mode
+const SYS_CHOWN = 43;       # change a file's owner and group
+const SYS_LINK = 45;        # make a second name for a file
+const SYS_RENAME = 46;      # move a name
+const SYS_REPLACEPATH = 75; # move a name, replacing a regular file
+const SYS_MOUNT = 72;       # put a fresh RAMFS on a directory
+const SYS_UMOUNT = 73;      # take a mount away
+
+@ @<Path system calls@>=
+@<Open, create and stat by path@>
+@<Read a directory entry@>
+@<Make and remove names@>
+@<Change and report the working directory@>
+@<Change a file's mode and owner@>
+@<Mount and unmount@>
+
+@ |openpath| takes |{path, len, access}| and |createpath| takes |{path, len}|.
+The access is |FS_PERM_R|, |FS_PERM_W| or the two together, and anything else
+fails with |ERR_INVAL|. |openpath| returns a descriptor good for exactly that
+access. It fails with |ERR_ACCES| when the file's mode does not grant all of
+it, and with |ERR_MFILE| when no descriptor is free. |statpath| takes
+|{path, len, buf}| and fills |buf| with the record that |stat| writes.
+
+@<Open, create and stat by path@>=
+begin:
+  register $path = $8;
+  register $path_len = $4;
+  register $perm = $5;
+  register $buf = $9;
+  syscallOpenPath:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+
+  @<Smoke hook: record syscall open path path addr and path len@>
+
+  $state_addr = $rBB;
+  $perm = [$state_addr + 16].o;
+  $result = call FsOpenPath($path, $path_len, $perm);
+
+  @<Smoke hook: record syscall open path fd@>
+
+  goto syscallReturn;
+
+  syscallCreatePath:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+
+  @<Smoke hook: record syscall create path path addr and path len@>
+
+  $result = call FsCreatePath($path, $path_len);
+
+  @<Smoke hook: record syscall create path ret@>
+
+  goto syscallReturn;
+
+  syscallStatPath:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+  $buf = [$state_addr + 16].o;
+
+  $result = call VmUserRecordReady($buf, 24, 1);
+  goto syscallFault if $result is zero;
+  $result = call FsStatPath($path, $path_len, $buf);
+
+  @<Smoke hook: record the result of statpath@>
+
+  syscallStatPathReturn:
+  goto syscallReturn;
+end
+
+@ |readdirfd| takes |{fd, buf}| and reads the next entry of an open directory,
+which keeps its own position.
+
+@<Read a directory entry@>=
+begin:
+  register $fd = $8;
+  register $buf = $4;
+  syscallReaddirFd:
+  $state_addr = $rBB;
+  $fd = [$state_addr].o;
+  $buf = [$state_addr + 8].o;
+
+  @<Smoke hook: record syscall readdir fd fd and buf@>
+
+  $result = call VmUserRecordReady($buf, FS_DIR_ENTRY_SIZE, 1);
+  goto syscallFault if $result is zero;
+  $result = call FsReadDirFd($fd, $buf);
+
+  @<Smoke hook: record the result and first name byte of readdirfd@>
+
+  goto syscallReturn;
+end
+
+@ |mkdir|, |rmdir| and |unlinkpath| take |{path, len}|; |mkdir| returns the
+new directory's inode number, which is never 0. |link| and |rename| take
+|{oldpath, oldlen, newpath, newlen}|: link adds a second name for the same
+inode, rename moves a name. |replacepath| uses the same frame and permits
+an existing regular file at the destination. If the caller has called
+|unveil|, it needs both create and write access there.
+
+@<Make and remove names@>=
+begin:
+  register $path = $8;
+  register $path_len = $4;
+  register $new_path = $5;
+  register $new_len = $6;
+  syscallMkdir:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+
+  @<Smoke hook: record syscall mkdir path addr and path len@>
+
+  $result = call FsMakeDirPath($path, $path_len);
+
+  @<Smoke hook: record the inode created by mkdir@>
+
+  goto syscallReturn;
+
+  syscallRmdir:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+
+  $result = call FsRemoveDirPath($path, $path_len);
+
+  @<Smoke hook: record the result of rmdir@>
+
+  syscallRmdirReturn:
+  goto syscallReturn;
+
+  syscallUnlinkPath:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+
+  @<Smoke hook: record syscall unlink path path addr and path len@>
+
+  $result = call FsRemovePath($path, $path_len);
+
+  @<Smoke hook: record syscall unlink path ret@>
+
+  goto syscallReturn;
+
+  syscallLink:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+  $new_path = [$state_addr + 16].o;
+  $new_len = [$state_addr + 24].o;
+
+  $result = call VmUserBufferReady($new_path, $new_len, 0);
+  goto syscallFault if $result is zero;
+  $result = call FsLinkPath($path, $path_len, $new_path, $new_len);
+
+  goto syscallReturn;
+
+  syscallRename:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+  $new_path = [$state_addr + 16].o;
+  $new_len = [$state_addr + 24].o;
+
+  $result = call VmUserBufferReady($new_path, $new_len, 0);
+  goto syscallFault if $result is zero;
+  $state_addr = &SyscallNumber;
+  $trap_word = [$state_addr].o;
+  $trap_word = $trap_word cmp SYS_REPLACEPATH;
+  goto syscallReplacePath if $trap_word is zero;
+  $result = call FsRenamePath($path, $path_len, $new_path, $new_len);
+  goto syscallReturn;
+
+  syscallReplacePath:
+  $result = call FsRenamePathMode($path, $path_len, $new_path, $new_len, 1);
+  goto syscallReturn;
+end
+
+@ |chdir| takes |{path, len}|; |getcwd| takes |{buf, len}|, fills the buffer
+and returns the path's length, or fails with |ERR_RANGE| when the path and
+its terminator do not fit.
+
+@<Change and report the working directory@>=
+begin:
+  register $path = $8;
+  register $path_len = $4;
+  register $buf = $8;
+  register $size = $4;
+  syscallChdir:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+
+  $result = call FsChdir($path, $path_len);
+
+  goto syscallReturn;
+
+  syscallGetcwd:
+  $state_addr = $rBB;
+  $buf = [$state_addr].o;
+  $size = [$state_addr + 8].o;
+
+  $result = call VmUserBufferReady($buf, $size, 1);
+  goto syscallFault if $result is zero;
+  $result = call FsGetcwd($buf, $size);
+
+  @<Smoke hook: record the result and first two bytes of getcwd@>
+  goto syscallReturn;
+end
+
+@ |chmod| takes |{path, len, mode}|, |chown| takes |{path, len, uid, gid}|.
+The filesystem enforces the rule (owner or root for the mode, root for the
+owner) and the arms deliver its answer.
+
+@<Change a file's mode and owner@>=
+begin:
+  register $path = $5;
+  register $path_len = $6;
+  register $mode = $7;
+  register $uid = $7;
+  register $gid = $8;
+  syscallChmod:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+  $mode = [$state_addr + 16].o;
+
+  $result = call FsChmod($path, $path_len, $mode);
+
+  goto syscallReturn;
+
+  syscallChown:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+  $uid = [$state_addr + 16].o;
+  $gid = [$state_addr + 24].o;
+
+  $result = call FsChown($path, $path_len, $uid, $gid);
+
+  goto syscallReturn;
+end
+
+@ |mount| and |umount| take |{path, len}|. Both are root's alone, and fail
+with |ERR_PERM| for anyone else. The filesystem decides the rest. As
+mounting makes a name lead somewhere new and unmounting takes that away, the
+gates treat the first as a create, as for |mkdir|, and the second as a
+write, as for |rmdir|.
+
+@<Mount and unmount@>=
+begin:
+  register $path = $8;
+  register $path_len = $4;
+  syscallMount:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+
+  $result = call VfsMountPath($path, $path_len);
+
+  goto syscallReturn;
+
+  syscallUmount:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+
+  $result = call VfsUmountPath($path, $path_len);
+
+  goto syscallReturn;
+end
+
+@* System calls: signals and job control.
+
+These calls let a program send signals, choose how it takes them, and, in a
+shell, manage the jobs it runs. Delivery belongs to {\it Signals\/}, and the
+calls here only record what is asked. A signal sent to a process is made
+pending, ends the process's wait if it is parked, and is delivered when the
+process next returns to its program. Stop and continue are the exception:
+they change the target's state directly. Job control adds process groups,
+sessions, and the console's foreground group.
+
+The last call here is one no program needs to make. |SYS_INTR| answers
+|ERR_INTR| and does nothing else. It is the call a process runs, in place of
+its own, when a signal has ended its wait (|ProcessInterruptWait| in {\it
+Parking and waking\/}). |INTR_RETURN_XX| is that call's |TRAP| instruction, as
+the saved |rXX| holds it, with ropcode zero.
+
+@<Constants@>=
+const SYS_SIGACTION = 13;   # install a signal handler
+const SYS_SIGRETURN = 14;   # return from a signal handler
+const SYS_SIGRAISE = 15;    # raise a signal against the caller
+const SYS_KILL = 19;        # send a signal to a pid or a group
+const SYS_SIGPROCMASK = 52; # block and unblock signals
+const SYS_ALARM = 53;       # deliver SIG_ALRM after a number of ticks
+const SYS_SETPGID = 54;     # move a process into a group
+const SYS_GETPGID = 55;     # read a process's group
+const SYS_SETSID = 56;      # start a new session
+const SYS_TCGETPGRP = 57;   # read the console's foreground group
+const SYS_TCSETPGRP = 58;   # set it
+const SYS_INTR = 74;        # answer ERR_INTR: what an interrupted wait runs
+const INTR_RETURN_XX = #0000000000010000 + SYS_INTR;  # TRAP 1,0,SYS_INTR
+
+@ @<Signal and job-control system calls@>=
+@<Send a signal to a process or a group@>
+@<Install a handler, return from a handler, and mask@>
+@<Answer an interrupted wait@>
+@<Arm an alarm@>
+@<Manage process groups and sessions@>
+
+@ |kill| takes |{pid, sig}|. A positive pid names one process, and fails with
+|ERR_SRCH| when |ProcessLookupPid| refuses it. As in POSIX, a negative pid
+names the group $-$pid, and 0 names the caller's own group. A signal number
+outside 0 to |SIG_MAX| fails with |ERR_INVAL|. Signal 0 sends nothing, so
+|kill(pid, 0)| only asks whether the process exists. For a single pid,
+|SIG_TSTP| and |SIG_CONT| stop or continue that one process and no other.
+Otherwise the call answers 0.
+
+|sigraise| takes a signal number and is |kill| aimed at the caller. It shares
+the code from the point where the target is known, so a raised |SIG_TSTP|
+stops the caller through job control like any other.
+
+@<Send a signal to a process or a group@>=
+begin:
+  register $pid = $5;
+  register $sig = $6;
+  register $pcb = $7;
+  register $pgid = $7;
+  syscallKill:
+  $state_addr = $rBB;
+  $pid = [$state_addr].o;
+  $sig = [$state_addr + 8].o;
+
+  $result = -ERR_INVAL;
+  goto syscallKillAnswer if $sig is neg;
+  $trap_word = $sig cmp SIG_MAX;
+  goto syscallKillAnswer if $trap_word is pos;
+
+  goto syscallKillGroup if $pid is neg;
+  goto syscallKillOwnGroup if $pid is zero;
+
+  $result = -ERR_SRCH;
+  $pcb = call ProcessLookupPid($pid);
+  goto syscallKillAnswer if $pcb is zero;
+
+  syscallKillPid:
+  goto syscallKillReturn if $sig is zero;
+  $trap_word = $sig cmp SIG_TSTP;
+  goto syscallKillPidTstp if $trap_word is zero;
+  $trap_word = $sig cmp SIG_CONT;
+  goto syscallKillPidCont if $trap_word is zero;
+
+  call SignalSetPending($pid, $sig);
+  goto syscallKillReturn;
+
+  syscallKillPidTstp:
+  call ProcessStopPid($pid);
+  goto syscallKillReturn;
+
+  syscallKillPidCont:
+  call ProcessContinuePid($pid);
+  goto syscallKillReturn;
+
+  syscallKillOwnGroup:
+  $state_addr = &CurrentPid;
+  $pgid = [$state_addr].o;
+  $pgid = call ProcessPcbAddr($pgid);
+  $state_addr = $pgid + PCB_PGID_OFF;
+  $pgid = [$state_addr].o;
+  goto syscallKillGroupSig;
+
+  syscallKillGroup:
+  $pgid = 0;
+  $pgid = $pgid - $pid;
+
+  syscallKillGroupSig:
+  goto syscallKillReturn if $sig is zero;
+  $trap_word = $sig cmp SIG_TSTP;
+  goto syscallKillGroupTstp if $trap_word is zero;
+  $trap_word = $sig cmp SIG_CONT;
+  goto syscallKillGroupCont if $trap_word is zero;
+
+  call SignalSetPendingGroup($pgid, $sig);
+  goto syscallKillReturn;
+
+  syscallKillGroupTstp:
+  call ProcessStopGroup($pgid);
+  goto syscallKillReturn;
+
+  syscallKillGroupCont:
+  call ProcessContinueGroup($pgid);
+  goto syscallKillReturn;
+
+  syscallSigraise:
+  $state_addr = $rBB;
+  $sig = [$state_addr].o;
+  $state_addr = &CurrentPid;
+  $pid = [$state_addr].o;
+
+  $result = -ERR_SRCH;
+  goto syscallKillAnswer if $pid is neg;
+  $result = -ERR_INVAL;
+  goto syscallKillAnswer if $sig is neg;
+  $trap_word = $sig cmp SIG_MAX;
+  goto syscallKillAnswer if $trap_word is pos;
+  goto syscallKillPid;
+end
+
+@ |SIG_MAX| is the highest signal number, 63.
+
+@<Constants@>=
+const SIG_MAX = 63;              # the highest signal number, the top bit of a mask
+
+@ A stop can reach the caller itself: |kill| of the caller's own pid or group,
+or |sigraise| of |SIG_TSTP|. The caller must then not go on running, so it
+parks |PS_STOPPED| with its answer 0 staged, and its call returns when a
+|SIG_CONT| continues it.
+
+@<Send a signal to a process or a group@>=
+begin:
+  register $pid = $5;
+  register $pcb = $7;
+  syscallKillReturn:
+  $state_addr = &CurrentPid;
+  $pid = [$state_addr].o;
+  goto syscallKillRunning if $pid is neg;
+  $pcb = call ProcessPcbAddr($pid);
+  $state_addr = $pcb + PCB_STATE_OFF;
+  $trap_word = [$state_addr].o;
+  $trap_word = $trap_word cmp PS_STOPPED;
+  goto syscallKillRunning if $trap_word is nonzero;
+  call ProcessParkCaller(PS_STOPPED, 0);
+
+  syscallKillRunning:
+  $result = 0;
+  syscallKillAnswer:
+  goto syscallReturn;
+end
+
+@ A process has one handler for all its signals. |sigaction| takes its
+address, 0 for the default action, or |SIG_IGN|. A negative address, in the
+kernel's half, fails with |ERR_INVAL|, since a handler there would run with
+the kernel's privilege. |sigreturn| hands everything to
+|ProcessReturnFromSignal|, which restores the context saved before the handler
+ran and does not come back. Called outside a handler, it fails with
+|ERR_INVAL|.
+
+|sigprocmask| takes |{how, mask, oldptr}|, where |how| is one of
+|SIG_BLOCK|, |SIG_UNBLOCK| and |SIG_SETMASK|. Everything is checked before
+anything is written: an unknown |how|, or a mask with bit 0 set, which names
+no signal, fails with |ERR_INVAL|. A nonzero |oldptr| must pass
+|VmUserRecordReady|, or the call fails with |ERR_FAULT|. The check also
+prepares the aligned destination for the old mask, and only then is the new
+mask stored. The mask's only reader is |SignalDue|, which holds back delivery
+of a blocked signal.
+
+@<Install a handler, return from a handler, and mask@>=
+begin:
+  register $handler = $8;
+  register $caller = $4;
+  register $how = $9;
+  register $mask = $10;
+  register $oldptr = $11;
+  register $pid = $5;
+  register $pcb = $6;
+  register $blocked = $7;
+  syscallSigaction:
+  $state_addr = $rBB;
+  $handler = [$state_addr].o;
+
+  @<Smoke hook: record syscall sigint handler@>
+
+  $result = -ERR_INVAL;
+  goto syscallSigactionDone if $handler is neg;
+  $state_addr = &CurrentPid;
+  $caller = [$state_addr].o;
+  call SignalSetHandler($caller, $handler);
+  $result = 0;
+
+  syscallSigactionDone:
+  @<Smoke hook: record syscall sigint sigaction ret@>
+
+  goto syscallReturn;
+
+  syscallSigreturn:
+  @<Smoke hook: record entry to sigreturn@>
+
+  $state_addr = &CurrentPid;
+  $caller = [$state_addr].o;
+
+  call ProcessReturnFromSignal($caller);
+  $result = -ERR_INVAL;
+  goto syscallReturn;
+
+  syscallSigprocmask:
+  $state_addr = $rBB;
+  $how = [$state_addr].o;
+  $mask = [$state_addr + 8].o;
+  $oldptr = [$state_addr + 16].o;
+
+  $result = -ERR_INVAL;
+  $trap_word = $how cmp SIG_BLOCK;
+  goto syscallSigprocmaskDone if $trap_word is neg;
+  $trap_word = $how cmp SIG_SETMASK;
+  goto syscallSigprocmaskDone if $trap_word is pos;
+  $trap_word = $mask & 1;
+  goto syscallSigprocmaskDone if $trap_word is nonzero;
+
+  $state_addr = &CurrentPid;
+  $pid = [$state_addr].o;
+  $pcb = call ProcessPcbAddr($pid);
+
+  $state_addr = $pcb + PCB_SIG_BLOCKED_MASK_OFF;
+  $blocked = [$state_addr].o;
+
+  goto syscallSigprocmaskNoOld if $oldptr is zero;
+  $result = call VmUserRecordReady($oldptr, 8, 1);
+  goto syscallFault if $result is zero;
+  [$oldptr].o = $blocked;
+  syscallSigprocmaskNoOld:
+
+  $trap_word = $how cmp SIG_BLOCK;
+  goto syscallSigprocmaskBlock if $trap_word is zero;
+  $trap_word = $how cmp SIG_UNBLOCK;
+  goto syscallSigprocmaskUnblock if $trap_word is zero;
+  $blocked = $mask;
+  goto syscallSigprocmaskStore;
+
+  syscallSigprocmaskBlock:
+  $blocked = $blocked | $mask;
+  goto syscallSigprocmaskStore;
+  syscallSigprocmaskUnblock:
+  $blocked = $blocked andn $mask;
+
+  syscallSigprocmaskStore:
+  $state_addr = $pcb + PCB_SIG_BLOCKED_MASK_OFF;
+  [$state_addr].o = $blocked;
+  $result = 0;
+
+  syscallSigprocmaskDone:
+  goto syscallReturn;
+end
+
+@ The three |how| values of |sigprocmask| are those of Linux.
+
+@<Constants@>=
+const SIG_BLOCK = 0;             # sigprocmask: add to the blocked set
+const SIG_UNBLOCK = 1;           # sigprocmask: remove from the blocked set
+const SIG_SETMASK = 2;           # sigprocmask: replace the blocked set outright
+
+@ @<Answer an interrupted wait@>=
+syscallIntr:
+$result = -ERR_INTR;
+goto syscallReturn;
+
+@ |alarm| takes a number of ticks in |rBB|, arms the caller's alarm for that
+many ticks from now (0 or less only cancels), and returns how many ticks were
+left on the previous one. |AlarmCount| is kept exact, like |SleeperCount|, so
+that the timer's alarm scan runs only when some alarm is armed.
+
+@<Arm an alarm@>=
+begin:
+  register $ticks = $8;
+  register $pid = $5;
+  register $pcb = $6;
+  register $prev = $7;
+  register $tick = $9;
+  syscallAlarm:
+  $ticks = $rBB;
+
+  $state_addr = &CurrentPid;
+  $pid = [$state_addr].o;
+  $pcb = call ProcessPcbAddr($pid);
+
+  $state_addr = $pcb + PCB_ALARM_TICK_OFF;
+  $prev = [$state_addr].o;
+
+  $result = 0;
+  goto syscallAlarmNoPrev if $prev is zero;
+
+  $state_addr = &TickCount;
+  $tick = [$state_addr].o;
+  $result = $prev - $tick;
+  goto syscallAlarmClampOk if $result is nonneg;
+  $result = 0;
+  syscallAlarmClampOk:
+
+  $state_addr = &AlarmCount;
+  $trap_word = [$state_addr].o;
+  $trap_word = $trap_word - 1;
+  [$state_addr].o = $trap_word;
+
+  syscallAlarmNoPrev:
+  goto syscallAlarmCancelOnly if $ticks is nonpos;
+
+  $state_addr = &TickCount;
+  $tick = [$state_addr].o;
+  $tick = $tick + $ticks;
+  $state_addr = $pcb + PCB_ALARM_TICK_OFF;
+  [$state_addr].o = $tick;
+
+  $state_addr = &AlarmCount;
+  $trap_word = [$state_addr].o;
+  $trap_word = $trap_word + 1;
+  [$state_addr].o = $trap_word;
+  goto syscallAlarmReturn;
+
+  syscallAlarmCancelOnly:
+  $state_addr = $pcb + PCB_ALARM_TICK_OFF;
+  $tick = 0;
+  [$state_addr].o = $tick;
+
+  syscallAlarmReturn:
+  goto syscallReturn;
+end
+
+@ |setpgid| takes |{pid, pgid}|: pid 0 means the caller, pgid 0 makes the
+process leader of its own new group. There is no permission check on this
+single-user console. |getpgid| takes the pid in |rBB|. Both fail with
+|ERR_SRCH| for a pid that |ProcessLookupPid| refuses. |setsid| makes the
+caller a session leader, gives it the console, and returns the new session's
+id, the caller's own pid. It fails with |ERR_PERM| if
+the caller already leads a group; that is the one POSIX rule kept, and it
+keeps one leader per session. |tcgetpgrp| and |tcsetpgrp| read and set the
+console's foreground group. This is how a shell hands the terminal to a job
+with |fg| and takes it back. |tcsetpgrp| fails with |ERR_PERM| unless the
+caller belongs to the console's session, |TtySessionId|, and some process in
+that session, free slots aside, belongs to the group it names.
+
+@<Manage process groups and sessions@>=
+syscallSetpgid:
+begin:
+  register $pid = $5;
+  register $pgid = $6;
+  register $caller = $7;
+  register $pcb = $7;
+  $state_addr = $rBB;
+  $pid = [$state_addr].o;
+  $pgid = [$state_addr + 8].o;
+
+  $state_addr = &CurrentPid;
+  $caller = [$state_addr].o;
+  $pid = $caller if $pid is zero;
+  $result = -ERR_SRCH;
+  $pcb = call ProcessLookupPid($pid);
+  goto syscallSetpgidReturn if $pcb is zero;
+
+  $pgid = $pid if $pgid is zero;
+  $state_addr = $pcb + PCB_PGID_OFF;
+  [$state_addr].o = $pgid;
+  $result = 0;
+
+  syscallSetpgidReturn:
+  goto syscallReturn;
+end
+
+syscallGetpgid:
+begin:
+  register $pid = $5;
+  register $pcb = $6;
+  register $caller = $7;
+  $pid = $rBB;
+  $state_addr = &CurrentPid;
+  $caller = [$state_addr].o;
+  $pid = $caller if $pid is zero;
+  $result = -ERR_SRCH;
+  $pcb = call ProcessLookupPid($pid);
+  goto syscallGetpgidReturn if $pcb is zero;
+  $result = [$pcb + PCB_PGID_OFF].o;
+
+  syscallGetpgidReturn:
+  goto syscallReturn;
+end
+
+syscallSetsid:
+begin:
+  register $pid = $5;
+  register $pcb = $6;
+  register $pgid = $7;
+  $state_addr = &CurrentPid;
+  $pid = [$state_addr].o;
+  $pcb = call ProcessPcbAddr($pid);
+
+  $state_addr = $pcb + PCB_PGID_OFF;
+  $pgid = [$state_addr].o;
+  $result = -ERR_PERM;
+  $trap_word = $pgid cmp $pid;
+  goto syscallSetsidReturn if $trap_word is zero;
+
+  $state_addr = $pcb + PCB_PGID_OFF;
+  [$state_addr].o = $pid;
+  $state_addr = $pcb + PCB_SID_OFF;
+  [$state_addr].o = $pid;
+  $state_addr = &TtySessionId;
+  [$state_addr].o = $pid;
+  $state_addr = &TtyForegroundPgid;
+  [$state_addr].o = $pid;
+  $result = $pid;
+
+  syscallSetsidReturn:
+  goto syscallReturn;
+end
+
+syscallTcgetpgrp:
+$state_addr = &TtyForegroundPgid;
+$result = [$state_addr].o;
+
+goto syscallReturn;
+
+syscallTcsetpgrp:
+begin:
+  register $pgid = $5;
+  register $sid = $8;
+  register $pcb = $6;
+  register $caller_sid = $7;
+  register $pid = $9;
+  $pgid = $rBB;
+  $state_addr = &TtySessionId;
+  $sid = [$state_addr].o;
+  $state_addr = &CurrentPid;
+  $pcb = [$state_addr].o;
+  $pcb = call ProcessPcbAddr($pcb);
+  $state_addr = $pcb + PCB_SID_OFF;
+  $caller_sid = [$state_addr].o;
+  $result = -ERR_PERM;
+  $trap_word = $caller_sid cmp $sid;
+  goto syscallTcsetpgrpReturn if $trap_word is nonzero;
+
+  $pcb = PcbTableAddr;
+  $pid = 0;
+  syscallTcsetpgrpScan:
+  $trap_word = $pid cmp MAX_PROCS;
+  goto syscallTcsetpgrpReturn if $trap_word is zero;
+  $state_addr = $pcb + PCB_STATE_OFF;
+  $trap_word = [$state_addr].o;
+  $trap_word = $trap_word cmp PS_FREE;
+  goto syscallTcsetpgrpNext if $trap_word is zero;
+  $state_addr = $pcb + PCB_PGID_OFF;
+  $trap_word = [$state_addr].o;
+  $trap_word = $trap_word cmp $pgid;
+  goto syscallTcsetpgrpNext if $trap_word is nonzero;
+  $state_addr = $pcb + PCB_SID_OFF;
+  $trap_word = [$state_addr].o;
+  $trap_word = $trap_word cmp $sid;
+  goto syscallTcsetpgrpSet if $trap_word is zero;
+  syscallTcsetpgrpNext:
+  $pid = $pid + 1;
+  $pcb = $pcb + PCB_SIZE;
+  goto syscallTcsetpgrpScan;
+
+  syscallTcsetpgrpSet:
+  $state_addr = &TtyForegroundPgid;
+  [$state_addr].o = $pgid;
+  $result = 0;
+
+  syscallTcsetpgrpReturn:
+  goto syscallReturn;
+end
+
+@ Every process belongs to one process group and one session, two fields of
+its PCB. The console tracks which group is in the foreground, so that a
+keyboard interrupt or a suspend reaches the processes the user meant.
+
+@<Constants@>=
+const PCB_PGID_OFF = 240;
+const PCB_SID_OFF = 248;
+
+@* System calls: identity and confinement.
+
+A process runs as a user and a group, and it can confine itself further with
+|pledge| and |unveil|, whose gates are in {\it The forced-trap handler\/}.
+Every change here only ever narrows what a process may do.
+
+@<Constants@>=
+const SYS_GETUID = 38;
+const SYS_GETGID = 39;
+const SYS_SETUID = 40;
+const SYS_SETGID = 41;
+const SYS_PLEDGE = 60;      # give up classes of calls for good
+const SYS_UNVEIL = 61;      # narrow the visible file system
+
+@ @<Identity and confinement system calls@>=
+@<Read and change the caller's identity@>
+@<Give up classes of calls@>
+@<Narrow the visible file system@>
+
+@ The ids live in the caller's PCB. Only root may change them; anyone else
+fails with |ERR_PERM|. So the change is one-way: a process that has dropped
+to a nonzero uid fails the root check next time and can never climb back.
+
+@<Read and change the caller's identity@>=
+begin:
+  register $pcb = $5;
+  register $id = $6;
+  register $field = $7;
+  register $uid = $8;
+  register $test = $5;
+  syscallGetuid:
+  $state_addr = &CurrentPid;
+  $pcb = [$state_addr].o;
+  $pcb = call ProcessPcbAddr($pcb);
+  $pcb = $pcb + PCB_UID_OFF;
+  $result = [$pcb].o;
+
+  goto syscallReturn;
+
+  syscallGetgid:
+  $state_addr = &CurrentPid;
+  $pcb = [$state_addr].o;
+  $pcb = call ProcessPcbAddr($pcb);
+  $pcb = $pcb + PCB_GID_OFF;
+  $result = [$pcb].o;
+
+  goto syscallReturn;
+
+  syscallSetuid:
+  $id = $rBB;
+
+  $state_addr = &CurrentPid;
+  $pcb = [$state_addr].o;
+  $pcb = call ProcessPcbAddr($pcb);
+  $field = $pcb + PCB_UID_OFF;
+  $uid = [$field].o;
+
+  $result = -ERR_PERM;
+  $test = $uid cmp ROOT_UID;
+  goto syscallSetuidDone if $test is nonzero;
+  [$field].o = $id;
+  $result = 0;
+  syscallSetuidDone:
+  goto syscallReturn;
+
+  syscallSetgid:
+  $id = $rBB;
+
+  $state_addr = &CurrentPid;
+  $pcb = [$state_addr].o;
+  $pcb = call ProcessPcbAddr($pcb);
+  $field = $pcb + PCB_UID_OFF;
+  $uid = [$field].o;
+
+  $result = -ERR_PERM;
+  $trap_word = $uid cmp ROOT_UID;
+  goto syscallSetgidDone if $trap_word is nonzero;
+  $field = $pcb + PCB_GID_OFF;
+  [$field].o = $id;
+  $result = 0;
+  syscallSetgidDone:
+  goto syscallReturn;
+end
+
+@ |pledge| takes the mask of promises the process keeps, and the mask only ever
+tightens. An attempt to widen it is not an error but a kill, because it is
+exactly the misuse the mechanism exists to catch, and an error return would
+let a compromised program carry on.
+
+@<Give up classes of calls@>=
+begin:
+  register $keep = $6;
+  syscallPledge:
+  $keep = $rBB;
+  $result = call ProcessPledgeApply($keep);
+  goto syscallPledgeOk if $result is zero;
+
+  $state_addr = &CurrentPid;
+  $exit_pid = [$state_addr].o;
+  $exit_status = EXIT_STATUS_PLEDGE;
+  goto syscallExitCommon;
+
+  syscallPledgeOk:
+  goto syscallReturn;
+end
+
+@ |unveil| takes |{path, len, mode}| and adds the path to the caller's slice
+of the unveil table. A zero length seals the slice instead. A rejected call
+is an ordinary failure, as in OpenBSD: |ERR_PERM| for a sealed slice,
+|ERR_NOENT| for a path whose directory is missing, |ERR_NOTDIR| for one whose
+directory is a file, |ERR_BADNAME| for a last component that cannot be a
+name, and |ERR_NOSPC| when the slice is full. A missing last component is no
+error, also as in OpenBSD: the entry waits for the name.
+
+@<Narrow the visible file system@>=
+begin:
+  register $path = $8;
+  register $path_len = $4;
+  register $mode = $9;
+  syscallUnveil:
+  $state_addr = $rBB;
+  $path = [$state_addr].o;
+  $path_len = [$state_addr + 8].o;
+  $mode = [$state_addr + 16].o;
+
+  $result = call FsUnveilApply($path, $path_len, $mode);
+
+  goto syscallReturn;
+end
+
+@* System calls: sockets.
+
+Loopback sockets are a pair of pipes with a port table in front. Their
+calls, numbered 63 to 67, are declared with them in {\it Loopback sockets\/},
+and the codes each call fails with are given there with its procedure.
+|socket| takes no argument and returns the descriptor. |bind| and |connect|
+take |{fd, port}|, |listen| takes |{fd, backlog}|, and the three return 0.
+|accept| takes the descriptor in |rBB| and, with nothing waiting, parks inside
+|SocketAccept| and re-runs the |TRAP| on waking, the way a read from an empty
+pipe does inside |FsRead|.
+
+@<Socket system calls@>=
+begin:
+  register $fd = $8;
+  register $port = $9;
+  register $backlog = $9;
+  syscallSocket:
+  $result = call FsSocket();
+
+  @<Smoke hook: record syscall socket fd@>
+
+  goto syscallReturn;
+
+  syscallBind:
+  $state_addr = $rBB;
+  $fd = [$state_addr].o;
+  $port = [$state_addr + 8].o;
+
+  $result = call FsBind($fd, $port);
+
+  @<Smoke hook: record syscall socket bind err@>
+
+  goto syscallReturn;
+
+  syscallListen:
+  $state_addr = $rBB;
+  $fd = [$state_addr].o;
+  $backlog = [$state_addr + 8].o;
+
+  $result = call FsListen($fd, $backlog);
+
+  @<Smoke hook: record syscall socket listen err@>
+
+  goto syscallReturn;
+
+  syscallConnect:
+  $state_addr = $rBB;
+  $fd = [$state_addr].o;
+  $port = [$state_addr + 8].o;
+
+  $result = call FsConnect($fd, $port);
+
+  @<Smoke hook: record syscall socket connect err@>
+
+  goto syscallReturn;
+
+  syscallAccept:
+  $fd = $rBB;
+
+  $result = call SocketAccept($fd);
+
+  @<Smoke hook: record syscall socket accept fd@>
+
+  goto syscallReturn;
+end
+
+@* System calls: console bytes and flat names.
+
+Five calls give the simplest access there is: one byte at a time to and from
+the console, and files in the root directory, named by a flat name or found by
+their index. |write| sends the one byte in |rBB| to the console and returns 1.
+|read| returns one byte from the console, blocking inside |TtyReadOrBlock| if
+there is none. |open| and |fremove| take |{name, len}| for a flat name, one
+without slashes. |readdir| takes |{index, buf}| and reads entry number
+|index| of the root directory.
+
+|open| opens for reading only, and so needs no more than the promise |RPATH|.
+Its descriptor reads the file; a write through it fails with |ERR_BADF|, as
+it does on any description that grants no write. If the file's mode does not
+let the caller read it, the open fails with |ERR_ACCES|. A process that wants
+to write a file opens it with |openpath|.
+
+@<Constants@>=
+const SYS_WRITE = 1;        # write one byte to the console
+const SYS_READ = 2;         # read one byte from the console
+const SYS_OPEN = 3;         # open a flat name for reading
+const SYS_FREMOVE = 8;      # remove a flat name
+const SYS_READDIR = 11;     # read a root-directory entry by index
+
+@ @<Console-byte and flat-name system calls@>=
+begin:
+  register $byte = $0;
+  register $name = $8;
+  register $name_len = $4;
+  register $entry_index = $8;
+  register $buf = $4;
+  syscallWrite:
+  $byte = $rBB;
+  $byte = $byte & #FF;
+  call ConsoleWriteByte($byte);
+
+  $result = 1;
+  goto syscallReturn;
+
+  syscallRead:
+  $result = call TtyReadOrBlock();
+
+  goto syscallReturn;
+
+  syscallOpen:
+  $state_addr = $rBB;
+  $name = [$state_addr].o;
+  $name_len = [$state_addr + 8].o;
+
+  @<Smoke hook: record syscall open name addr and name len@>
+
+  $result = call FsOpen($name, $name_len);
+  $result = call FsOpenNarrow($result, FS_PERM_R);
+
+  @<Smoke hook: record the descriptor returned by open@>
+  goto syscallReturn;
+
+  syscallFremove:
+  $state_addr = $rBB;
+  $name = [$state_addr].o;
+  $name_len = [$state_addr + 8].o;
+
+  $result = call FsRemove($name, $name_len);
+  @<Smoke hook: record syscall fremove err@>
+
+  goto syscallReturn;
+
+  syscallReaddir:
+  $state_addr = $rBB;
+  $entry_index = [$state_addr].o;
+  $buf = [$state_addr + 8].o;
+
+  @<Smoke hook: record syscall readdir idx and buf@>
+
+  $result = call VmUserRecordReady($buf, FS_DIR_ENTRY_SIZE, 1);
+  goto syscallFault if $result is zero;
+  $result = call FsReadDir($entry_index, $buf);
+
+  @<Smoke hook: record the result and fields of readdir@>
+
+  goto syscallReturn;
+end
+
+@* The simulator's I/O traps.
+
+The stock MMIX simulator gives programs a handful of I/O calls through
+|TRAP 0|, with the operation in the |Y| byte: |Fopen|, |Fputs|, |Fread| and so
+on. Supporting them lets programs written for the simulator, the assembler and
+the other host tools among them, run under NNIX unchanged. The shims follow
+the simulator's conventions exactly rather than ours: the file handle is the
+|Z| byte, the argument arrives in |$255|, either directly or as a pointer to a
+frame, and the result goes back to |$255|. Errors follow the simulator too:
+$-1$ for most calls and $-1-\hbox{count}$ for |Fread| and |Fwrite|.
+
+The simulator's calls are a second door into the same kernel, so they pass the
+same pledge and unveil gates. Under a pledge, every call on an open handle
+needs |STDIO|, and |Fopen| needs the path promises of its mode: |RPATH| to
+read, |WPATH| and |CPATH| to write, since a writing mode creates the file it
+misses, and all three for the mode that does both. A violation kills, as it
+does for a system call. |Fopen| names a file in the root directory by a flat
+name, as |SYS_OPEN| does. So a process that has called |unveil| is refused
+it, with the simulator's $-1$, just as it is refused |SYS_OPEN|. The handles
+it already holds go on working. |Halt| is an exit, which no gate holds back.
+
+@<Constants@>=
+const SIM_HALT = 0;
+const SIM_FOPEN = 1;
+const SIM_FCLOSE = 2;
+const SIM_FREAD = 3;
+const SIM_FGETS = 4;
+const SIM_FGETWS = 5;
+const SIM_FWRITE = 6;
+const SIM_FPUTS = 7;
+const SIM_FPUTWS = 8;
+const SIM_FSEEK = 9;
+const SIM_FTELL = 10;
+const SIM_FPUTS_MAX = 256;
+
+@ The |Fopen| modes, from {\tt mmix-sim.w}. The three that write make the shim
+create a missing file, which is what lets a redirection like {\tt compiler > x}
+work.
+
+@<Constants@>=
+const SIM_FOPEN_MODE_TEXTREAD = 0;
+const SIM_FOPEN_MODE_TEXTWRITE = 1;
+const SIM_FOPEN_MODE_BINREAD = 2;
+const SIM_FOPEN_MODE_BINWRITE = 3;
+const SIM_FOPEN_MODE_BINRW = 4;
+
+@ @<Run a simulator I/O trap@>=
+begin:
+  @<Choose the simulator operation@>
+  @<Simulator Fputs@>
+  @<Simulator Fwrite and Fread@>
+  @<Simulator Fgets@>
+  @<Simulator Fopen and Fclose@>
+  @<Simulator Fseek and Ftell@>
+  @<Simulator Halt@>
+end
+
+@ The gates take their bytes from the call's row of |SimGates|, the frame
+first, then the promise, then the path. |Fopen|'s promise is |GATE_ASKED|:
+|FsSimOpenAccess| turns its mode into the access it asks for, the same
+decoding the open itself uses, and the access says which promises it needs.
+Dispatch then takes the file handle, the |Z| byte, into |$handle|, which is
+|$7|, where every arm finds it, and jumps through the call's entry in
+|SimTargets|. The wide-character calls are not supported; they fail with
+|ERR_NOSYS|, like any unknown call.
+
+@<Choose the simulator operation@>=
+register $handle = $7;
+CheckSimTrap:
+$trap_word = $rXX;
+$trap_tmp = 8;
+$trap_word = $trap_word >>u $trap_tmp;
+$trap_tmp = $trap_word & #FF;
+$trap_word = $trap_tmp cmp SIM_COUNT;
+$trap_tmp = SIM_COUNT if $trap_word is nonneg;
+$gate = &SimGates;
+$row = $trap_tmp << 2;
+$gate = $gate + $row;
+
+$shape = [$gate].bu;
+$result = call TrapFrameOk($shape);
+goto simRefuse if $result is zero;
+
+$promise = [$gate + 1].bu;
+$trap_word = $promise cmp GATE_ASKED;
+goto simPledge if $trap_word is nonzero;
+$state_addr = $rBB;
+$asked = [$state_addr + 8].o;
+$asked = call FsSimOpenAccess($asked);
+$promise = PLEDGE_RPATH;
+$trap_word = $asked & FS_PERM_W;
+goto simPledge if $trap_word is zero;
+$promise = PLEDGE_WPATH | PLEDGE_CPATH;
+$trap_word = $asked & FS_PERM_R;
+goto simPledge if $trap_word is zero;
+$promise = $promise | PLEDGE_RPATH;
+simPledge:
+$given_up = call TrapPromisesGivenUp();
+$trap_word = $promise & $given_up;
+goto pledgeKill if $trap_word is nonzero;
+
+$want = [$gate + 2].bu;
+goto simGateDone if $want is zero;
+$restricted = call TrapUnveiled();
+goto simRefuse if $restricted is nonzero;
+simGateDone:
+$trap_word = $rXX;
+$handle = $trap_word & #FF;
+$arm = SimTargetsAddr;
+$index = $trap_tmp << 3;
+$arm = [$arm + $index].o;
+goto [$arm];
+
+@ |SimTargets| follows the |SYSCALL_COUNT| arms of |SyscallTargets| and its
+extra row, so dispatch finds it at a fixed address too, |SimTargetsAddr|.
+
+@<Constants@>=
+const SimTargetsAddr = SyscallTargetsAddr + 8 * SYSCALL_COUNT + 8;
+
+@ |Fputs| writes a zero-terminated string, at most |SIM_FPUTS_MAX| bytes. Its
+length is unknown until the scan finds the zero, so the scan checks each page
+as it enters it, the first byte's page included.
+
+@<Simulator Fputs@>=
+register $str = $5;
+register $len = $6;
+register $byte = $8;
+simFputs:
+$str = $rBB;
+$len = 0;
+
+simFputsLenLoop:
+$state_addr = $str + $len;
+goto simFputsCheck if $len is zero;
+$trap_word = PAGE_SIZE - 1;
+$trap_word = $state_addr & $trap_word;
+goto simFputsByte if $trap_word is nonzero;
+simFputsCheck:
+$result = call VmUserBufferReady($state_addr, 1, 0);
+goto simRefuse if $result is zero;
+simFputsByte:
+$byte = [$state_addr].bu;
+goto simFputsCall if $byte is zero;
+$trap_word = SIM_FPUTS_MAX;
+$trap_tmp = $len cmp $trap_word;
+goto simFputsCall if $trap_tmp is nonneg;
+$len = $len + 1;
+goto simFputsLenLoop;
+
+simFputsCall:
+$result = call FsWrite($handle, $str, $len);
+
+@<Smoke hook: record sim fputs ret@>
+
+goto syscallReturn;
+
+@ |Fwrite| and |Fread| take |{buf, count}| and return the count transferred
+{\it less\/} the count requested, so 0 means complete and a negative value a
+short transfer or the end of the file. Programs rely on exactly that.
+
+@<Simulator Fwrite and Fread@>=
+register $buf = $5;
+register $count = $6;
+simFwrite:
+$state_addr = $rBB;
+$buf = [$state_addr].o;
+$count = [$state_addr + 8].o;
+$result = call VmUserBufferReady($buf, $count, 0);
+goto simRefuse if $result is zero;
+$result = call FsWrite($handle, $buf, $count);
+$result = -1 if $result is neg;
+$result = $result - $count;
+
+@<Smoke hook: record sim fwrite ret@>
+
+goto syscallReturn;
+
+simFread:
+$state_addr = $rBB;
+$buf = [$state_addr].o;
+$count = [$state_addr + 8].o;
+$result = call VmUserBufferOk($buf, $count, 1);
+goto simRefuse if $result is zero;
+$result = call FsRead($handle, $buf, $count);
+@<Smoke hook: save the simulator fread byte count@>
+$result = -1 if $result is neg;
+$result = $result - $count;
+
+@<Smoke hook: record the simulator fread result and first byte@>
+
+goto syscallReturn;
+
+@ |Fgets| takes |{buf, size}|, reads up to a newline or |size|$-1$ bytes,
+terminates the string, and returns the number of bytes stored. Even an empty
+string stores its terminator, so a size below 1 is refused.
+
+@<Simulator Fgets@>=
+register $line = $6;
+register $size = $5;
+simFgets:
+$state_addr = $rBB;
+$line = [$state_addr].o;
+$size = [$state_addr + 8].o;
+goto simRefuse if $size is nonpos;
+$result = call VmUserBufferReady($line, $size, 1);
+goto simRefuse if $result is zero;
+$result = call FsSimGets($handle, $line, $size);
+@<Smoke hook: record sim fgets ret@>
+goto syscallReturn;
+
+@ |Fopen| takes |{name, mode}|, where the name is a NUL-terminated flat name
+in the root directory. It binds the descriptor number in the trap's |Z| byte
+and returns zero on success. Writing modes create a missing file and truncate
+an existing one. The open-file description keeps only the access the mode
+asks for.
+
+@<Simulator Fopen and Fclose@>=
+register $name = $5;
+register $mode = $6;
+simFopen:
+$state_addr = $rBB;
+$name = [$state_addr].o;
+$mode = [$state_addr + 8].o;
+$result = call FsSimOpen($name, $mode, $handle);
+@<Smoke hook: record the simulator fopen descriptor@>
+goto syscallReturn;
+
+simFclose:
+$result = call FsClose($handle);
+$result = -1 if $result is neg;
+
+@<Smoke hook: record sim fclose err@>
+
+goto syscallReturn;
+
+@ @<Simulator Fseek and Ftell@>=
+register $offset = $5;
+simFseek:
+$offset = $rBB;
+$result = call FsSimSeek($handle, $offset);
+$result = -1 if $result is neg;
+
+@<Smoke hook: record sim fseek ret@>
+
+goto syscallReturn;
+
+simFtell:
+$result = call FsTell($handle);
+$result = -1 if $result is neg;
+
+@<Smoke hook: record sim ftell ret@>
+
+goto syscallReturn;
+
+@ A simulator |Halt| means the program is finished. When the shell has forked
+and exec'd a simulator program such as the assembler, that halt must end only
+its own process, with the |Z| byte as the exit status, and leave the parent
+running. Only an unrestricted pid 0, which runs a program alone on the
+machine over the static page table, really halts the machine. A confined
+pid 0 exits through the same teardown as every other process, so Halt cannot
+evade its pledge. The status needs no move: |$handle| and |$exit_status| are
+both |$7|.
+
+@<Simulator Halt@>=
+simHalt:
+$state_addr = &CurrentPid;
+$exit_pid = [$state_addr].o;
+goto simHaltExit if $exit_pid is nonzero;
+$given_up = call TrapPromisesGivenUp();
+goto simHaltExit if $given_up is nonzero;
+$restricted = call TrapUnveiled();
+goto simHaltExit if $restricted is nonzero;
+goto syscallHaltKernel;
+simHaltExit:
+goto syscallExitCommon;

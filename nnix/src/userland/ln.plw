@@ -1,0 +1,53 @@
+@* ln: give a file a second name.
+
+|ln| makes |argv[2]| another name, a hard link, for the file that |argv[1]|
+names, with the library's |Link|. The two names then reach one file, which
+is why |cp| and |mv| compare files and not spellings. Like |mkdir|, it exits
+with status~0 on success, and otherwise prints |!| and exits with status~1.
+
+@<Program@>=
+@<Declare ln constants@>
+data $DataBase:
+  @<Reserve ln static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-argv.plw";
+include "lib/stdlib-path.plw";
+@<Define ln procedures@>
+
+@<Declare ln constants@>=
+const SYS_HALT   = 0;
+const LN_RC_OK   = 0;
+const LN_RC_FAIL = 1;
+
+@<Reserve ln static data@>=
+byte FailText "!\n", 0;
+
+@<Define ln procedures@>=
+def ProgramMain():
+  register $argc, $oldPath, $oldLen, $newPath, $newLen, $rc, $tmp;
+
+  $argc = call StdlibArgv_Argc();
+  $tmp = $argc cmp 3;
+  goto lnFail if $tmp is neg;
+
+  $oldPath = call StdlibArgv_Argv(1);
+  $oldLen = call StdlibArgv_ArgvLen(1);
+  $newPath = call StdlibArgv_Argv(2);
+  $newLen = call StdlibArgv_ArgvLen(2);
+
+  $rc = call StdlibPath_Link($oldPath, $oldLen, $newPath, $newLen);
+  goto lnFail if $rc is neg;
+
+  call StdlibCore_Exit(LN_RC_OK);
+  return;
+
+  lnFail:
+  call StdlibCore_Puts(&FailText, len FailText);
+  call StdlibCore_Exit(LN_RC_FAIL);
+  return;
+end

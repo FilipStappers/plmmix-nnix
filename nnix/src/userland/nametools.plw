@@ -1,0 +1,55 @@
+@* mkdir, rm and rmdir: make and remove a name.
+
+Three commands each make one change to the name tree, at the path that
+|argv[1]| gives. |mkdir| makes a directory there, |rm| removes the name, and
+|rmdir| removes a directory. Each is a single call of the library, so the
+three are one program, written once here, with the call left open: the
+procedure |NameCall| takes the path and answers what the call answered, and
+each command below is this program together with its own |NameCall|. A
+command exits with status~0 when its call succeeds. When there is no argument
+or the call fails, it prints |!| and exits with status~1.
+
+@<Program@>=
+@<Declare name-tool constants@>
+data $DataBase:
+  @<Reserve name-tool static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-argv.plw";
+include "lib/stdlib-path.plw";
+@<Define name-tool procedures@>
+
+@<Declare name-tool constants@>=
+const SYS_HALT     = 0;
+const NAME_RC_OK   = 0;
+const NAME_RC_FAIL = 1;
+
+@<Reserve name-tool static data@>=
+byte FailText "!\n", 0;
+
+@<Define name-tool procedures@>=
+def ProgramMain():
+  register $argc, $path, $plen, $rc, $tmp;
+
+  $argc = call StdlibArgv_Argc();
+  $tmp = $argc cmp 2;
+  goto Fail if $tmp is neg;
+
+  $path = call StdlibArgv_Argv(1);
+  $plen = call StdlibArgv_ArgvLen(1);
+
+  $rc = call NameCall($path, $plen);
+  goto Fail if $rc is neg;
+
+  call StdlibCore_Exit(NAME_RC_OK);
+  return;
+
+  Fail:
+  call StdlibCore_Puts(&FailText, len FailText);
+  call StdlibCore_Exit(NAME_RC_FAIL);
+  return;
+end

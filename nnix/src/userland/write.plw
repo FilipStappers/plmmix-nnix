@@ -1,0 +1,88 @@
+@* write: make a file from words.
+
+|write| makes the file that |argv[1]| names hold the remaining arguments,
+separated by single spaces and followed by a newline; |write f| alone leaves
+|f| holding one newline. It empties or creates the file with |Replace|, as
+|cp| does, opens it, and writes each word, space and newline with its own
+|Write|. With no argument, or when a write falls short or the file will not
+open or close, it prints |!| and exits with status~1.
+
+@<Program@>=
+@<Declare write constants@>
+data $DataBase:
+  @<Reserve write static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-argv.plw";
+@<Define write procedures@>
+
+@<Declare write constants@>=
+const SYS_HALT      = 0;
+const WRITE_RC_OK   = 0;
+const WRITE_RC_FAIL = 1;
+
+@<Reserve write static data@>=
+byte FailText "!\n", 0;
+byte Space " ", 0;
+byte Newline "\n", 0;
+
+@<Define write procedures@>=
+def ProgramMain():
+  register $argc, $fd, $index, $path, $pathLen, $argp, $argLen, $count, $tmp;
+
+  $argc = call StdlibArgv_Argc();
+  $tmp = $argc cmp 2;
+  goto Fail if $tmp is neg;
+
+  $path = call StdlibArgv_Argv(1);
+  $pathLen = call StdlibArgv_ArgvLen(1);
+
+  $count = call StdlibFile_Replace($path, $pathLen);
+  goto Fail if $count is neg;
+
+  $fd = call StdlibFile_OpenPath($path, $pathLen, OPEN_W);
+  goto Fail if $fd is neg;
+
+  $index = 2;
+
+  ArgLoop:
+  $tmp = $index cmp $argc;
+  goto EndLine if $tmp is nonneg;
+
+  $argp = call StdlibArgv_Argv($index);
+  $argLen = call StdlibArgv_ArgvLen($index);
+  $count = call StdlibFile_Write($fd, $argp, $argLen);
+  $tmp = $count cmp $argLen;
+  goto CloseFail if $tmp is nonzero;
+
+  $index = $index + 1;
+  $tmp = $index cmp $argc;
+  goto ArgLoop if $tmp is nonneg;
+
+  $count = call StdlibFile_Write($fd, &Space, len Space);
+  $tmp = $count cmp len Space;
+  goto CloseFail if $tmp is nonzero;
+  goto ArgLoop;
+
+  EndLine:
+  $count = call StdlibFile_Write($fd, &Newline, len Newline);
+  $tmp = $count cmp len Newline;
+  goto CloseFail if $tmp is nonzero;
+  $count = call StdlibFile_Close($fd);
+  goto Fail if $count is neg;
+  call StdlibCore_Exit(WRITE_RC_OK);
+  return;
+
+  CloseFail:
+  $count = call StdlibFile_Close($fd);
+
+  Fail:
+  call StdlibCore_Puts(&FailText, len FailText);
+  call StdlibCore_Exit(WRITE_RC_FAIL);
+  return;
+end

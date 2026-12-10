@@ -1,0 +1,75 @@
+@* nnix stdlib: loopback socket operations.
+
+This module wraps the five calls of {\it Loopback sockets\/}, the
+connections that the window server and its clients, the terminal among them,
+talk over. |Socket| makes a socket, |Bind| claims a port for it, |Listen|
+makes it accept connections, |Accept| takes the next connection waiting on
+a listener, and |Connect| joins a socket to a listener. A port is a bare
+number, and a connected socket reads and writes as a pipe end does.
+
+@<Program@>=
+@<Declare socket stdlib constants@>
+@<stdlib-socket procedures@>
+
+@ |Socket| returns the descriptor of a new socket.
+
+@<stdlib-socket procedures@>=
+def StdlibSocket_Socket() -> $fd:
+  $fd = syscall SYS_SOCKET();
+  return $fd;
+end
+
+@ @<Declare socket stdlib constants@>=
+const SYS_SOCKET  = 63;
+
+@ |Bind| claims |$port| for the socket, and a |$port| of zero asks for the
+lowest free one. A port that is taken fails with |ERR_ADDRINUSE|.
+
+@<stdlib-socket procedures@>=
+def StdlibSocket_Bind($fd, $port) -> $rc:
+  $rc = syscall SYS_BIND($fd, $port);
+  return $rc;
+end
+
+@ @<Declare socket stdlib constants@>=
+const SYS_BIND    = 64;
+
+@ |Listen| makes a bound socket a listener. The kernel ignores |$backlog|:
+every listener queues the same number of connections.
+
+@<stdlib-socket procedures@>=
+def StdlibSocket_Listen($fd, $backlog) -> $rc:
+  $rc = syscall SYS_LISTEN($fd, $backlog);
+  return $rc;
+end
+
+@ @<Declare socket stdlib constants@>=
+const SYS_LISTEN  = 65;
+
+@ |Accept| takes a queued connection and returns a descriptor for it.
+The listener stays open for the next one. With an empty queue a blocking
+listener waits and a nonblocking listener returns $-$|ERR_AGAIN|.
+
+@<stdlib-socket procedures@>=
+def StdlibSocket_Accept($fd) -> $newFd:
+  $newFd = syscall SYS_ACCEPT($fd);
+  return $newFd;
+end
+
+@ @<Declare socket stdlib constants@>=
+const SYS_ACCEPT  = 66;
+
+@ |Connect| joins a socket that is neither bound nor listening to the
+listener on |$port|. It never waits: it fails at once with
+|ERR_CONNREFUSED| when nothing listens on the port, and with |ERR_AGAIN|
+when the listener's queue is full, so a client that wants to wait for its
+server must try again.
+
+@<stdlib-socket procedures@>=
+def StdlibSocket_Connect($fd, $port) -> $rc:
+  $rc = syscall SYS_CONNECT($fd, $port);
+  return $rc;
+end
+
+@ @<Declare socket stdlib constants@>=
+const SYS_CONNECT = 67;

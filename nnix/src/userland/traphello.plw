@@ -1,0 +1,43 @@
+@* traphello: one byte through a bare trap.
+
+|traphello| writes the letter |H| and a newline to the console and exits with
+status~0. It is as small as a program that does something visible can be,
+and it shows the simplest form of a system call. A program asks for a call
+with |trap 1, 0, n|: an |X| byte of 1 marks the trap as a system call, and
+|n| in the |Z| byte names the call. The kernel finds the caller's |$255| in
+|rBB|, as {\it The forced-trap handler\/} describes, and a call that takes a
+single argument takes it from there directly. |write| of {\it System calls:
+console bytes and flat names\/} sends the one byte in |$255| to the console,
+and |exit| of {\it System calls: processes\/} ends the process with the
+status in |$255|.
+
+Since no argument lies in memory, the program has no data at all. Its image
+is one page of code and lists no global registers, and the loader of {\it
+Exec loader\/} starts it at |main|.
+
+@<Program@>=
+@<Declare traphello constants@>
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+@<Define traphello procedures@>
+
+@<Declare traphello constants@>=
+const SYS_HALT  = 0;
+const SYS_WRITE = 1;
+const SYS_EXIT  = 16;
+const HELLO_BYTE = #48;
+const HELLO_LF   = #0A;
+const HELLO_RC   = 0;
+
+@<Define traphello procedures@>=
+def ProgramMain():
+  $255 = HELLO_BYTE;
+  trap 1, 0, SYS_WRITE;
+  $255 = HELLO_LF;
+  trap 1, 0, SYS_WRITE;
+  $255 = HELLO_RC;
+  trap 1, 0, SYS_EXIT;
+  return;
+end

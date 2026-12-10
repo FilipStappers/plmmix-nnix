@@ -1,0 +1,43 @@
+@* sync: write the dirty buffers to the disk.
+
+|sync| asks the kernel to write every dirty block of the buffer cache to the
+disk, with the |sync| system call of {\it System calls: descriptors\/},
+which it makes with a |syscall| statement of its own rather than include the
+whole process module for one wrapper. It exits with status~0 on success, and
+otherwise prints |!| and exits with status~1.
+
+@<Program@>=
+@<Declare local constants@>
+data $DataBase:
+  @<Reserve static data for sync@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+@<Define sync procedures@>
+
+@<Declare local constants@>=
+const SYS_HALT     = 0;
+const SYS_SYNC     = 30;
+const SYNC_RC_OK   = 0;
+const SYNC_RC_FAIL = 1;
+
+@<Reserve static data for sync@>=
+byte FailText "!\n", 0;
+
+@<Define sync procedures@>=
+def ProgramMain():
+  register $rc;
+
+  $rc = syscall SYS_SYNC();
+  goto Fail if $rc is neg;
+  call StdlibCore_Exit(SYNC_RC_OK);
+  return;
+
+  Fail:
+  call StdlibCore_Puts(&FailText, len FailText);
+  call StdlibCore_Exit(SYNC_RC_FAIL);
+  return;
+end

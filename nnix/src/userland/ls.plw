@@ -1,0 +1,110 @@
+@* ls: list a directory.
+
+|ls| prints the names in the directory that |argv[1]| names, or in the
+working directory when there is no argument, one name to a line. It opens
+the directory like a file and calls |ReadDirFd| until it answers zero; each
+call copies the next entry into |DirEntBuf| and moves the descriptor's cursor
+past it, as {\it Reading\/} describes. More than one argument, or a failure
+opening, reading or closing the directory or writing its names, prints |!|
+and exits with status~1.
+
+@<Program@>=
+@<Declare ls constants@>
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-argv.plw";
+include "lib/stdlib-dir.plw";
+data $DataBase:
+  @<Reserve ls static data@>
+end
+@<Define ls procedures@>
+
+@<Declare ls constants@>=
+const SYS_HALT    = 0;
+const LS_RC_OK    = 0;
+const LS_RC_FAIL  = 1;
+
+@ |DirEntBuf| takes one whole entry, |DIR_ENT_SIZE| bytes, as |ReadDirFd|
+writes it. |LsBuildLine| copies the name into |LineBuf|, which holds the
+longest name and a newline, and adds the newline.
+
+@<Reserve ls static data@>=
+reserve DirEntBuf DIR_ENT_SIZE;
+reserve LineBuf DIR_NAME_MAX + 1;
+byte FailText "!\n", 0;
+byte CurrentPath ".", 0;
+
+@<Define ls procedures@>=
+def LsBuildLine() -> $outLen:
+  register $dst, $name, $idx, $byte, $tmp;
+  $dst = &LineBuf;
+  $outLen = 0;
+  $name = &DirEntBuf;
+  $name = $name + DIR_ENT_NAME_OFF;
+  $idx = 0;
+
+  NameLoop:
+  $tmp = $idx cmp DIR_NAME_MAX;
+  goto BuildDone if $tmp is nonneg;
+  $tmp = $name + $idx;
+  $byte = [$tmp].bu;
+  goto BuildDone if $byte is zero;
+  [$dst].bu = $byte;
+  $dst = $dst + 1;
+  $outLen = $outLen + 1;
+  $idx = $idx + 1;
+  goto NameLoop;
+
+  BuildDone:
+  $byte = #0A;
+  [$dst].bu = $byte;
+  $outLen = $outLen + 1;
+  return $outLen;
+end
+
+def ProgramMain():
+  register $argc, $path, $plen, $fd, $inum, $lineLen, $tmp;
+
+  $argc = call StdlibArgv_Argc();
+  $path = &CurrentPath;
+  $plen = len CurrentPath;
+
+  $tmp = $argc cmp 2;
+  goto Open if $tmp is neg;
+  goto UseArg if $tmp is zero;
+  goto Fail;
+
+  UseArg:
+  $path = call StdlibArgv_Argv(1);
+  $plen = call StdlibArgv_ArgvLen(1);
+
+  Open:
+  $fd = call StdlibFile_OpenPath($path, $plen, OPEN_R);
+  goto Fail if $fd is neg;
+
+  Loop:
+  $inum = call StdlibDir_ReadDirFd($fd, &DirEntBuf);
+  goto CloseFail if $inum is neg;
+  goto Done if $inum is zero;
+  $lineLen = call LsBuildLine();
+  $tmp = call StdlibCore_Puts(&LineBuf, $lineLen);
+  goto CloseFail if $tmp is neg;
+  goto Loop;
+
+  Done:
+  $tmp = call StdlibFile_Close($fd);
+  goto Fail if $tmp is neg;
+  call StdlibCore_Exit(LS_RC_OK);
+  return;
+
+  CloseFail:
+  call StdlibFile_Close($fd);
+  Fail:
+  call StdlibCore_Puts(&FailText, len FailText);
+  call StdlibCore_Exit(LS_RC_FAIL);
+  return;
+end

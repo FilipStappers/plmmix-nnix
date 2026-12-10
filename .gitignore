@@ -1,0 +1,27 @@
+# PL/MMIX build products
+plmmix/build/
+plmmix/examples/*.plm
+plmmix/examples/*.mms
+plmmix/examples/*.mmo
+plmmix/examples/*.tex
+plmmix/examples/*.pdf
+plmmix/examples/*.aux
+plmmix/examples/*.log
+plmmix/examples/*.out
+plmmix/examples/*.idx
+plmmix/examples/*.ilg
+plmmix/examples/*.ind
+plmmix/examples/*.toc
+
+# NNIX build products (build-sim.sh, build-kernel.sh)
+nnix/bin/
+nnix/build/
+nnix/sim/*.c
+nnix/sim/*.h
+nnix/sim/*.o
+nnix/sim/abstime
+nnix/sim/abstime.exe
+nnix/tools/*.c
+
+# the live disk, unpacked from nnix-disk.img.gz by run.sh
+nnix/image/nnix-disk.img

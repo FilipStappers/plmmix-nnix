@@ -1,0 +1,149 @@
+@* nnix stdlib: directory and stat helpers.
+
+This module reads directories and reports on paths. |ReadDirFd| reads the
+next entry of an open directory, |StatPath| and |StatFd| stat a file named
+by a path or open on a descriptor, and |GetCwd| reports the working
+directory. Two more, |SameObject| and |IsDir|, are built on |StatPath| and
+answer the two questions about a path that the copying and moving tools ask.
+
+@<Program@>=
+@<Declare dir stdlib constants@>
+data $DataBase:
+  @<Reserve dir stdlib data@>
+end
+@<stdlib-dir procedures@>
+
+@ |ReadDirFd| copies the next entry of the directory open on |$fd| to |$buf|,
+which must hold a whole entry, |DIR_ENT_SIZE| bytes: the inode number in the
+first octabyte, then at |DIR_ENT_NAME_OFF| the name, at most |DIR_NAME_MAX|
+bytes, and a zero byte. It returns the inode number, and zero at the end of
+the directory. The descriptor keeps the position, so the caller keeps none.
+|DIR_NAME_MAX| is the kernel's |FS_NAME_MAX|, and the two must agree.
+
+@<Declare dir stdlib constants@>=
+const DIR_NAME_MAX     = 255;
+const DIR_ENT_NAME_OFF = 8;
+const DIR_ENT_SIZE     = DIR_ENT_NAME_OFF + DIR_NAME_MAX + 1;
+
+@<stdlib-dir procedures@>=
+def StdlibDir_ReadDirFd($fd, $buf) -> $inum:
+  $inum = syscall SYS_READDIRFD($fd, $buf);
+  return $inum;
+end
+
+@ @<Declare dir stdlib constants@>=
+const SYS_READDIRFD = 22;
+
+@ |StatPath| fills the buffer with three octabytes, the inode number, the
+mode and the size, and returns zero. Paths on NNFS and RAMFS stat; device
+paths fail with |ERR_NOENT|. The buffer must be octabyte-aligned.
+
+@<stdlib-dir procedures@>=
+def StdlibDir_StatPath($path, $len, $buf) -> $rc:
+  $rc = syscall SYS_STATPATH($path, $len, $buf);
+  return $rc;
+end
+
+@ @<Declare dir stdlib constants@>=
+const SYS_STATPATH  = 27;
+
+@ |StatFd| fills the same record for a descriptor. It lets a copying
+program check the object it has opened even if someone renames the path.
+
+@<stdlib-dir procedures@>=
+def StdlibDir_StatFd($fd, $buf) -> $rc:
+  $rc = syscall SYS_STAT($fd, $buf);
+  return $rc;
+end
+
+@ @<Declare dir stdlib constants@>=
+const SYS_STAT      = 10;
+
+@ |GetCwd| writes the working directory's path, ended by a zero byte, into
+the |$len| bytes at |$buf|, and returns the path's length. A buffer too
+small for both fails with |ERR_RANGE|.
+
+@<stdlib-dir procedures@>=
+def StdlibDir_GetCwd($buf, $len) -> $count:
+  $count = syscall SYS_GETCWD($buf, $len);
+  return $count;
+end
+
+@ @<Declare dir stdlib constants@>=
+const SYS_GETCWD    = 31;
+
+@ A path is a spelling, not an object: |/a|, |a| from the root, and a hard link
+to the same file all name one inode, and a tool that removes its destination
+before writing it must not do so when the destination is the source.
+|SameObject| compares spellings first: two identical spellings name the same
+object, whether or not it exists. Otherwise it stats both paths and compares
+the inode numbers. There is one disk filesystem, and RAMFS uses a disjoint
+range of synthetic inode numbers, so every path that stats has an unambiguous
+identity. For different spellings, either stat failing means the paths
+compare unequal. The result is one for the same object and zero otherwise.
+The two stats go into buffers of the module's own, which |IsDir| shares.
+
+@<Reserve dir stdlib data@>=
+octa StdlibDirStatA 0,0,0;
+octa StdlibDirStatB 0,0,0;
+
+@<stdlib-dir procedures@>=
+def StdlibDir_SameObject($pathA, $lenA, $pathB, $lenB) -> $same:
+  register $rc, $i, $tmp, $byteA, $byteB, $inoA, $inoB;
+
+  $same = 1;
+  $tmp = $lenA cmp $lenB;
+  goto Inodes if $tmp is nonzero;
+  $i = 0;
+  Spell:
+  $tmp = $i cmp $lenA;
+  goto Done if $tmp is zero;
+  $byteA = [$pathA + $i].bu;
+  $byteB = [$pathB + $i].bu;
+  $tmp = $byteA cmp $byteB;
+  goto Inodes if $tmp is nonzero;
+  $i = $i + 1;
+  goto Spell;
+
+  Inodes:
+  $same = 0;
+  $rc = call StdlibDir_StatPath($pathA, $lenA, &StdlibDirStatA);
+  goto Done if $rc is neg;
+  $rc = call StdlibDir_StatPath($pathB, $lenB, &StdlibDirStatB);
+  goto Done if $rc is neg;
+  $inoA = [&StdlibDirStatA].o;
+  $inoB = [&StdlibDirStatB].o;
+  $tmp = $inoA cmp $inoB;
+  goto Done if $tmp is nonzero;
+  $same = 1;
+  Done:
+  return $same;
+end
+
+@ |IsDir| is one when the path names a directory, and zero when it names
+anything else or nothing.
+
+@<stdlib-dir procedures@>=
+def StdlibDir_IsDir($path, $len) -> $yes:
+  register $rc, $mode, $addr, $tmp;
+
+  $yes = 0;
+  $rc = call StdlibDir_StatPath($path, $len, &StdlibDirStatA);
+  goto Done if $rc is neg;
+  $addr = &StdlibDirStatA;
+  $addr = $addr + DIR_STAT_MODE_OFF;
+  $mode = [$addr].o;
+  $tmp = $mode cmp DIR_MODE_DIR;
+  goto Done if $tmp is nonzero;
+  $yes = 1;
+  Done:
+  return $yes;
+end
+
+@ The mode is the second octabyte of the stat record, and a directory's mode
+is one.
+
+@<Declare dir stdlib constants@>=
+# A stat buffer holds three octas: the inode number, the mode and the size.
+const DIR_STAT_MODE_OFF = 8;
+const DIR_MODE_DIR      = 1;

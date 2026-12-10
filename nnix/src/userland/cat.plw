@@ -1,0 +1,76 @@
+@* cat: copy a file to the output.
+
+|cat| copies the file that |argv[1]| names to its standard output. It opens
+the path, reads 32 bytes at a time into a buffer and writes each piece out
+with |Puts| until a read returns nothing, then closes the file and exits with
+status~0. With no argument it reads descriptor~0 instead, which is what makes
+|cat < file| work: the shell opens the file on descriptor~0 before the exec,
+and |cat| reads it through the descriptor it inherits. A failed open, read,
+write or close ends the program with status~1.
+
+@<Program@>=
+@<Declare cat constants@>
+data $DataBase:
+  @<Reserve cat static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-argv.plw";
+@<Define cat procedures@>
+
+@<Declare cat constants@>=
+const SYS_HALT     = 0;
+const STDIN_FD     = 0;
+const CAT_BUF_LEN  = 32;
+const CAT_RC_OK    = 0;
+const CAT_RC_FAIL  = 1;
+
+@<Reserve cat static data@>=
+reserve CatBuf CAT_BUF_LEN;
+
+@ A read that answers zero ends the copy. A failed read or write closes
+the input and exits with status~1. |Puts| writes each piece in full or
+reports a failure.
+
+@<Define cat procedures@>=
+def ProgramMain():
+  register $fd, $count, $argc, $path, $plen, $tmp;
+
+  $argc = call StdlibArgv_Argc();
+  $tmp = $argc cmp 2;
+  goto Stdin if $tmp is neg;
+
+  $path = call StdlibArgv_Argv(1);
+  $plen = call StdlibArgv_ArgvLen(1);
+
+  $fd = call StdlibFile_OpenPath($path, $plen, OPEN_R);
+  goto Fail if $fd is neg;
+  goto Loop;
+
+  Stdin:
+  $fd = STDIN_FD;
+
+  Loop:
+  $count = call StdlibFile_Read($fd, &CatBuf, CAT_BUF_LEN);
+  goto CopyFail if $count is neg;
+  goto Done if $count is zero;
+  $tmp = call StdlibCore_Puts(&CatBuf, $count);
+  goto CopyFail if $tmp is neg;
+  goto Loop;
+
+  Done:
+  $tmp = call StdlibFile_Close($fd);
+  goto Fail if $tmp is neg;
+  call StdlibCore_Exit(CAT_RC_OK);
+  return;
+
+  CopyFail:
+  call StdlibFile_Close($fd);
+  Fail:
+  call StdlibCore_Exit(CAT_RC_FAIL);
+  return;
+end

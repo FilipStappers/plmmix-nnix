@@ -1,0 +1,60 @@
+@* Heap backend: NNIX (|SYS_SBRK|). This file is concatenated onto
+|plmmix-compiler.plw| by the NNIX image build. It supplies the NNIX form of the
+two host/NNIX-divergent pieces, |HeapInit| and |HeapGrow|: it |sbrk|s the arena
+from the kernel incrementally. |HeapInit| claims one |HEAP_GROW_CHUNK|; |HeapGrow|
+claims more whenever |Alloc| would cross |$heap_limit|. NNIX backs heap pages
+lazily (zero-fill-on-demand), so each |sbrk| costs no image bytes and no eager
+frames --- only the pages the compiler actually touches fault in. The |SYS_SBRK|
+trap (|trap 1,0,34|) coexists with the compiler's sim-ABI I/O traps
+(|trap 0,FREAD/FWRITE,...|): the trap |X| operand is the ABI selector (0 = sim-ABI,
+1 = NNIX syscall), so the two never collide. See the ``|@* The heap allocator.|''
+section of |plmmix-compiler.plw|.
+
+@ The arena grows in steps of |HEAP_GROW_CHUNK|, one megabyte; |HEAP_GROW_MASK|
+is one less, so that adding it and clearing its bits rounds a request up to a
+whole step.
+
+@<Constants@>=
+const SYS_SBRK = 34;
+const HEAP_GROW_CHUNK = 1048576;   # 1 MB
+const HEAP_GROW_MASK  = 1048575;   # HEAP_GROW_CHUNK - 1
+
+@ The kernel grants the arena, so the data segment reserves nothing for it.
+
+@<Heap arena storage@>=
+# the arena is the heap that sbrk grants
+
+@ |HeapInit| (NNIX) --- claim the first |HEAP_GROW_CHUNK| from the kernel; the
+previous break, which |sbrk| answers in |$255|, is the arena base, which
+becomes the bump cursor, and the new break (base + chunk) is the initial
+|$heap_limit|.
+
+@<Procedures@>=
+def HeapInit():
+  $heap_next = syscall SYS_SBRK(HEAP_GROW_CHUNK);
+  $heap_limit = $heap_next + HEAP_GROW_CHUNK;
+  return;
+end
+
+@ |HeapGrow($needEnd)| (NNIX) --- extend the arena so |$heap_limit| reaches at
+least |$needEnd|. |Alloc| only calls this when |$needEnd > $heap_limit|, so the
+deficit is positive; round it up to a whole |HEAP_GROW_CHUNK| and |sbrk| that.
+A successful |sbrk| returns the previous break (a small positive vaddr); a
+failure -- the new break would pass |USER_HEAP_MAX| -- returns |-1| and moves
+nothing, so we test the sign and halt loudly rather than advancing |$heap_limit|
+past a break the kernel never granted.
+
+@<Procedures@>=
+def HeapGrow($needEnd):
+  register $deficit, $req, $ret;
+  $deficit = $needEnd - $heap_limit;
+  $req = $deficit + HEAP_GROW_MASK;
+  $req = $req andn HEAP_GROW_MASK;
+  $ret = syscall SYS_SBRK($req);
+  goto Fail if $ret is neg;
+  $heap_limit = $heap_limit + $req;
+  return;
+Fail:
+  call ErrHalt(&ErrHeapFull);
+  return;
+end

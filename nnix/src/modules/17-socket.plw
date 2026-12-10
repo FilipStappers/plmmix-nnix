@@ -1,0 +1,615 @@
+@* Loopback sockets.
+
+A pipe has no name, so its ends reach only the processes that inherit them
+through a fork. Two unrelated processes, such as a server and its clients,
+need a place to meet instead. A loopback stream socket@^loopback socket@>
+gives them one. One process {\it listens\/} on a {\it port\/}, a number from 1
+to 1023, and the other {\it connects\/} to that port. Two pipes carry the
+connection, one each way, so a connected socket reads and writes as a pipe end
+does. The chapter {\it Open files\/}, which follows, sends a socket's read,
+write and |poll| to its pipes. What a socket adds to the pipe chapter is
+the meeting: the table of ports, the listener's backlog of connections not yet
+accepted, and the park in |accept|.
+
+Sockets are loopback and stream only, and an address is a bare port number.
+|connect| never waits: it fails at once when nothing listens on the port or
+the listener's backlog is full.
+
+A socket is in one of four states. |socket| makes it {\it closed\/}; |bind|
+claims a port and makes it {\it bound\/}; |listen| makes a bound socket {\it
+listening\/}; |connect| makes a closed socket {\it connected\/}, and |accept|
+on a listener makes a new connected socket.
+
+@ Each socket has a 320-byte slot: a header of eight octabytes, then a backlog
+of 16 pairs of pipe ids. The first field, |SOCKET_REFS_OFF|, counts the
+descriptors that name the socket, and is zero exactly when the slot is free.
+A pipe marks a free slot with an in-use field, but a socket cannot use its
+state for that: a fresh socket is closed, which is state 0, and must still
+not look free to the next allocation. The port table holds one octabyte per
+port, naming the socket that owns it.
+
+@<Constants@>=
+const NUM_SOCKETS = 256;
+const SOCKET_BACKLOG_CAP = 16;            # pending (unaccepted) connections per listener
+const SOCKET_BACKLOG_MASK = SOCKET_BACKLOG_CAP - 1;
+const SOCKET_REFS_OFF = 0;                # descriptors naming the socket; 0 = free slot
+const SOCKET_STATE_OFF = 8;               # SOCK_CLOSED/BOUND/LISTENING/CONNECTED
+const SOCKET_PORT_OFF = 16;               # bound port, or SOCKET_NO_PORT
+const SOCKET_RD_PIPE_OFF = 24;            # pipe id this socket reads from (connected only)
+const SOCKET_WR_PIPE_OFF = 32;            # pipe id this socket writes to (connected only)
+const SOCKET_BACKLOG_HEAD_OFF = 40;       # listening only: ring head/tail into the backlog array
+const SOCKET_BACKLOG_TAIL_OFF = 48;
+const SOCKET_ACCEPT_WAITER_OFF = 56;      # count of processes parked in accept()
+const SOCKET_BACKLOG_OFF = 64;            # SOCKET_BACKLOG_CAP pairs of pipe ids
+const SOCKET_PAIR_SIZE = 16;
+const SOCKET_PAIR_RD_OFF = 0;             # the pipe the server reads
+const SOCKET_PAIR_WR_OFF = 8;             # the pipe the server writes
+const SOCKET_ENTRY_SIZE = SOCKET_BACKLOG_OFF + SOCKET_BACKLOG_CAP * SOCKET_PAIR_SIZE;
+
+const SOCK_CLOSED = 0;
+const SOCK_BOUND = 1;
+const SOCK_LISTENING = 2;
+const SOCK_CONNECTED = 3;
+
+const SOCKET_NO_WAITER = 0;
+const SOCKET_ERR_NONE = #FFFFFFFFFFFFFFFF;   # SocketAlloc's "pool is full" return
+
+const NUM_PORTS = 1024;
+const SOCKET_NO_PORT = 0;                 # no port: unbound, or "pick one" to bind
+
+@ The socket calls take the system-call numbers 63 to 67. The kernel's
+system-call dispatch hands them to the procedures of this chapter (see {\it
+System calls: sockets\/}).
+
+@<Constants@>=
+const SYS_SOCKET = 63;
+const SYS_BIND = 64;
+const SYS_LISTEN = 65;
+const SYS_ACCEPT = 66;
+const SYS_CONNECT = 67;
+
+@ The socket pool and the port table are bare reservations, zero in the loaded
+image like the pipe pool, and boot walks neither. The table must read free
+before anything is stored in it, so a zero entry has to mean free; but 0 is
+also a socket id. So the table stores the owner's id plus one. |FsBind| adds
+the one, |FsConnect| takes it off, and |SocketRelease| sets a freed port back
+to 0. The pool needs no such bias, since its free mark is a zero count.
+
+@<Kernel data@>=
+loc SocketPoolAddr;
+reserve NUM_SOCKETS * SOCKET_ENTRY_SIZE;
+loc PortTableAddr;
+reserve NUM_PORTS * 8;
+
+@<Smoke hook: the socket observation slots@>
+
+@ |SocketEntryAddr| turns a socket id into the kernel address of its slot, as
+|PipeEntryAddr| does for a pipe.
+
+@<Procedures@>=
+def SocketEntryAddr($id) -> $addr:
+  $addr = $id * SOCKET_ENTRY_SIZE;
+  $addr = $addr + SocketPoolAddr;
+  return $addr;
+end
+
+@ Two small procedures find things. |SocketPortCell| answers the address of a
+port's cell in the port table. The head and tail of a backlog run free, as a
+pipe's head and tail do, and are masked only to name a pair;
+|SocketBacklogPair| answers the address of the pair that a count |$n| names in
+the socket at |$entry|.
+
+@<Procedures@>=
+def SocketPortCell($port) -> $cell:
+  $cell = $port * 8;
+  $cell = $cell + PortTableAddr;
+  return $cell;
+end
+
+def SocketBacklogPair($entry, $n) -> $pair:
+  $pair = $n & SOCKET_BACKLOG_MASK;
+  $pair = $pair * SOCKET_PAIR_SIZE;
+  $pair = $pair + SOCKET_BACKLOG_OFF;
+  $pair = $pair + $entry;
+  return $pair;
+end
+
+@ Every socket call names its socket by descriptor, and works from one state
+of the socket. |SocketCheck| checks both before anything is read through the
+descriptor. It answers the socket id behind |$fd|, which is never negative,
+or an error. A descriptor that is out of range, closed, or of another kind
+gives $-$|ERR_BADF|. The kind matters, since a pipe's or a file's number in
+the descriptor's object field would otherwise be taken for a socket id. A
+socket whose state is not |$state| gives $-$|ERR_INVAL|.
+
+@<Procedures@>=
+def SocketCheck($fd, $state) -> $id:
+  register $addr, $sock, $tmp;
+
+  $id = -ERR_BADF;
+  $addr = call FsFdEntry($fd);
+  goto Done if $addr is zero;
+  $tmp = [$addr + FS_FD_KIND_OFF].o;
+  $tmp = $tmp cmp FD_KIND_SOCKET;
+  goto Done if $tmp is nonzero;
+  $sock = [$addr + FS_FD_INUM_OFF].o;
+  $id = -ERR_INVAL;
+  $addr = call SocketEntryAddr($sock);
+  $tmp = [$addr + SOCKET_STATE_OFF].o;
+  $tmp = $tmp cmp $state;
+  goto Done if $tmp is nonzero;
+  $id = $sock;
+
+  Done:
+  return $id;
+end
+
+@ A socket is one object however many descriptors name it: |dup|, |dup2| and
+a fork copy the descriptor, not the socket, and a |connect| or |listen|
+through one copy is seen through all of them. So the socket counts the
+descriptors that name it, and holds its pipe ends, backlog or port only once,
+however many there are. |FsFdAddRef| calls |SocketAddRef| for a copied
+descriptor, and |FsFdRelease| calls |SocketRelease| for a released one. Only the last release lets go: a connected socket gives up its
+two pipe ends, a listener its backlog and its port, and a bound socket its
+port. A closed socket holds nothing.
+
+@<Procedures@>=
+def SocketAddRef($id):
+  register $entry, $tmp;
+
+  $entry = call SocketEntryAddr($id);
+  $tmp = [$entry + SOCKET_REFS_OFF].o;
+  $tmp = $tmp + 1;
+  [$entry + SOCKET_REFS_OFF].o = $tmp;
+  return;
+end
+
+def SocketRelease($id):
+  register $entry, $state, $tmp;
+
+  $entry = call SocketEntryAddr($id);
+  $tmp = [$entry + SOCKET_REFS_OFF].o;
+  $tmp = $tmp - 1;
+  [$entry + SOCKET_REFS_OFF].o = $tmp;
+  goto Done if $tmp is nonzero;
+
+  $state = [$entry + SOCKET_STATE_OFF].o;
+  $tmp = $state cmp SOCK_CONNECTED;
+  goto NotConnected if $tmp is nonzero;
+  $tmp = [$entry + SOCKET_RD_PIPE_OFF].o;
+  call PipeReleaseFd($tmp, FD_KIND_PIPE_RD);
+  $tmp = [$entry + SOCKET_WR_PIPE_OFF].o;
+  call PipeReleaseFd($tmp, FD_KIND_PIPE_WR);
+  goto Done;
+
+  NotConnected:
+  $tmp = $state cmp SOCK_CLOSED;
+  goto Done if $tmp is zero;
+  $tmp = $state cmp SOCK_LISTENING;
+  goto FreePort if $tmp is nonzero;
+  call SocketDrainBacklog($entry);
+  FreePort:
+  $tmp = [$entry + SOCKET_PORT_OFF].o;
+  $tmp = call SocketPortCell($tmp);
+  [$tmp].o = 0;
+
+  Done:
+  return;
+end
+
+@ |SocketAlloc| scans for a free slot and claims it with a count of one, for
+the descriptor its caller is about to claim. It resets the slot's fields to a
+fresh closed socket with no port, no waiter and an empty backlog. It returns
+|SOCKET_ERR_NONE| when the pool is full.
+
+@<Procedures@>=
+def SocketAlloc() -> $id:
+  register $i, $entry, $refs, $tmp;
+
+  $i = 0;
+  Scan:
+  $tmp = $i cmp NUM_SOCKETS;
+  goto Full if $tmp is zero;
+
+  $entry = call SocketEntryAddr($i);
+  $refs = [$entry + SOCKET_REFS_OFF].o;
+  goto Claim if $refs is zero;
+
+  $i = $i + 1;
+  goto Scan;
+
+  Claim:
+  [$entry + SOCKET_REFS_OFF].o = 1;
+  $tmp = SOCK_CLOSED;
+  [$entry + SOCKET_STATE_OFF].o = $tmp;
+  $tmp = SOCKET_NO_PORT;
+  [$entry + SOCKET_PORT_OFF].o = $tmp;
+  $tmp = SOCKET_NO_WAITER;
+  [$entry + SOCKET_ACCEPT_WAITER_OFF].o = $tmp;
+  [$entry + SOCKET_BACKLOG_HEAD_OFF].o = 0;
+  [$entry + SOCKET_BACKLOG_TAIL_OFF].o = 0;
+
+  $id = $i;
+  return $id;
+
+  Full:
+  $id = SOCKET_ERR_NONE;
+  return $id;
+end
+
+@ |FsSocket| is the |socket| call. It allocates a socket and claims a
+descriptor of kind |FD_KIND_SOCKET| over it, with the socket's id in the
+object field, as a pipe descriptor holds its pipe's. When no descriptor can be
+claimed, zeroing the count gives the slot back. A full pool fails with
+|ERR_NOSPC|, and a full table of descriptors or of open-file descriptions with
+|ERR_MFILE|.
+
+@<Procedures@>=
+def FsSocket() -> $fd:
+  register $id, $tmp;
+
+  $id = call SocketAlloc();
+  $tmp = $id cmp SOCKET_ERR_NONE;
+  goto NoSock if $tmp is zero;
+
+  $fd = call FsFdClaimOpen($id, FD_KIND_SOCKET, FS_PERM_RW);
+  goto NoFd if $fd is neg;
+
+  return $fd;
+
+  NoFd:
+  $tmp = call SocketEntryAddr($id);
+  [$tmp + SOCKET_REFS_OFF].o = 0;
+  return $fd;
+
+  NoSock:
+  $fd = -ERR_NOSPC;
+  return $fd;
+end
+
+@ |FsBind| moves a closed socket to |SOCK_BOUND| and claims a port for it in
+the port table. The claim is made here rather than at |listen|, as POSIX
+|bind| reserves an address, so a second |bind| to the same port fails.
+|listen| then only changes the state. A |$port| of |SOCKET_NO_PORT|, 0, asks
+for the lowest free port; any other is claimed exactly or the call fails.
+|FsBind| returns 0, or fails with |ERR_BADF| for a descriptor that is not a
+socket, |ERR_INVAL| for a socket that is not closed or a port out of range,
+and |ERR_ADDRINUSE| for a port that is taken or a table with none free.
+
+@<Procedures@>=
+def FsBind($fd, $port) -> $err:
+  register $sockId, $entry, $tmp, $portAddr, $owner, $i;
+
+  @<Check the socket, then take the caller's requested port if it is free@>
+  @<Otherwise hunt for the lowest free port@>
+  @<Record the port on the socket and mark it bound@>
+end
+
+@ |ERR_ADDRINUSE| says the port asked for is taken, or, when any port would
+do, that none is free.
+
+@<Constants@>=
+const ERR_ADDRINUSE = 24;   # the port is taken, or none is free
+
+@ The socket is checked first, and must be closed. A requested port must then
+be in range and unowned. Whether the port was requested or found,
+|$portAddr| ends up pointing at the port-table entry to claim.
+
+@<Check the socket, then take the caller's requested port if it is free@>=
+$sockId = call SocketCheck($fd, SOCK_CLOSED);
+$err = $sockId;
+goto Done if $sockId is neg;
+$err = -ERR_INVAL;
+$entry = call SocketEntryAddr($sockId);
+
+$tmp = $port cmp SOCKET_NO_PORT;
+goto AutoAssign if $tmp is zero;
+
+goto Done if $port is nonpos;
+$tmp = $port cmp NUM_PORTS;
+goto Done if $tmp is nonneg;
+
+$err = -ERR_ADDRINUSE;
+$portAddr = call SocketPortCell($port);
+$owner = [$portAddr].o;
+goto Done if $owner is nonzero;
+goto Claim;
+
+@ The hunt starts at port 1, since port 0 is the |SOCKET_NO_PORT| sentinel and
+is never assigned. Running off the end of the table is a failure, not a wrap.
+
+@<Otherwise hunt for the lowest free port@>=
+AutoAssign:
+$err = -ERR_ADDRINUSE;
+$i = 1;
+Scan:
+$tmp = $i cmp NUM_PORTS;
+goto Done if $tmp is zero;
+$portAddr = call SocketPortCell($i);
+$owner = [$portAddr].o;
+goto Found if $owner is zero;
+$i = $i + 1;
+goto Scan;
+Found:
+$port = $i;
+
+@ The table entry gets the socket's id plus one, and the socket its port.
+
+@<Record the port on the socket and mark it bound@>=
+Claim:
+$tmp = $sockId + 1;
+[$portAddr].o = $tmp;
+[$entry + SOCKET_PORT_OFF].o = $port;
+$tmp = SOCK_BOUND;
+[$entry + SOCKET_STATE_OFF].o = $tmp;
+$err = 0;
+Done:
+return $err;
+
+@ |FsListen| moves a bound socket to |SOCK_LISTENING|. It ignores
+|$backlog|: every listener queues up to |SOCKET_BACKLOG_CAP| connections. It
+returns 0, or fails with |ERR_BADF| for a descriptor that is not a socket and
+|ERR_INVAL| for a socket that is not bound.
+
+@<Procedures@>=
+def FsListen($fd, $backlog) -> $err:
+  register $sockId, $entry;
+
+  $sockId = call SocketCheck($fd, SOCK_BOUND);
+  $err = $sockId;
+  goto Done if $sockId is neg;
+  $entry = call SocketEntryAddr($sockId);
+  [$entry + SOCKET_STATE_OFF].o = SOCK_LISTENING;
+  $err = 0;
+  Done:
+  return $err;
+end
+
+@ |FsConnect| connects a closed socket to the listener on |$port|. It builds
+the connection's two pipes, queues them on the listener's backlog for
+|accept|, wakes a parked |accept|, and makes the caller connected. It never
+parks. Only a closed socket may connect, since a bound or listening socket
+keeps its port for incoming connections and a connected one already has its
+pipes. |FsConnect| returns 0, or fails with |ERR_BADF| for a descriptor that
+is not a socket; with |ERR_INVAL| for a port out of range or a calling socket
+that is not closed; with |ERR_CONNREFUSED| when no socket listens on the
+port; with |ERR_AGAIN| when the listener's backlog is full; and with
+|ERR_NOSPC| when the pipe pool cannot supply two pipes.
+
+@<Procedures@>=
+def FsConnect($fd, $port) -> $err:
+  register $sockId, $entry, $tmp, $portAddr, $owner;
+  register $listEntry, $listState, $head, $tail, $used;
+  register $pipeAB, $pipeBA, $pair, $pipeEntry;
+
+  @<Check the socket and port, and find the listener behind it@>
+  @<Allocate the pipe pair and claim the client's two ends@>
+  @<Claim the server's ends, queue the pair, and wake the listener@>
+  @<Point the connecting socket at its pipes and mark it connected@>
+  @<Undo a half-built pipe pair, and fail@>
+end
+
+@ The checks run in the order of the codes above. The port-table entry, less
+one, names the listener, which must be listening and have room in its
+backlog. The backlog is a ring of pairs whose head and tail run free, as a
+pipe's counters do, so the head less the tail is the number of connections
+queued.
+
+@<Check the socket and port, and find the listener behind it@>=
+$sockId = call SocketCheck($fd, SOCK_CLOSED);
+$err = $sockId;
+goto Bad if $sockId is neg;
+$err = -ERR_INVAL;
+$entry = call SocketEntryAddr($sockId);
+
+goto Bad if $port is nonpos;
+$tmp = $port cmp NUM_PORTS;
+goto Bad if $tmp is nonneg;
+
+$err = -ERR_CONNREFUSED;
+$portAddr = call SocketPortCell($port);
+$owner = [$portAddr].o;
+goto Bad if $owner is zero;
+$owner = $owner - 1;
+
+$listEntry = call SocketEntryAddr($owner);
+$listState = [$listEntry + SOCKET_STATE_OFF].o;
+$tmp = $listState cmp SOCK_LISTENING;
+goto Bad if $tmp is nonzero;
+
+$err = -ERR_AGAIN;
+$head = [$listEntry + SOCKET_BACKLOG_HEAD_OFF].o;
+$tail = [$listEntry + SOCKET_BACKLOG_TAIL_OFF].o;
+$used = $head - $tail;
+$tmp = $used cmp SOCKET_BACKLOG_CAP;
+goto Bad if $tmp is nonneg;
+
+@ |ERR_CONNREFUSED| says no socket listens on the port.
+
+@<Constants@>=
+const ERR_CONNREFUSED = 25; # nothing listens on the port
+
+@ A connection is two pipes: |$pipeAB| carries client to server, and
+|$pipeBA| server to client. If the second allocation fails, the first pipe is
+given back below. The client holds the write end of |$pipeAB| and the read
+end of |$pipeBA|.
+
+@<Allocate the pipe pair and claim the client's two ends@>=
+$err = -ERR_NOSPC;
+$pipeAB = call PipeAlloc();
+$tmp = $pipeAB cmp PIPE_ERR_NONE;
+goto Bad if $tmp is zero;
+$pipeBA = call PipeAlloc();
+$tmp = $pipeBA cmp PIPE_ERR_NONE;
+goto FreeAB if $tmp is zero;
+
+call PipeAddRef($pipeAB, FD_KIND_PIPE_WR);
+call PipeAddRef($pipeBA, FD_KIND_PIPE_RD);
+
+@ The server's ends get their holders now, at connect time, not at |accept|.
+The client may read before the server has accepted. If the reply pipe's write
+end had no holder then, the read would answer end of file, as if the server
+had closed, instead of parking until the server writes. So the backlog holds
+the server's ends until |accept| hands them to the new socket, without adding
+to their counts, and the client's early read parks like any pipe reader.
+
+The pair goes into the backlog at its head, oriented for the server: first the
+pipe the server reads, then the one it writes. A parked |accept| on the
+listener is woken, and so are the pollers, since the listener has become
+readable.
+
+@<Claim the server's ends, queue the pair, and wake the listener@>=
+call PipeAddRef($pipeAB, FD_KIND_PIPE_RD);
+call PipeAddRef($pipeBA, FD_KIND_PIPE_WR);
+
+$pair = call SocketBacklogPair($listEntry, $head);
+[$pair + SOCKET_PAIR_RD_OFF].o = $pipeAB;
+[$pair + SOCKET_PAIR_WR_OFF].o = $pipeBA;
+$head = $head + 1;
+[$listEntry + SOCKET_BACKLOG_HEAD_OFF].o = $head;
+
+call ProcessWakeChannel($listEntry + SOCKET_ACCEPT_WAITER_OFF);
+call ProcessWakeChannel(&PollWaiters);
+
+@ The connecting socket reads what the server writes and writes what the
+server reads, so its two pipes are recorded crossed over relative to the
+backlog entry.
+
+@<Point the connecting socket at its pipes and mark it connected@>=
+[$entry + SOCKET_RD_PIPE_OFF].o = $pipeBA;
+[$entry + SOCKET_WR_PIPE_OFF].o = $pipeAB;
+$tmp = SOCK_CONNECTED;
+[$entry + SOCKET_STATE_OFF].o = $tmp;
+
+$err = 0;
+return $err;
+
+@ Every failure lands on |Bad|. Only one has something to undo first: a
+successful |$pipeAB| followed by a failed |$pipeBA|. No end of |$pipeAB| has a
+holder yet, so clearing its in-use mark gives it back, and a run of failing
+connects cannot drain the pipe pool.
+
+@<Undo a half-built pipe pair, and fail@>=
+FreeAB:
+$pipeEntry = call PipeEntryAddr($pipeAB);
+[$pipeEntry + PIPE_INUSE_OFF].o = 0;
+
+Bad:
+return $err;
+
+@ |SocketAccept| is the |accept| call. It takes the oldest connection on a
+listener's backlog and gives it a new connected socket and descriptor, whose
+number it returns. Only a listening socket accepts. Any other fails with
+|ERR_INVAL| at once, rather than park on a backlog that will never fill, and
+a descriptor that is not a socket fails with |ERR_BADF|. An empty backlog
+answers |ERR_AGAIN| for a non-blocking descriptor, and otherwise parks the
+caller, armed to run its |accept| again. The new descriptor is made only by
+the call that finds a connection.
+
+@<Procedures@>=
+def SocketAccept($fd) -> $newFd:
+  register $sockId, $entry, $head, $tail, $tmp;
+  register $pair, $rdPipe, $wrPipe, $newId, $newEntry, $addr;
+
+  @<Check that the descriptor is a listening socket@>
+
+  $head = [$entry + SOCKET_BACKLOG_HEAD_OFF].o;
+  $tail = [$entry + SOCKET_BACKLOG_TAIL_OFF].o;
+  $tmp = $head cmp $tail;
+  goto HaveConn if $tmp is nonzero;
+
+  $addr = call FsFdEntry($fd);
+  $tmp = call FsFdNonblock($addr);
+  $newFd = -ERR_AGAIN;
+  goto Done if $tmp is nonzero;
+
+  call ProcessParkRunAgain($entry + SOCKET_ACCEPT_WAITER_OFF);
+
+  HaveConn:
+  @<Claim a new socket and descriptor for the connection@>
+  @<Take the oldest pair off the backlog and connect the new socket to it@>
+  return $newFd;
+
+  NoFd:
+  $addr = call SocketEntryAddr($newId);
+  [$addr + SOCKET_REFS_OFF].o = 0;
+  Done:
+  return $newFd;
+
+  NoSock:
+  $newFd = -ERR_NOSPC;
+  return $newFd;
+end
+
+@ |SocketCheck| checks the descriptor, and the socket must be listening.
+
+@<Check that the descriptor is a listening socket@>=
+$sockId = call SocketCheck($fd, SOCK_LISTENING);
+$newFd = $sockId;
+goto Done if $sockId is neg;
+$entry = call SocketEntryAddr($sockId);
+
+@ The new socket and its descriptor are claimed before the pair leaves the
+backlog. So when the pool or the caller's table is full the call fails, with
+|ERR_NOSPC| or |ERR_MFILE|, and the connection stays queued for a later
+|accept|. A descriptor that cannot be claimed gives the new slot back by
+zeroing its count.
+
+@<Claim a new socket and descriptor for the connection@>=
+$newId = call SocketAlloc();
+$tmp = $newId cmp SOCKET_ERR_NONE;
+goto NoSock if $tmp is zero;
+$newFd = call FsFdClaimOpen($newId, FD_KIND_SOCKET, FS_PERM_RW);
+goto NoFd if $newFd is neg;
+
+@ The pair at the tail is the oldest. It is already oriented for the server,
+so it goes into the new socket as it stands, and the socket is connected. The
+backlog's hold on the two ends passes to the new socket with no change in the
+counts, and the new socket's last release gives them up.
+
+@<Take the oldest pair off the backlog and connect the new socket to it@>=
+$pair = call SocketBacklogPair($entry, $tail);
+$rdPipe = [$pair + SOCKET_PAIR_RD_OFF].o;
+$wrPipe = [$pair + SOCKET_PAIR_WR_OFF].o;
+$tail = $tail + 1;
+[$entry + SOCKET_BACKLOG_TAIL_OFF].o = $tail;
+
+$newEntry = call SocketEntryAddr($newId);
+[$newEntry + SOCKET_RD_PIPE_OFF].o = $rdPipe;
+[$newEntry + SOCKET_WR_PIPE_OFF].o = $wrPipe;
+$tmp = SOCK_CONNECTED;
+[$newEntry + SOCKET_STATE_OFF].o = $tmp;
+
+@ When a listener's last descriptor goes, the connections still queued on its
+backlog will never be accepted, and the holds that |FsConnect| gave the
+backlog must be let go. |SocketDrainBacklog|, called from |SocketRelease|,
+releases both server ends of every queued pair. Each release that leaves an
+end with no holder wakes the client as a pipe close does: a client parked
+reading its reply finds end of file, and one parked writing finds a broken
+pipe.
+
+@<Procedures@>=
+def SocketDrainBacklog($entry):
+  register $head, $tail, $pair, $rdPipe, $wrPipe, $tmp;
+
+  $head = [$entry + SOCKET_BACKLOG_HEAD_OFF].o;
+  $tail = [$entry + SOCKET_BACKLOG_TAIL_OFF].o;
+
+  Loop:
+  $tmp = $tail cmp $head;
+  goto Done if $tmp is nonneg;
+
+  $pair = call SocketBacklogPair($entry, $tail);
+  $rdPipe = [$pair + SOCKET_PAIR_RD_OFF].o;
+  $wrPipe = [$pair + SOCKET_PAIR_WR_OFF].o;
+
+  call PipeReleaseFd($rdPipe, FD_KIND_PIPE_RD);
+  call PipeReleaseFd($wrPipe, FD_KIND_PIPE_WR);
+
+  $tail = $tail + 1;
+  goto Loop;
+
+  Done:
+  [$entry + SOCKET_BACKLOG_TAIL_OFF].o = $tail;
+  return;
+end

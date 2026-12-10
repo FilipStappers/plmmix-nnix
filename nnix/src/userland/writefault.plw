@@ -1,0 +1,136 @@
+@* writefault — a write whose source lies in a page the program never touched.
+
+The |write-fault| smoke's program. Heap that |sbrk| has granted is mapped only
+when the program first touches it, and a page that has never been touched
+reads as zeros. A write to a file from such a page must therefore store
+zeros, and count every byte.
+
+The source here straddles two pages: its first half lies at the end of a page
+the program has filled with |X|, its second half at the start of the next
+page, which it has not touched. A copy that came across the second page
+unmapped would bring the last octabyte of the first half with it, or nothing
+at all, instead of zeros. The program writes the 64 bytes to a fresh file,
+reads them back, and checks both halves. It prints a line and exits 0 when
+they hold, and otherwise exits with the number of the check that failed.
+
+@<Program@>=
+@<Declare writefault constants@>
+data $DataBase:
+  @<Reserve writefault static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-mem.plw";
+include "lib/stdlib-file.plw";
+@<Define writefault procedures@>
+
+@<Declare writefault constants@>=
+const SYS_HALT = 0;
+const WF_PAGE = 8192;
+const WF_GRANT = 32768;
+const WF_HALF = 32;
+const WF_LEN = 64;
+const WF_X = #58;
+
+@ The read lands in a static buffer filled with a byte that neither half
+holds, so that a short read cannot pass.
+
+@<Reserve writefault static data@>=
+byte WfPath "/w", 0;
+byte WfOk "write ok", 10, 0;
+octa WfBuf #5959595959595959;
+octa WfBuf1 #5959595959595959;
+octa WfBuf2 #5959595959595959;
+octa WfBuf3 #5959595959595959;
+octa WfBuf4 #5959595959595959;
+octa WfBuf5 #5959595959595959;
+octa WfBuf6 #5959595959595959;
+octa WfBuf7 #5959595959595959;
+
+@ |WfFill| writes |X| into the last |WF_HALF| bytes of the page at |$page|,
+which maps that page and only that page.
+
+@<Define writefault procedures@>=
+def WfFill($page):
+  register $p, $end, $x, $tmp;
+  $x = WF_X;
+  $p = $page + WF_PAGE;
+  $end = $p;
+  $p = $p - WF_HALF;
+  Loop:
+  [$p].bu = $x;
+  $p = $p + 1;
+  $tmp = $p cmp $end;
+  goto Loop if $tmp is neg;
+  return;
+end
+
+@ |WfCheck| answers 0 when the buffer holds |WF_HALF| bytes of |X| and then
+|WF_HALF| zeros, and 7 otherwise.
+
+@<Define writefault procedures@>=
+def WfCheck() -> $rc:
+  register $i, $b, $want, $tmp;
+  $rc = 0;
+  $i = 0;
+  Loop:
+  $tmp = &WfBuf;
+  $tmp = $tmp + $i;
+  $b = [$tmp].bu;
+  $want = WF_X;
+  $tmp = $i cmp WF_HALF;
+  goto Cmp if $tmp is neg;
+  $want = 0;
+  Cmp:
+  $tmp = $b cmp $want;
+  goto Bad if $tmp is nonzero;
+  $i = $i + 1;
+  $tmp = $i cmp WF_LEN;
+  goto Loop if $tmp is neg;
+  return $rc;
+  Bad:
+  $rc = 7;
+  return $rc;
+end
+
+@ The page boundary the source straddles is the first one above the old
+break, so the page below it is the program's to fill and the page above it
+has never been touched.
+
+@<Define writefault procedures@>=
+def ProgramMain():
+  register $old, $page, $src, $fd, $rc, $tmp;
+
+  $old = call StdlibMem_Sbrk(WF_GRANT);
+  call StdlibCore_Exit(1) if $old is neg;
+  $tmp = WF_PAGE - 1;
+  $page = $old + $tmp;
+  $page = $page andn $tmp;
+  call WfFill($page);
+  $src = $page + WF_PAGE;
+  $src = $src - WF_HALF;
+
+  $rc = call StdlibFile_CreatePath(&WfPath, len WfPath);
+  call StdlibCore_Exit(2) if $rc is neg;
+  $fd = call StdlibFile_OpenPath(&WfPath, len WfPath, OPEN_W);
+  call StdlibCore_Exit(3) if $fd is neg;
+  $rc = call StdlibFile_Write($fd, $src, WF_LEN);
+  $tmp = $rc cmp WF_LEN;
+  call StdlibCore_Exit(4) if $tmp is nonzero;
+  call StdlibFile_Close($fd);
+
+  $fd = call StdlibFile_OpenPath(&WfPath, len WfPath, OPEN_R);
+  call StdlibCore_Exit(5) if $fd is neg;
+  $rc = call StdlibFile_Read($fd, &WfBuf, WF_LEN);
+  $tmp = $rc cmp WF_LEN;
+  call StdlibCore_Exit(6) if $tmp is nonzero;
+  $rc = call WfCheck();
+  call StdlibCore_Exit($rc) if $rc is nonzero;
+
+  call StdlibCore_Puts(&WfOk, len WfOk);
+  call StdlibCore_Exit(0);
+  return;
+end

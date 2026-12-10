@@ -1,0 +1,263 @@
+@* nnix stdlib: user heap allocator.
+
+This module is the heap allocator: |Malloc| and |Free| over the break that
+|sbrk| moves, with |Calloc| and |Realloc| on top of them, |Mmap| and
+|Munmap| for regions apart from the break.
+
+The heap is a first-fit free list. Each block carries a two-octabyte header
+just before its payload, a size and a link to the next free block, so
+|MEM_HDR| is sixteen bytes; the size is the payload's capacity, the request
+rounded up to a whole octabyte. |Malloc| walks the free list for the first
+block large enough and hands back the whole block, never splitting it. Only
+when no block serves does it grow the break and carve a fresh block. |Free|
+puts a block back on the list without merging it with its neighbors, so a
+later request of up to the same size can reuse it.
+
+Nothing is mapped ahead of use. The heap is a zero-fill range, as {\it
+Zero-fill-on-demand\/} describes, so the first store into a page of a fresh
+block, the header's or the payload's, brings the page in, zeroed.
+
+@<Program@>=
+@<Declare mem stdlib constants@>
+data $DataBase:
+  @<Reserve mem stdlib data@>
+end
+@<stdlib-mem procedures@>
+
+@<Declare mem stdlib constants@>=
+# Block header: two octas {size, nextFree} laid out immediately before the
+# payload. HDR is the payload's offset from the block base.
+const MEM_HDR_SIZE_OFF = 0;
+const MEM_HDR_NEXT_OFF = 8;
+const MEM_HDR          = 16;
+
+@ The module's one datum is the head of the free list: the address of the
+first free block, or zero when the list is empty.
+
+@<Reserve mem stdlib data@>=
+octa StdlibMemFreeListHead 0;
+
+@ |Sbrk| grows or shrinks the heap break by |$inc| bytes and returns the
+previous break, as in POSIX, or fails with |ERR_NOMEM| when the new break
+would leave the heap window.
+
+@<stdlib-mem procedures@>=
+def StdlibMem_Sbrk($inc) -> $old:
+  $old = syscall SYS_SBRK($inc);
+  return $old;
+end
+
+@ @<Declare mem stdlib constants@>=
+const SYS_SBRK = 34;
+
+@ |Malloc| rounds the request up to an octa boundary and walks the free list
+for the first block whose payload capacity is at least that large. Finding
+one, it unlinks the block, returning it whole, and hands back its payload
+pointer. Finding none, it grows the break by the rounded size plus a header,
+stamps the new block's size field, and returns that block's payload pointer.
+When the break cannot grow, the result is a null pointer.
+
+A size is a signed octa, and the two additions on the way to the break, the
+rounding and the header, wrap past the top of that range for a request near
+it, which would turn a huge request into a tiny one or, worse, a negative
+increment that shrinks the break. So |Malloc| refuses a negative request, and
+a rounded size or a total that went negative, before it touches the free list
+or the break. |Calloc| and |Realloc| inherit the check by going through
+|Malloc|.
+
+The walk carries |$link|, the address of the slot that points at the current
+candidate, at first the head cell and then each block's link field. Because
+|$link| always names the pointer that reaches the candidate, unlinking a
+match is a single store through it, whether the match is the head of the list
+or an interior block.
+
+@<stdlib-mem procedures@>=
+def StdlibMem_Malloc($n) -> $ptr:
+  register $rounded, $old, $total, $link, $cur, $sz, $next, $tmp;
+  $ptr = 0;
+  goto Done if $n is neg;
+  $rounded = $n + 7;
+  goto Done if $rounded is neg;
+  $rounded = $rounded andn 7;
+  $total = $rounded + MEM_HDR;
+  goto Done if $total is neg;
+
+  # First-fit search of the free list.
+  $link = &StdlibMemFreeListHead;
+  $cur = [$link].o;
+  Scan:
+  goto Grow if $cur is zero;
+  $tmp = $cur + MEM_HDR_SIZE_OFF;
+  $sz = [$tmp].o;
+  $tmp = $sz cmp $rounded;
+  goto Reuse if $tmp is nonneg;
+  # Advance: $link becomes the address of $cur's nextFree field.
+  $link = $cur + MEM_HDR_NEXT_OFF;
+  $cur = [$link].o;
+  goto Scan;
+
+  Reuse:
+  # Unlink $cur: patch the predecessor slot to skip it.
+  $tmp = $cur + MEM_HDR_NEXT_OFF;
+  $next = [$tmp].o;
+  [$link].o = $next;
+  $ptr = $cur + MEM_HDR;
+  return $ptr;
+
+  Grow:
+  $old = call StdlibMem_Sbrk($total);
+  $ptr = 0;
+  goto Done if $old is neg;
+  $ptr = $old + MEM_HDR;
+  $tmp = $old + MEM_HDR_SIZE_OFF;
+  [$tmp].o = $rounded;
+  Done:
+  return $ptr;
+end
+
+@ |Free| pushes the block holding payload |$p| back onto the free list, and
+treats a null pointer as nothing to do, as C does. The block keeps its size.
+
+@<stdlib-mem procedures@>=
+def StdlibMem_Free($p):
+  register $hdr, $head, $tmp;
+  goto Done if $p is zero;
+  $hdr = $p - MEM_HDR;
+  $head = [&StdlibMemFreeListHead].o;
+  $tmp = $hdr + MEM_HDR_NEXT_OFF;
+  [$tmp].o = $head;
+  [&StdlibMemFreeListHead].o = $hdr;
+  Done:
+  return;
+end
+
+@ |Calloc| allocates |$c * $s| bytes and clears them, since a block drawn
+from the free list still holds old bytes. The loop clears octa by octa, with
+the count rounded up to an octa to match the block's rounded capacity, and
+the result is null when the underlying |Malloc| cannot satisfy the request.
+The product is checked before it is formed: with both factors non-negative it
+fits exactly when the count does not exceed the largest size divided by the
+element size, so a count and size whose product would wrap to a small number
+are refused rather than served as a small block.
+
+@<stdlib-mem procedures@>=
+def StdlibMem_Calloc($c, $s) -> $ptr:
+  register $total, $rounded, $i, $addr, $tmp, $limit;
+  $ptr = 0;
+  goto Done if $c is neg;
+  goto Done if $s is neg;
+  goto Product if $s is nonzero;
+  $total = 0;
+  goto Alloc;
+  Product:
+  $limit = MEM_MAX / $s;
+  $tmp = $c cmp $limit;
+  goto Done if $tmp is pos;
+  $total = $c * $s;
+  Alloc:
+  $ptr = call StdlibMem_Malloc($total);
+  goto Done if $ptr is zero;
+  $rounded = $total + 7;
+  $rounded = $rounded andn 7;
+  $i = 0;
+  Zero:
+  $tmp = $i cmp $rounded;
+  goto Done if $tmp is nonneg;
+  $addr = $ptr + $i;
+  [$addr].o = 0;
+  $i = $i + 8;
+  goto Zero;
+  Done:
+  return $ptr;
+end
+
+@ The largest size is |MEM_MAX|.
+
+@<Declare mem stdlib constants@>=
+# The largest signed octa. Sizes are signed, so a request above this, or
+# below zero, is refused before any arithmetic can wrap.
+const MEM_MAX          = #7FFFFFFFFFFFFFFF;
+
+@ |Realloc| resizes the block holding |$p| to |$n| bytes. A null |$p| makes
+it behave like |Malloc|. Otherwise it allocates a new block, copies
+over the smaller of the old payload capacity and the new rounded size, frees
+the old block, and returns the new pointer. When the allocation fails it
+returns null and leaves the old block intact, as the C contract requires. The
+copy runs octa by octa; both bounds, the stored size and the rounded
+request, are octa multiples, so the loop covers whole octas.
+
+@<stdlib-mem procedures@>=
+def StdlibMem_Realloc($p, $n) -> $ptr:
+  register $newp, $hdr, $oldsize, $rounded, $copylen, $i, $addr, $val, $tmp;
+  goto Fresh if $p is zero;
+  $newp = call StdlibMem_Malloc($n);
+  $ptr = $newp;
+  goto Done if $newp is zero;
+  $hdr = $p - MEM_HDR;
+  $tmp = $hdr + MEM_HDR_SIZE_OFF;
+  $oldsize = [$tmp].o;
+  $rounded = $n + 7;
+  $rounded = $rounded andn 7;
+  # copylen = min(oldsize, rounded)
+  $copylen = $oldsize;
+  $tmp = $oldsize cmp $rounded;
+  goto Copy if $tmp is nonpos;
+  $copylen = $rounded;
+  Copy:
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $copylen;
+  goto FreeOld if $tmp is nonneg;
+  $addr = $p + $i;
+  $val = [$addr].o;
+  $addr = $newp + $i;
+  [$addr].o = $val;
+  $i = $i + 8;
+  goto Loop;
+  FreeOld:
+  call StdlibMem_Free($p);
+  $ptr = $newp;
+  return $ptr;
+  Fresh:
+  $ptr = call StdlibMem_Malloc($n);
+  Done:
+  return $ptr;
+end
+
+@ |Mmap| reserves an anonymous, zero-filled private region of |$len| bytes,
+rounded up to whole pages, and returns its base address, or a negated error
+code, |ERR_INVAL| or |ERR_NOMEM|, on failure. Unlike the heap, the region is
+backed with zeroed frames at once. |MmapShared| maps a region that every
+child forked after it shares outright, rather than copying on write.
+
+@<stdlib-mem procedures@>=
+def StdlibMem_Mmap($len) -> $base:
+  $base = syscall SYS_MMAP($len, MAP_PRIVATE);
+  return $base;
+end
+
+@<stdlib-mem procedures@>=
+def StdlibMem_MmapShared($len) -> $base:
+  $base = syscall SYS_MMAP($len, MAP_SHARED);
+  return $base;
+end
+
+@ Both are system call 47, which takes the sharing as its second argument.
+
+@<Declare mem stdlib constants@>=
+const SYS_MMAP = 47;
+const MAP_PRIVATE = 0;
+const MAP_SHARED = 1;
+
+@ |Munmap| releases the pages from |$addr|, which must be page-aligned, for
+|$len| bytes, and returns zero. A frame that a forked process still shares
+stays with it.
+
+@<stdlib-mem procedures@>=
+def StdlibMem_Munmap($addr, $len) -> $rc:
+  $rc = syscall SYS_MUNMAP($addr, $len);
+  return $rc;
+end
+
+@ @<Declare mem stdlib constants@>=
+const SYS_MUNMAP = 48;

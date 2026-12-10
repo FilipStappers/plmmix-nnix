@@ -1,0 +1,380 @@
+@* GUI framebuffer and input devices.
+
+A graphical program needs two things from the machine: a picture it can draw
+into and show, and a stream of key and pointer events. The simulator provides
+both as devices, a {\it framebuffer\/}@^framebuffer@> and an {\it input-event
+source\/}@^input-event source@>. Like the terminal and the disk they are
+clusters of memory-mapped@^memory-mapped I/O (MMIO)@> octabytes, and the
+kernel drives them with loads and stores. A process reaches them through two
+device files. It opens |/dev/fb| or |/dev/input| with |openpath| and then uses
+the descriptor with |read|, |write|, |ioctl| or |poll|.
+
+|/dev/fb| is for writing. A process writes pixel bytes into the device's
+one-megabyte pixel aperture at its descriptor's position, then asks the device,
+through |ioctl|, to set a mode or to present the frame to the host's viewer. A
+read of |/dev/fb| answers end of file. |/dev/input| is for reading, and a
+write fails. Each read takes one eight-byte event from a ring in the kernel,
+filled from the device on its interrupt. The ring works as the terminal's
+input ring does, with an event in place of a byte, and a reader that finds it
+empty parks until an event arrives.
+
+@ The framebuffer lives in the I/O aperture beside the terminal and the disk,
+and the kernel reaches it at fixed negative addresses: seven registers, and
+higher up the pixel aperture. The probe register reads |FB_PROBE_MAGIC|, the
+letters ``NNIXFB00'', when the device is present. Width, height and bits per
+pixel hold the mode. A store to the command register presents the frame or
+sets the mode those three registers hold. The status register then reads the
+outcome, |FB_STATUS_READY| (zero) or the code of what went wrong. The sequence
+register counts the frames presented. The pixel aperture holds one megabyte,
+|FB_MAX_BYTES|, one byte a pixel at the device's eight bits per pixel.
+
+@<Constants@>=
+const FbProbeAddr  = #8001000000002000;    # read: FB_PROBE_MAGIC if a framebuffer is present
+const FbStatusAddr = #8001000000002008;    # read: FB_STATUS_* result of the last command
+const FbCmdAddr    = #8001000000002010;    # write: FB_CMD_* to present or set the mode
+const FbWidthAddr  = #8001000000002018;    # mode width in pixels
+const FbHeightAddr = #8001000000002020;    # mode height in pixels
+const FbBppAddr    = #8001000000002028;    # mode bits-per-pixel
+const FbSeqAddr    = #8001000000002030;    # frame sequence counter, bumped on each present
+const FbPixelsAddr = #8001000000100000;    # base of the 1 MB pixel aperture
+const FB_PROBE_MAGIC = #4E4E495846423030;   # "NNIXFB00"
+const FB_CMD_PRESENT = 1;
+const FB_CMD_SETMODE = 2;
+const FB_STATUS_READY     = 0;
+const FB_STATUS_NO_OUTPUT = 1;
+const FB_STATUS_BAD_MODE  = 2;
+const FB_STATUS_IO        = 4;
+const FB_STATUS_BAD_CMD   = 5;
+const FB_STATUS_BAD_REG   = 6;
+const FB_MAX_BYTES = #100000;               # 1 MB pixel aperture, RGB332
+
+@ The input device has four registers. The probe reads |INPUT_PROBE_MAGIC|,
+``NNIXINPT'', when the device is present. The status register has
+|INPUT_STATUS_READY| set while an event waits, and |INPUT_STATUS_CLOSED| set
+when none waits and no source is attached, so that none can ever come. Each
+load of the event register takes the oldest waiting event. A store of
+|INPUT_CONTROL_INTERRUPT| to the control register enables the interrupt, after
+which the device raises |INPUT_EVT_BIT| in |rQ| whenever an event waits.
+
+@<Constants@>=
+const InputProbeAddr   = #8001000000003000;  # read: INPUT_PROBE_MAGIC if an input device is present
+const InputStatusAddr  = #8001000000003008;  # read: INPUT_STATUS_READY once an event is pending
+const InputControlAddr = #8001000000003010;  # write: INPUT_CONTROL_INTERRUPT to enable the interrupt
+const InputEventAddr   = #8001000000003018;  # read: pops the pending 8-byte event record
+const INPUT_PROBE_MAGIC = #4E4E4958494E5054; # "NNIXINPT"
+const INPUT_STATUS_READY = 1;
+const INPUT_STATUS_CLOSED = 2;               # no event queued, and no source attached
+const INPUT_CONTROL_INTERRUPT = 1;
+const INPUT_EVT_BIT = #200;                  # rQ bit the input device latches on event arrival
+
+@ A descriptor of |/dev/fb| has kind |FD_KIND_FB| and one of |/dev/input| has
+kind |FD_KIND_INPUT|. The four framebuffer commands of |ioctl| are numbered
+from 10, clear of the terminal's 0 and~1.
+
+@<Constants@>=
+const FB_IOCTL_INFO    = 10;
+const FB_IOCTL_SETMODE = 11;
+const FB_IOCTL_PRESENT = 12;
+const FB_IOCTL_SETPOS  = 13;
+
+@ Opening |/dev/fb| or |/dev/input| first asks |DeviceProbe| whether the
+device is there. So a descriptor of either kind exists only for a present
+device, and nothing after the open probes again.
+
+The input device interrupts only when told to. |InputArmInterrupt| tells it,
+as |TtyArmRxInterrupt| tells the terminal, and boot calls it once, when the
+probe finds the device.
+
+@<Procedures@>=
+def InputArmInterrupt():
+  register $addr, $val;
+
+  $addr = InputControlAddr;
+  $val = INPUT_CONTROL_INTERRUPT;
+  [$addr].o = $val;
+  return;
+end
+
+@ |FsFbIoctl| carries out |ioctl| on a framebuffer descriptor: the |ioctl|
+call (see {\it System calls: descriptors\/}) hands it every command on a
+descriptor of kind |FD_KIND_FB|. It branches on the command, and an unknown
+one fails with |ERR_INVAL|.
+
+Three of the commands talk to the device, and two of them move a mode as one
+octabyte, the {\it geometry word\/}: the width in bits 40 to~63, the height in
+bits 16 to~39, and the bits per pixel in bits 0 to~15. |INFO| reads the mode
+in that form and |SETMODE| takes it, so a caller can read the mode, change one
+field and write it back.
+
+@<Procedures@>=
+def FsFbIoctl($fd, $cmd, $arg) -> $ret:
+  register $tmp, $width, $height, $bpp, $addr, $mask;
+
+  $tmp = $cmd cmp FB_IOCTL_INFO;
+  goto Info if $tmp is zero;
+  $tmp = $cmd cmp FB_IOCTL_SETMODE;
+  goto SetMode if $tmp is zero;
+  $tmp = $cmd cmp FB_IOCTL_PRESENT;
+  goto Present if $tmp is zero;
+  $tmp = $cmd cmp FB_IOCTL_SETPOS;
+  goto SetPos if $tmp is zero;
+  $ret = -ERR_INVAL;
+  return $ret;
+
+  @<Report the current framebuffer geometry@>
+  @<Set the framebuffer mode from a geometry word@>
+  @<Present the frame and report the device status@>
+  @<Move this descriptor's position in the aperture@>
+end
+
+@ |INFO| packs the three mode registers into a geometry word.
+
+@<Report the current framebuffer geometry@>=
+Info:
+$addr = FbWidthAddr;
+$width = [$addr].o;
+$addr = FbHeightAddr;
+$height = [$addr].o;
+$addr = FbBppAddr;
+$bpp = [$addr].o;
+$ret = $width << 40;
+$tmp = $height << 16;
+$ret = $ret + $tmp;
+$ret = $ret + $bpp;
+return $ret;
+
+@ |SETMODE| unpacks a geometry word into the three mode registers, gives the
+device the set-mode command, and answers the device's status:
+|FB_STATUS_READY| when it took the mode, or the code of what went wrong, such
+as |FB_STATUS_BAD_MODE| for a mode it cannot show.
+
+@<Set the framebuffer mode from a geometry word@>=
+SetMode:
+$width = $arg >> 40;
+$tmp = $arg >> 16;
+$mask = #FFFFFF;
+$height = $tmp & $mask;
+$mask = #FFFF;
+$bpp = $arg & $mask;
+$addr = FbWidthAddr;
+[$addr].o = $width;
+$addr = FbHeightAddr;
+[$addr].o = $height;
+$addr = FbBppAddr;
+[$addr].o = $bpp;
+$ret = call DeviceCommand(FbCmdAddr, FB_CMD_SETMODE, FbStatusAddr);
+return $ret;
+
+@ |PRESENT| takes no argument. It gives the device the present command, which
+shows the aperture's pixels in the host's viewer, and answers the device's
+status.
+
+@<Present the frame and report the device status@>=
+Present:
+$ret = call DeviceCommand(FbCmdAddr, FB_CMD_PRESENT, FbStatusAddr);
+return $ret;
+
+@ |SETPOS| touches no register. It moves the descriptor's position, which is
+where the next write lands in the pixel aperture, by calling |FsSeek|. It
+answers 0, or the error |FsSeek| fails with: |ERR_INVAL| for a negative
+position, which would put the next write in front of the aperture.
+
+@<Move this descriptor's position in the aperture@>=
+SetPos:
+$ret = call FsSeek($fd, $arg);
+goto SetPosRefused if $ret is neg;
+$ret = 0;
+SetPosRefused:
+return $ret;
+
+@ The event ring at |InputRingAddr| holds 512 events, |INPUT_RING_CAPACITY|,
+of one octabyte each. Its capacity is a power of two, so an index wraps with a
+mask. |InputWaiters| counts the readers parked on the device, and its address
+is their wait channel; |INPUT_NO_WAITER|, zero, is its value when none is
+parked.
+
+@<Constants@>=
+const INPUT_RING_CAPACITY = 512;                        # power of two
+const INPUT_RING_MASK = INPUT_RING_CAPACITY - 1;
+const INPUT_RING_BYTES = INPUT_RING_CAPACITY * 8;
+const INPUT_NO_WAITER = 0;
+
+@ Boot does nothing for the ring. Its storage is a bare reservation, and its
+head, tail and waiter count, at |InputRingCellsAddr|, have their initial
+values in the loaded image. Head and tail count the events ever pushed and
+ever popped, as a pipe's head and tail count bytes, so the ring holds the
+head less the tail.
+
+@<Kernel data@>=
+loc InputRingAddr;
+reserve INPUT_RING_BYTES;
+loc InputRingCellsAddr;
+octa InputRingHead 0;
+octa InputRingTail 0;
+octa InputWaiters INPUT_NO_WAITER;
+
+@ |InputRingPush| stores an event at the head. A full ring drops its oldest
+event to make room, so a reader that falls behind loses the stale events and
+keeps the recent ones.
+
+@<Procedures@>=
+def InputRingPush($event):
+  register $addr, $head, $tail, $tmp, $delta, $slot;
+
+  $head = [&InputRingHead].o;
+  $tail = [&InputRingTail].o;
+
+  $delta = $head - $tail;
+  $tmp = INPUT_RING_CAPACITY;
+  $tmp = $delta cmp $tmp;
+  goto NotFull if $tmp is neg;
+  # Ring full: drop the oldest queued event.
+  $tail = $tail + 1;
+  [&InputRingTail].o = $tail;
+
+  NotFull:
+  $tmp = INPUT_RING_MASK;
+  $slot = $head & $tmp;
+  $slot = $slot << 3;
+  $addr = InputRingAddr + $slot;
+  [$addr].o = $event;
+
+  $head = $head + 1;
+  [&InputRingHead].o = $head;
+  return;
+end
+
+@ |InputRingPop| takes the event at the tail. Its caller has made sure the
+ring is not empty; should it be, the answer is 0.
+
+@<Procedures@>=
+def InputRingPop() -> $event:
+  register $addr, $head, $tail, $tmp, $slot;
+
+  $head = [&InputRingHead].o;
+  $tail = [&InputRingTail].o;
+
+  $tmp = $head cmp $tail;
+  goto Empty if $tmp is zero;
+
+  $tmp = INPUT_RING_MASK;
+  $slot = $tail & $tmp;
+  $slot = $slot << 3;
+  $addr = InputRingAddr + $slot;
+  $event = [$addr].o;
+
+  $tail = $tail + 1;
+  [&InputRingTail].o = $tail;
+  return $event;
+
+  Empty:
+  $event = 0;
+  return $event;
+end
+
+@ |InputRingHasEvents| answers 1 when the ring holds an event. A non-blocking
+read and |poll| decide by it.
+
+@<Procedures@>=
+def InputRingHasEvents() -> $flag:
+  register $head, $tail;
+
+  $head = [&InputRingHead].o;
+  $tail = [&InputRingTail].o;
+  $flag = $head cmp $tail;
+  goto NonEmpty if $flag is nonzero;
+  $flag = 0;
+  return $flag;
+
+  NonEmpty:
+  $flag = 1;
+  return $flag;
+end
+
+@ |InputFeedEvent| queues one event and wakes whoever may want it: every
+process parked in |poll|, and every reader parked on |InputWaiters|. A woken
+reader runs its read again, and one of them finds the event.
+
+@<Procedures@>=
+def InputFeedEvent($event):
+  call InputRingPush($event);
+  call ProcessWakeChannel(&PollWaiters);
+  call ProcessWakeChannel(&InputWaiters);
+  return;
+end
+
+@ |InputRxDrain| empties the device into the ring, as |TtyRxDrain| empties
+the terminal. The dynamic-trap handler calls it when |INPUT_EVT_BIT| is set in
+|rQ|. The device may hold several events, so the loop takes them until the
+ready bit clears and hands each to |InputFeedEvent|.
+
+@<Procedures@>=
+def InputRxDrain():
+  register $status, $event, $tmp, $addr;
+
+  Loop:
+  $addr = InputStatusAddr;
+  $status = [$addr].o;
+  $tmp = $status & INPUT_STATUS_READY;
+  goto Done if $tmp is zero;
+
+  $addr = InputEventAddr;
+  $event = [$addr].o;
+  call InputFeedEvent($event);
+  goto Loop;
+
+  Done:
+  return;
+end
+
+@ |InputReadOrBlock| is the reading side, the counterpart of |TtyReadOrBlock|.
+Its caller, |FsReadInput|, has already answered the non-blocking case, so
+here a ring that holds an event gives it at once, and an empty one parks the
+caller on |InputWaiters|, armed to run its read again.
+
+@<Procedures@>=
+def InputReadOrBlock() -> $event:
+  register $head, $tail, $tmp;
+
+  $head = [&InputRingHead].o;
+  $tail = [&InputRingTail].o;
+
+  $tmp = $head cmp $tail;
+  goto Ready if $tmp is nonzero;
+  call ProcessParkRunAgain(&InputWaiters);
+  Ready:
+  $event = call InputRingPop();
+  return $event;
+end
+
+
+@ The input device, like the terminal, wakes its parked readers through an
+interrupt. So the sleeper idle must keep taking interrupts while
+|InputCanWake| answers 1, which it does when a reader or a |poll| is waiting,
+the device is present, and its input is not closed.
+
+@<Go to the sleeper idle if a device can still wake a waiter@>=
+$live = call InputCanWake();
+goto KernelSleeperIdle if $live is nonzero;
+
+@ @<Procedures@>=
+def InputCanWake() -> $live:
+  register $tmp;
+
+  $live = [&InputWaiters].o;
+  $tmp = [&PollWaiters].o;
+  $live = $live | $tmp;
+  goto No if $live is zero;
+  $live = call DeviceProbe(InputProbeAddr, INPUT_PROBE_MAGIC);
+  goto No if $live is zero;
+  $live = InputStatusAddr;
+  $live = [$live].o;
+  $live = $live & INPUT_STATUS_CLOSED;
+  goto No if $live is nonzero;
+  $live = 1;
+  return $live;
+
+  No:
+  $live = 0;
+  return $live;
+end

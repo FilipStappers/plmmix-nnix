@@ -1,0 +1,468 @@
+@* curses: text-mode screen control.
+
+|curses| lets a program use the whole terminal screen rather than a stream of
+lines. It needs nothing new from the kernel: it writes escape sequences to
+the console, reads its keys one byte at a time, and switches the console
+between cooked and raw mode with |ioctl|. It is built on |StdlibCore_Puts|,
+|StdlibFile_Read|, |StdlibFile_Poll|, |StdlibFile_Ioctl| and
+|StdlibBytes_Copy|, so a program includes |stdlib-core|, |stdlib-bytes| and
+|stdlib-file| before it.
+
+The escape sequences are fixed byte strings, since NNIX has one kind of
+terminal and needs no table of terminal kinds. They are the ANSI forms that
+begin with the control sequence introducer |ESC [|: |ESC [ 2 J| clears the
+screen, |ESC [ r ; c H| moves the cursor to row |r| and column |c|,
+|ESC [ 7 m| and |ESC [ 0 m| turn inverse video on and off, |ESC [ K| clears
+to the end of the line, and |ESC [ ? 2 5 l| and |ESC [ ? 2 5 h| hide and show
+the cursor.
+
+A key is one byte, unless it is |ESC|. An |ESC| may begin the sequence that an
+arrow, page, home or end key sends, |ESC [| and a letter or |ESC [| a digit
+and |~|, which the decoder turns into one of the |KEY_*| codes above the byte
+range; or it may be the Escape key alone. A terminal sends a sequence as one
+burst, so the difference is whether more bytes are already there, and the
+decoder looks ahead with a |poll| that does not wait. Nothing there means a
+lone Escape. An ordinary byte immediately after |ESC| is kept for the next
+call. The decoder drops an unknown byte after |ESC [| and returns
+|KEY_ESC|. The end of the input is |KEY_EOF|, distinct from every key.
+
+|CursInit| and |CursFini| enter and leave full-screen raw mode. |CursClear|
+clears the screen and homes the cursor, and |CursClearEol| clears from the
+cursor to the end of the line. |CursMoveTo| takes a row and column counted
+from~0. |CursPutStr| and |CursPutChar| write bytes as they are, and
+|CursSetInverse| turns inverse video on or off. |CursBox| draws a box of
+plus, minus and vertical-bar characters. |CursGetKey| waits for a key and
+returns it decoded, or |KEY_EOF|. Between |CursBeginFrame| and
+|CursEndFrame| the library gathers the output in a buffer and flushes it
+when the frame ends or the buffer runs out of room.
+
+@<Program@>=
+@<Declare curses constants@>
+data $DataBase:
+  @<Reserve curses static data@>
+end
+@<curses procedures@>
+
+@ The screen is taken to be 24 rows of 80 columns; there is no way to ask the
+terminal its size. The decoded keys start one past the byte range, so that a
+plain byte and a decoded key never collide: |ESC [ A| to |ESC [ D| are up,
+down, right and left, |ESC [ H| and |ESC [ F| home and end, and |ESC [ 5 ~|
+and |ESC [ 6 ~| page up and page down.
+
+Each |poll| is a round trip through the kernel, and the decoder makes
+|CURS_ESC_POLLS| of them before it settles on a lone Escape, which gives the
+rest of a burst that is still arriving time to land. The constants whose
+names begin |CURS_CH| are the characters that the decoder compares.
+
+@<Declare curses constants@>=
+const CURS_ROWS = 24;
+const CURS_COLS = 80;
+const CURS_STDIN_FD = 0;
+
+const KEY_ESC   = 27;
+const KEY_UP    = 256;
+const KEY_DOWN  = 257;
+const KEY_RIGHT = 258;
+const KEY_LEFT  = 259;
+const KEY_PGUP  = 260;
+const KEY_PGDN  = 261;
+const KEY_HOME  = 262;
+const KEY_END   = 263;
+const KEY_EOF   = 264;
+
+const CURS_ESC_POLLS = 32;
+
+const CURS_CH_LBRACKET = #5B;
+const CURS_CH_A        = #41;
+const CURS_CH_B        = #42;
+const CURS_CH_C        = #43;
+const CURS_CH_D        = #44;
+const CURS_CH_H        = #48;
+const CURS_CH_F        = #46;
+const CURS_CH_5        = #35;
+const CURS_CH_6        = #36;
+const CURS_CH_TILDE    = #7E;
+
+@ The escape sequences are strings of the module's data. Every write passes
+the sequence's length, so the 0 that ends a string is never written or
+searched for. |CursPushed| holds the byte kept for the next read, plus one,
+or 0 when none is kept, and |CursPollSet| is the one entry, the console, that
+the decoder polls.
+
+@<Reserve curses static data@>=
+byte CursSeqClearScreen #1B, "[2J", 0;
+byte CursSeqHome        #1B, "[H", 0;
+byte CursSeqInverseOn   #1B, "[7m", 0;
+byte CursSeqInverseOff  #1B, "[0m", 0;
+byte CursSeqClearEol    #1B, "[K", 0;
+byte CursSeqCursorHide  #1B, "[?25l", 0;
+byte CursSeqCursorShow  #1B, "[?25h", 0;
+byte CursSeqCsi         #1B, "[", 0;
+reserve CursKeyBuf 8;
+reserve CursCharBuf 8;
+octa CursPushed 0;
+octa CursPollSet CURS_STDIN_FD, POLLIN, 0;
+
+@<curses procedures@>=
+def CursPushBack($val):
+  $val = $val + 1;
+  [&CursPushed].o = $val;
+  return;
+end
+
+@ A kept byte comes first. Otherwise the count says what the read found, and
+anything but a byte is the end of the input.
+
+@<curses procedures@>=
+def CursReadByte() -> $val:
+  register $addr, $n, $tmp;
+
+  $val = [&CursPushed].o;
+  goto Read if $val is zero;
+  [&CursPushed].o = 0;
+  $val = $val - 1;
+  return $val;
+
+  Read:
+  $addr = &CursKeyBuf;
+  $n = call StdlibFile_Read(CURS_STDIN_FD, $addr, 1);
+  $val = KEY_EOF;
+  $tmp = $n cmp 1;
+  goto Done if $tmp is nonzero;
+  $val = [$addr].bu;
+  Done:
+  return $val;
+end
+
+@ |CursPeekByte| returns the next byte if one is ready, without waiting, and
+$-1$ if not. A read that finds no byte after |poll| has reported one ready, as
+at the end of the input, gives the same $-1$; the end is then reported by the
+next |CursReadByte|.
+
+@<curses procedures@>=
+def CursPeekByte() -> $val:
+  register $i, $ready, $addr, $n, $tmp;
+
+  $val = -1;
+  $i = CURS_ESC_POLLS;
+  $addr = &CursPollSet;
+  Loop:
+  $ready = call StdlibFile_Poll($addr, 1, 0);
+  goto Read if $ready is pos;
+  $i = $i - 1;
+  goto Loop if $i is pos;
+  return $val;
+
+  Read:
+  $addr = &CursKeyBuf;
+  $n = call StdlibFile_Read(CURS_STDIN_FD, $addr, 1);
+  $tmp = $n cmp 1;
+  goto Done if $tmp is nonzero;
+  $val = [$addr].bu;
+  Done:
+  return $val;
+end
+
+@ A plain byte is itself. An |ESC| with no |[| after it, or an |ESC [| that
+stops short or ends in a byte the decoder does not know, reports |KEY_ESC|.
+|ESC [ 5 ~| and |ESC [ 6 ~| need their final |~|. A byte that stands where
+that |~| should be is kept for the next call, as is a byte after a lone
+|ESC|; an unknown byte after |ESC [| is dropped.
+
+@<curses procedures@>=
+def CursGetKey() -> $key:
+  register $b2, $b3, $tail, $tmp;
+
+  $key = call CursReadByte();
+  $tmp = $key cmp KEY_ESC;
+  goto Done if $tmp is nonzero;
+
+  $b2 = call CursPeekByte();
+  goto EscAlone if $b2 is neg;
+  $tmp = $b2 cmp CURS_CH_LBRACKET;
+  goto NotCsi if $tmp is nonzero;
+
+  $b3 = call CursPeekByte();
+  goto EscAlone if $b3 is neg;
+  $tmp = $b3 cmp CURS_CH_A;
+  goto Up if $tmp is zero;
+  $tmp = $b3 cmp CURS_CH_B;
+  goto Down if $tmp is zero;
+  $tmp = $b3 cmp CURS_CH_C;
+  goto Right if $tmp is zero;
+  $tmp = $b3 cmp CURS_CH_D;
+  goto Left if $tmp is zero;
+  $tmp = $b3 cmp CURS_CH_H;
+  goto Home if $tmp is zero;
+  $tmp = $b3 cmp CURS_CH_F;
+  goto End if $tmp is zero;
+  $tmp = $b3 cmp CURS_CH_5;
+  goto PgUp if $tmp is zero;
+  $tmp = $b3 cmp CURS_CH_6;
+  goto PgDn if $tmp is zero;
+  goto EscAlone;
+
+  Up:
+  $key = KEY_UP;
+  goto Done;
+  Down:
+  $key = KEY_DOWN;
+  goto Done;
+  Right:
+  $key = KEY_RIGHT;
+  goto Done;
+  Left:
+  $key = KEY_LEFT;
+  goto Done;
+  Home:
+  $key = KEY_HOME;
+  goto Done;
+  End:
+  $key = KEY_END;
+  goto Done;
+  PgUp:
+  $key = KEY_PGUP;
+  goto Tilde;
+  PgDn:
+  $key = KEY_PGDN;
+  Tilde:
+  $tail = call CursPeekByte();
+  $tmp = $tail cmp CURS_CH_TILDE;
+  goto Done if $tmp is zero;
+  $b2 = $tail;
+  goto EscAlone if $b2 is neg;
+  NotCsi:
+  call CursPushBack($b2);
+  EscAlone:
+  $key = KEY_ESC;
+  goto Done;
+
+  Done:
+  return $key;
+end
+
+@ |CursPutChar| writes one byte through a buffer of the library.
+
+@<curses procedures@>=
+def CursPutChar($ch):
+  register $addr;
+  $addr = &CursCharBuf;
+  [$addr].bu = $ch;
+  call CursPutStr($addr, 1);
+  return;
+end
+
+@ Outside a frame each write goes straight to the console. Inside one, the
+screen bytes accumulate until the frame ends. A string that does not fit
+first flushes the buffered bytes, then goes straight to the console.
+
+@<curses procedures@>=
+def CursPutStr($ptr, $len):
+  register $active, $used, $left, $tmp, $out;
+  $active = [&CursFrameActive].o;
+  goto Write if $active is zero;
+  $used = [&CursFrameLen].o;
+  $left = CURS_FRAME_CAP - $used;
+  $tmp = $len cmp $left;
+  goto Flush if $tmp is pos;
+  $out = &CursFrameBuf + $used;
+  call StdlibBytes_Copy($out, $ptr, $len);
+  $used = $used + $len;
+  [&CursFrameLen].o = $used;
+  return;
+  Flush:
+  call CursFlushFrame();
+  Write:
+  call StdlibCore_Puts($ptr, $len);
+  return;
+end
+
+@ A frame is bracketed by the escape sequences of a synchronized update,
+which ask the terminal to show the finished frame at once. Buffering keeps
+the drawing together even on a terminal that ignores them. A frame that
+outgrows the 1536 bytes of the buffer takes several writes. A terminal
+that honors synchronized updates can still show the frame at once.
+
+@<curses procedures@>=
+def CursBeginFrame():
+  [&CursFrameActive].o = 1;
+  call CursPutStr(&CursSeqFrameStart, len CursSeqFrameStart);
+  return;
+end
+
+def CursEndFrame():
+  call CursPutStr(&CursSeqFrameEnd, len CursSeqFrameEnd);
+  [&CursFrameActive].o = 0;
+  call CursFlushFrame();
+  return;
+end
+
+def CursFlushFrame():
+  register $len;
+  $len = [&CursFrameLen].o;
+  call StdlibCore_Puts(&CursFrameBuf, $len) if $len is nonzero;
+  [&CursFrameLen].o = 0;
+  return;
+end
+
+@ @<Declare curses constants@>=
+const CURS_FRAME_CAP = 1536;
+
+@ |CursFrameActive| is nonzero inside a frame, and |CursFrameLen| counts the
+bytes gathered in |CursFrameBuf|.
+
+@<Reserve curses static data@>=
+octa CursFrameActive 0;
+octa CursFrameLen 0;
+byte CursSeqFrameStart #1B, "[?2026h";
+byte CursSeqFrameEnd   #1B, "[?2026l";
+reserve CursFrameBuf CURS_FRAME_CAP;
+
+@ Two digits are enough, because the largest coordinate on a screen of 24 rows
+and 80 columns is 80. The tens digit is left out when it is zero.
+
+@<curses procedures@>=
+def CursPutDec($val):
+  register $tens, $tmp, $ch;
+  $tens = 0;
+  TensLoop:
+  $tmp = $val cmp 10;
+  goto TensDone if $tmp is neg;
+  $val = $val - 10;
+  $tens = $tens + 1;
+  goto TensLoop;
+  TensDone:
+  goto SkipTens if $tens is zero;
+  $ch = $tens + CURS_CH_ZERO;
+  call CursPutChar($ch);
+  SkipTens:
+  $ch = $val + CURS_CH_ZERO;
+  call CursPutChar($ch);
+  return;
+end
+
+@ @<Declare curses constants@>=
+const CURS_CH_ZERO     = #30;
+
+@ The terminal counts rows and columns from~1, so |CursMoveTo| adds one to
+each before it writes |ESC [ r ; c H|.
+
+@<curses procedures@>=
+def CursMoveTo($row, $col):
+  register $n;
+  call CursPutStr(&CursSeqCsi, len CursSeqCsi);
+  $n = $row + 1;
+  call CursPutDec($n);
+  call CursPutChar(CURS_CH_SEMI);
+  $n = $col + 1;
+  call CursPutDec($n);
+  call CursPutChar(CURS_CH_H);
+  return;
+end
+
+@<curses procedures@>=
+def CursSetInverse($on):
+  register $tmp;
+  goto Off if $on is zero;
+  call CursPutStr(&CursSeqInverseOn, len CursSeqInverseOn);
+  return;
+  Off:
+  call CursPutStr(&CursSeqInverseOff, len CursSeqInverseOff);
+  return;
+end
+
+@<curses procedures@>=
+def CursClearEol():
+  call CursPutStr(&CursSeqClearEol, len CursSeqClearEol);
+  return;
+end
+
+@<curses procedures@>=
+def CursClear():
+  call CursPutStr(&CursSeqClearScreen, len CursSeqClearScreen);
+  call CursPutStr(&CursSeqHome, len CursSeqHome);
+  return;
+end
+
+@ @<Declare curses constants@>=
+const CURS_CH_SEMI     = #3B;
+
+@ A box has |+| at its corners, |-| along its top and bottom, and vertical
+bars down its sides. |$height| and |$width| are its height and width, border
+included.
+
+@<curses procedures@>=
+def CursBox($row, $col, $height, $width):
+  register $i, $limit, $tmp, $lastRow, $lastCol, $midRow;
+
+  call CursMoveTo($row, $col);
+  call CursPutChar(CURS_CH_PLUS);
+  $limit = $width - 2;
+  $i = 0;
+  TopLoop:
+  $tmp = $i cmp $limit;
+  goto TopDone if $tmp is nonneg;
+  call CursPutChar(CURS_CH_MINUS);
+  $i = $i + 1;
+  goto TopLoop;
+  TopDone:
+  call CursPutChar(CURS_CH_PLUS);
+
+  $lastCol = $col + $width;
+  $lastCol = $lastCol - 1;
+  $limit = $height - 1;
+  $i = 1;
+  SideLoop:
+  $tmp = $i cmp $limit;
+  goto SideDone if $tmp is nonneg;
+  $midRow = $row + $i;
+  call CursMoveTo($midRow, $col);
+  call CursPutChar(CURS_CH_PIPE);
+  call CursMoveTo($midRow, $lastCol);
+  call CursPutChar(CURS_CH_PIPE);
+  $i = $i + 1;
+  goto SideLoop;
+  SideDone:
+
+  $lastRow = $row + $height;
+  $lastRow = $lastRow - 1;
+  call CursMoveTo($lastRow, $col);
+  call CursPutChar(CURS_CH_PLUS);
+  $limit = $width - 2;
+  $i = 0;
+  BotLoop:
+  $tmp = $i cmp $limit;
+  goto BotDone if $tmp is nonneg;
+  call CursPutChar(CURS_CH_MINUS);
+  $i = $i + 1;
+  goto BotLoop;
+  BotDone:
+  call CursPutChar(CURS_CH_PLUS);
+  return;
+end
+
+@ @<Declare curses constants@>=
+const CURS_CH_PLUS     = #2B;
+const CURS_CH_MINUS    = #2D;
+const CURS_CH_PIPE     = #7C;
+
+@ |CursInit| switches the console to raw mode, in which every key reaches the
+program at once and unechoed, hides the cursor and clears the screen.
+|CursFini| undoes it in the opposite order, showing the cursor, clearing the
+screen, and putting the console back in cooked mode for the shell.
+
+@<curses procedures@>=
+def CursInit():
+  call StdlibFile_Ioctl(CURS_STDIN_FD, TTY_IOCTL_SETMODE, TTY_MODE_RAW);
+  call CursPutStr(&CursSeqCursorHide, len CursSeqCursorHide);
+  call CursClear();
+  return;
+end
+
+@<curses procedures@>=
+def CursFini():
+  call CursPutStr(&CursSeqCursorShow, len CursSeqCursorShow);
+  call CursClear();
+  call StdlibFile_Ioctl(CURS_STDIN_FD, TTY_IOCTL_SETMODE, TTY_MODE_COOKED);
+  return;
+end

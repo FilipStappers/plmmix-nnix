@@ -1,0 +1,132 @@
+@* polltest — a poll that waits.
+
+The |poll-block| smoke's program. It makes a pipe and forks. The child sleeps
+a few ticks, writes one byte into the pipe and exits. The parent checks five
+answers of |poll| on the pipe's reading end, in this order:
+
+\item{1.} With a timeout of 0, before the child has written, it answers 0 at
+once.
+\item{2.} With a negative timeout it waits, and answers 1 with |POLLIN| found
+once the child's byte is there. The child is asleep when the parent first
+polls, so a |poll| that did not wait would answer 0 here.
+\item{3.} The byte read is the child's.
+\item{4.} With the child gone and the parent's own writing end closed, a
+waiting |poll| answers 1 again, for end of input, and the read that follows
+answers 0. A close wakes a waiting |poll| as a byte does.
+\item{5.} A positive timeout, which the kernel does not offer, fails with
+|ERR_INVAL|.
+
+The parent prints a line naming the first check that failed, or saying that
+all of them held.
+
+@<Program@>=
+@<Declare polltest constants@>
+data $DataBase:
+  @<Reserve polltest static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, PL_SIM_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-proc.plw";
+@<Define polltest procedures@>
+
+@ The child sleeps long enough for the parent to reach its waiting |poll|
+first.
+
+@<Declare polltest constants@>=
+const PL_SIM_HALT   = 0;
+const SYS_POLL      = 50;
+const POLLIN        = 1;
+const PL_ERR_INVAL  = 14;
+const PL_SLEEP      = 5;
+
+@<Reserve polltest static data@>=
+octa PlRfd 0;
+octa PlWfd 0;
+octa PlBuf 0;
+octa PlSet 0, POLLIN, 0;
+byte PlByte "p", 0;
+byte PlOk "poll ok", 10, 0;
+byte PlBad "poll ?", 10, 0;
+
+@ The reading end is non-blocking, so that the read after a |poll| can
+never park the parent and hide a wrong answer.
+
+@<Define polltest procedures@>=
+def ProgramMain():
+  register $pid, $rfd, $wfd;
+
+  call StdlibFile_Pipe(&PlRfd);
+  $rfd = [&PlRfd].o;
+  $wfd = [&PlWfd].o;
+  call StdlibFile_Fcntl($rfd, F_SETFL, O_NONBLOCK);
+  [&PlSet].o = $rfd;
+  $pid = call StdlibProc_Fork();
+  goto Child if $pid is zero;
+  call PlParent($rfd, $wfd);
+  return;
+
+  Child:
+  call StdlibProc_Sleep(PL_SLEEP);
+  call StdlibFile_Write($wfd, &PlByte, 1);
+  call StdlibCore_Exit(0);
+  return;
+end
+
+@ The parent counts the checks in |$step|, so that a failure names the first
+check that did not hold, as the digit in the line it prints.
+
+@<Define polltest procedures@>=
+def PlParent($rfd, $wfd):
+  register $step, $n, $tmp;
+
+  $step = 1;
+  $n = syscall SYS_POLL(&PlSet, 1, 0);
+  goto Bad if $n is nonzero;
+
+  $step = 2;
+  $n = syscall SYS_POLL(&PlSet, 1, -1);
+  $tmp = $n cmp 1;
+  goto Bad if $tmp is nonzero;
+  $tmp = &PlSet;
+  $tmp = [$tmp + 16].o;
+  $tmp = $tmp cmp POLLIN;
+  goto Bad if $tmp is nonzero;
+
+  $step = 3;
+  $n = call StdlibFile_Read($rfd, &PlBuf, 1);
+  $tmp = $n cmp 1;
+  goto Bad if $tmp is nonzero;
+  $tmp = [&PlBuf].bu;
+  $tmp = $tmp cmp 'p';
+  goto Bad if $tmp is nonzero;
+
+  $step = 4;
+  call StdlibProc_Wait();
+  call StdlibFile_Close($wfd);
+  $n = syscall SYS_POLL(&PlSet, 1, -1);
+  $tmp = $n cmp 1;
+  goto Bad if $tmp is nonzero;
+  $n = call StdlibFile_Read($rfd, &PlBuf, 1);
+  goto Bad if $n is nonzero;
+
+  $step = 5;
+  $n = syscall SYS_POLL(&PlSet, 1, 5);
+  $n = $n + PL_ERR_INVAL;
+  goto Bad if $n is nonzero;
+
+  call StdlibCore_Puts(&PlOk, len PlOk);
+  call StdlibCore_Exit(0);
+  return;
+
+  Bad:
+  $step = $step + '0';
+  $tmp = &PlBad;
+  [$tmp + 5].bu = $step;
+  call StdlibCore_Puts(&PlBad, len PlBad);
+  call StdlibCore_Exit(1);
+  return;
+end

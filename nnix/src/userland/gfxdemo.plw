@@ -1,0 +1,146 @@
+@* gfxdemo: a color chart and a pointer trail.
+
+|gfxdemo| draws with |gfx| alone, with no window server. It opens the
+framebuffer, draws a title and a chart of all 256 colors, 16 squares by 16,
+and presents the frame. Then it reads events from |/dev/input|: each move of
+the pointer leaves a small red square where the pointer now is, presented at
+once, so that the pointer draws a trail. The |q| key writes a closing line
+over the prompt at the foot of the screen, presents it, and says on the
+console that the demo is over. Without a framebuffer it says so and exits
+with status~1.
+
+@<Program@>=
+@<Declare gfxdemo constants@>
+data $DataBase:
+  @<Reserve gfxdemo static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-mem.plw";
+include "gfx.plw";
+@<Define gfxdemo procedures@>
+
+@ The title is white on black and the trail is red. The chart is 16 rows of
+16 squares, each 16 pixels on a side, and starts one character row below
+the title. The closing line is exactly as long as the prompt it replaces,
+trailing space included, so that no letter of the prompt is left behind.
+
+@<Declare gfxdemo constants@>=
+const SYS_HALT = 0;
+const GD_STATUS_Y = 288;
+const GD_FG_WHITE = #FF;
+const GD_BG_BLACK = 0;
+const GD_CURSOR_COLOR = #E0;
+const GD_SWATCH_SIZE = 16;
+const GD_SWATCH_GRID = 16;
+const GD_SWATCH_TOP  = 16;
+const GD_KEY_Q = #71;
+
+@<Reserve gfxdemo static data@>=
+byte GdTitle "NNIX GFX DEMO", 0;
+byte GdInputPath "/dev/input", 0;
+byte GdNoDevice "gfxdemo: no framebuffer", 10, 0;
+byte GdStatus "Press q here to return to the console.", 0;
+byte GdFinished "Demo finished. Return to the console. ", 0;
+byte GdReturned "gfxdemo: back at the console", 10, 0;
+octa GdEvBuf 0;
+
+@ The square in row |row| and column |col| of the chart has the color
+|row*16+col|, so the chart shows every color byte once.
+
+@<Define gfxdemo procedures@>=
+def GdDrawSwatches():
+  register $row, $col, $tmp, $color, $x, $y;
+
+  $row = 0;
+  RowLoop:
+  $tmp = $row cmp GD_SWATCH_GRID;
+  goto RowDone if $tmp is nonneg;
+
+  $col = 0;
+  ColLoop:
+  $tmp = $col cmp GD_SWATCH_GRID;
+  goto ColDone if $tmp is nonneg;
+
+  $color = $row * GD_SWATCH_GRID;
+  $color = $color + $col;
+  $x = $col * GD_SWATCH_SIZE;
+  $y = $row * GD_SWATCH_SIZE;
+  $y = $y + GD_SWATCH_TOP;
+  call GfxFillRect($x, $y, GD_SWATCH_SIZE, GD_SWATCH_SIZE, $color);
+
+  $col = $col + 1;
+  goto ColLoop;
+  ColDone:
+
+  $row = $row + 1;
+  goto RowLoop;
+  RowDone:
+  return;
+end
+
+@ |ProgramMain| draws the title and the chart and presents them, then reads
+events, each taken apart by the procedures of |gfx|, until |q| is pressed.
+A pointer move draws a square of 2 by 2 pixels and presents it at once.
+Every other event is ignored.
+
+@<Define gfxdemo procedures@>=
+def ProgramMain():
+  register $ifd, $count, $evAddr, $ev, $type, $code, $x, $y, $tmp;
+
+  $tmp = call GfxOpen();
+  goto NoDevice if $tmp is neg;
+  call GfxStr(0, 0, &GdTitle, len GdTitle, GD_FG_WHITE, GD_BG_BLACK);
+  call GdDrawSwatches();
+  call GfxStr(0, GD_STATUS_Y, &GdStatus, len GdStatus, GD_FG_WHITE, GD_BG_BLACK);
+  call GfxPresent();
+
+  $ifd = call StdlibFile_OpenPath(&GdInputPath, len GdInputPath, OPEN_R);
+  goto NoInput if $ifd is neg;
+
+  Loop:
+  $evAddr = &GdEvBuf;
+  $count = call StdlibFile_Read($ifd, $evAddr, 8);
+  goto Loop if $count is nonpos;
+  $ev = [$evAddr].o;
+
+  $type = call GfxEvtType($ev);
+  $tmp = $type cmp EVT_TYPE_MOUSEMOVE;
+  goto Move if $tmp is zero;
+  $tmp = $type cmp EVT_TYPE_KEYDOWN;
+  goto Key if $tmp is zero;
+  goto Loop;
+
+  Move:
+  $x = call GfxEvtX($ev);
+  $y = call GfxEvtY($ev);
+  call GfxFillRect($x, $y, 2, 2, GD_CURSOR_COLOR);
+  call GfxPresent();
+  goto Loop;
+
+  Key:
+  $code = call GfxEvtCode($ev);
+  $tmp = $code cmp GD_KEY_Q;
+  goto Quit if $tmp is zero;
+  goto Loop;
+
+  Quit:
+  call StdlibFile_Close($ifd);
+  call GfxStr(0, GD_STATUS_Y, &GdFinished, len GdFinished, GD_FG_WHITE, GD_BG_BLACK);
+  call GfxPresent();
+  call GfxClose();
+  call StdlibCore_Puts(&GdReturned, len GdReturned);
+  call StdlibCore_Exit(0);
+  return;
+
+  NoInput:
+  call GfxClose();
+  NoDevice:
+  call StdlibCore_Puts(&GdNoDevice, len GdNoDevice);
+  call StdlibCore_Exit(1);
+  return;
+end

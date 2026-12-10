@@ -1,0 +1,883 @@
+@* Introduction.
+
+The three tools of the PL/MMIX system, \.{plmmix-tangle}, \.{plmmix-weave}
+and \.{plmmix-compiler}, are separate programs with separate jobs, but
+underneath they do some of the same small things: they measure and compare
+byte strings, carve their buffers from an arena, read their input, fill an
+output buffer, convert integers to text, and stop with a diagnostic when
+something is wrong.  The routines that do such a thing
+the same way in more than one tool are collected in this library and
+written once.
+Each tool is built from its own program together with this library, and it
+calls these routines exactly like its own.
+
+The library has no main program.  It contributes procedures, and the
+constants and data they need, to the tool it is built into; the tool's own
+main program decides when they run.  A routine belongs here when two or
+more tools would otherwise carry the same code; a tool that has no use for
+one of them simply never calls it.  No tool defines a name that the
+library defines.
+
+In the other direction, a routine names what it needs from the tool it
+is built into: the tool's buffers and their limits (|OutputBuf| and
+|OUT_MAX|, for instance), the counters that go with them, and the texts
+of its messages (|ErrOutFull|, say), which stay with the tool because
+each one names the tool that stops.  Each section below says what its
+routines need.
+
+Everything here follows the calling conventions of the tools themselves:
+arguments arrive in |$0|, |$1|, \dots, a result is returned in the
+procedure's result register, and no routine keeps state between calls
+unless its section says so.  Register~|$255|, through which the
+simulator's traps take their argument and return their result, is called
+|$ioReg| in every tool, and the library uses that name too.
+
+@* String utilities.
+
+The tools treat every string as raw bytes and assume no character
+encoding.  A string is either null-terminated, the form of the messages and
+names stored in the data segment, or a \emph{slice}, given by a pointer and
+a length, the form of everything cut out of the input.
+
+@ |StrLen| counts the bytes of a null-terminated string, up to but not
+including the first null byte.
+
+@<Procedures@>=
+def StrLen($s) -> $n:
+  register $c;
+  $n = 0;
+  Loop:
+  $c = [$s].bu;
+  if $c is zero:
+    return $n;
+  end
+  $s = $s + 1;
+  $n = $n + 1;
+  goto Loop;
+end
+
+@ |StrEq| compares two slices and returns~1 when they are equal, 0
+otherwise.  Slices of different lengths are unequal at once; only when
+the lengths agree are the bytes compared, one at a time, until the first
+difference.
+
+@<Procedures@>=
+def StrEq($p1, $l1, $p2, $l2) -> $r:
+  register $c1, $c2, $tmp;
+  $tmp = $l1 - $l2;
+  if $tmp is nonzero:
+    return 0;
+  end
+  Loop:
+  if $l1 is zero:
+    return 1;
+  end
+  $c1 = [$p1].bu;
+  $c2 = [$p2].bu;
+  $tmp = $c1 - $c2;
+  if $tmp is nonzero:
+    return 0;
+  end
+  $p1 = $p1 + 1;
+  $p2 = $p2 + 1;
+  $l1 = $l1 - 1;
+  goto Loop;
+end
+
+@ |StrEqZ| compares two null-terminated strings and returns~1 when they
+are equal, 0 otherwise.  The tools use it on the command line, where every
+argument arrives null-terminated.
+
+@<Procedures@>=
+def StrEqZ($p1, $p2) -> $r:
+  register $c1, $c2, $tmp;
+  Loop:
+  $c1 = [$p1].bu;
+  $c2 = [$p2].bu;
+  $tmp = $c1 - $c2;
+  goto No if $tmp is nonzero;
+  goto Yes if $c1 is zero;
+  $p1 = $p1 + 1;
+  $p2 = $p2 + 1;
+  goto Loop;
+  Yes:
+  return 1;
+  No:
+  return 0;
+end
+
+@* Output.
+
+Each tool builds its whole output in memory before it writes any of it:
+the compiler's assembly text, tangle's program, weave's \LaTeX{}
+document.  A run that stops on an error therefore leaves standard output
+empty instead of holding half a result.  The buffer belongs to the tool,
+which sizes it: |OutputBuf| points to |OUT_MAX| bytes, and |$out_end|
+counts the bytes in use.  The routines below append to it, and each
+first checks that the result still fits; when it does not, the tool
+stops with its own message, |ErrOutFull|.
+
+@ |AppendByte| appends one byte.  It is the hot path of every tool,
+called for most bytes of the output, so it is kept short.
+
+@<Procedures@>=
+def AppendByte($ch):
+  register $tmp;
+  $tmp = $out_end cmpu OUT_MAX;
+  if $tmp is nonneg:
+    call ErrHalt(&ErrOutFull);
+  end
+  $OutputBuf[$out_end].bu = $ch;
+  $out_end = $out_end + 1;
+  return;
+end
+
+@ |AppendBytes| appends a slice.  It checks the whole slice against
+|OUT_MAX| once, then copies it through a moving destination pointer and
+stores the new |$out_end| only at the end.
+
+@<Procedures@>=
+def AppendBytes($src, $len):
+  register $ch, $dst, $end_after, $tmp;
+  goto Done if $len is zero;
+  $end_after = $out_end + $len;
+  $tmp = $end_after cmpu OUT_MAX;
+  if $tmp is pos:
+    call ErrHalt(&ErrOutFull);
+  end
+  $dst = $OutputBuf + $out_end;
+  Loop:
+  goto DoneStore if $len is zero;
+  $ch = [$src].bu;
+  [$dst].bu = $ch;
+  $src = $src + 1;
+  $dst = $dst + 1;
+  $len = $len - 1;
+  goto Loop;
+  DoneStore:
+  $out_end = $end_after;
+  Done:
+  return;
+end
+
+@ |AppendCStr| appends a null-terminated string.  Rather than measure
+the string first and then copy it, it copies in one pass: since it does
+not know the length in advance, it compares the destination pointer with
+the end of the buffer, computed once, at every byte.
+
+@<Procedures@>=
+def AppendCStr($ptr):
+  register $ch, $tmp, $dst, $limit;
+  $dst   = $OutputBuf + $out_end;
+  $limit = $OutputBuf + OUT_MAX;
+  Loop:
+  $ch = [$ptr].bu;
+  if $ch is zero:
+    $out_end = $dst - $OutputBuf;
+    return;
+  end
+  $tmp = $dst cmpu $limit;
+  if $tmp is nonneg:
+    call ErrHalt(&ErrOutFull);
+  end
+  [$dst].bu = $ch;
+  $dst = $dst + 1;
+  $ptr = $ptr + 1;
+  goto Loop;
+end
+
+@ |AppendInt| appends a nonnegative integer in decimal.  The usual
+divide-by-ten loop produces the digits least significant first, so they
+are collected in |IntBuf|, a scratch buffer of at least 20 bytes (the
+digits of the largest octabyte) that each tool supplies, and then
+appended in reverse.  Zero is a case of its own, since the loop would
+produce no digit for it.  The division is signed, and \.{DIV} rounds
+toward minus infinity, so for a negative argument the quotient would
+stop at $-1$ and the loop would never end; a caller with a signed value
+writes the minus sign itself and passes the magnitude.
+
+@<Procedures@>=
+def AppendInt($n):
+  register $count, $digit, $tmp, $ptr;
+  if $n is zero:
+    call AppendByte('0');
+    return;
+  end
+  $count = 0;
+  Loop:
+  goto Emit if $n is zero;
+  $tmp = $n / 10;
+  $digit = $tmp * 10;
+  $digit = $n - $digit;
+  $digit = $digit + '0';
+  $ptr = $IntBuf + $count;
+  [$ptr].bu = $digit;
+  $count = $count + 1;
+  $n = $tmp;
+  goto Loop;
+  Emit:
+  if $count is zero:
+    return;
+  end
+  $count = $count - 1;
+  $ptr = $IntBuf + $count;
+  $digit = [$ptr].bu;
+  call AppendByte($digit);
+  goto Emit;
+end
+
+@ The simulator's |FREAD| and |FWRITE| traps take, in |$ioReg|, the
+address of a two-octabyte argument block: a buffer pointer, then a byte
+count.  One block, |FIOArgs|, serves every such trap in a tool.  Each
+trap fills it just before it runs, and no two are ever in progress at
+once, so sharing it is safe; it also saves global registers, of which
+\.{mmixal} allows only a limited number.
+
+|FlushOutput| writes the |$out_end| bytes of |OutputBuf| to standard
+output with one |FWRITE|.  Each tool calls it once, as the last step of
+its main program.
+
+@<Data segment@>=
+greg $FIOArgs[16];
+
+@<Procedures@>=
+def FlushOutput():
+  [$FIOArgs].o     = $OutputBuf;
+  [$FIOArgs + 8].o = $out_end;
+  $ioReg = $FIOArgs;
+  trap 0, FWRITE, STDOUT;
+  return;
+end
+
+@* The heap allocator.
+
+Each tool carves its big working buffers from a single arena with a
+bump allocator.  Nothing is ever freed --- a tool runs to completion and
+exits --- so |Alloc(n)| just returns the current break, |$heap_next|,
+and advances it by |n| rounded up to an octabyte.  |$heap_limit| is the
+first byte past the arena.  The arena belongs to the tool: each tool
+keeps a fixed array in its data segment and sets both registers at
+startup.
+
+When a request would cross |$heap_limit|, |Alloc| calls the tool's
+|HeapGrow| with the end it needs.  The arena is fixed, so |HeapGrow|
+stops the tool with a message; an overrun halts loudly and never runs
+silently past the arena.
+
+@<Data segment@>=
+greg $heap_next = 0;       # bump cursor for the arena
+greg $heap_limit = 0;      # first byte past the claimed arena
+
+@<Procedures@>=
+def Alloc($n) -> $p:
+  register $r, $end, $c;
+  $r = $n + 7;
+  $r = $r andn 7;
+  $p = $heap_next;
+  $end = $p + $r;
+  $c = $heap_limit cmp $end;
+  goto Grow if $c is neg;     # $heap_limit < $end: request crosses the arena
+Bump:
+  $heap_next = $end;
+  return $p;
+Grow:
+  call HeapGrow($end);             # halts: the arena is fixed
+  goto Bump;
+end
+
+@* Reading the source.
+
+Every tool reads its whole input before it looks at any of it.
+|ReadAll| fills |SourceBuf|, which the tool allocates with |SOURCE_MAX|
+bytes, from standard input in one |FREAD| call, and stores the number of
+bytes read in |$src_len|.
+
+The |FREAD| trap takes the argument block |FIOArgs| (buffer pointer,
+then requested byte count) and returns in |$ioReg| the number of bytes
+transferred minus the number requested: zero on a complete read,
+negative on a short one (end of file), and $-1$ minus the requested
+count on a read error.  The byte count is therefore |SOURCE_MAX| plus
+the result, which is negative only after an error; the tool then stops
+with its message |ErrSrcRead|.  A source that fills all |SOURCE_MAX|
+bytes may have been cut off, and there is no telling whether it was, so
+that case stops the tool too, with |ErrSrcFull|, rather than let it
+produce wrong output silently.
+
+@<Procedures@>=
+def ReadAll():
+  register $tmp;
+  [$FIOArgs].o = $SourceBuf;
+  $tmp = SOURCE_MAX;
+  [$FIOArgs + 8].o = $tmp;
+  $ioReg = $FIOArgs;
+  trap 0, FREAD, STDIN;
+  $tmp = SOURCE_MAX;
+  $src_len = $ioReg + $tmp;
+  goto SizeOk if $src_len is nonneg;
+  call ErrHalt(&ErrSrcRead);
+  SizeOk:
+  $tmp = SOURCE_MAX;
+  if $src_len >=u $tmp:
+    # Exactly SOURCE_MAX bytes were read; there may be more that did not fit.
+    call ErrHalt(&ErrSrcFull);
+  end
+  return;
+end
+
+@* The source name.
+
+Each tool reports the name of its source: the compiler and tangle in
+their diagnostics, tangle also in its |#line| directives, and weave in
+the title of the document.  The source itself arrives on standard input,
+which has no name, so the name comes from the command line: the
+simulator starts a program with the argument count in |$0| and, in
+|$1|, the address of an array of octabyte pointers to the arguments,
+whose second entry, |argv[1]|, is the name.
+
+|InitSourceName| copies |argv[1]| (if present and non-null) into
+|SourceNameBuf|; otherwise it copies the tool's default name,
+|DefaultSourceName|.  The copy holds at most |SOURCE_NAME_MAX - 1| bytes
+plus the terminating zero.  A longer name stops the tool with
+|ErrSrcName|, which each tool defines with its own name: cut short, the
+name would be wrong in messages, |#line| directives and a document's
+title, and tangle would resolve an |include| against the wrong
+directory.  A tool records
+the name before its heap arena exists, so the buffer is a fixed one in
+the data segment.
+
+@<Constants@>=
+const SOURCE_NAME_MAX = 1024;     # max source filename length, with its zero
+
+@<Data segment@>=
+greg $SourceNameBuf[SOURCE_NAME_MAX];
+
+@<Procedures@>=
+def InitSourceName($argc, $argv):
+  register $src, $dst, $limit, $ch, $tmp;
+  $dst = $SourceNameBuf;
+  $limit = SOURCE_NAME_MAX - 1;
+  $src = &DefaultSourceName;
+  goto UseDefault if $argc < 2;
+  # argv is an octa array, so argv[1] lives 8 bytes past argv[0].
+  $tmp = $argv + 8;
+  $src = [$tmp].o;
+  goto UseDefault if $src is zero;
+  goto Loop;
+  UseDefault:
+  $src = &DefaultSourceName;
+  Loop:
+  $ch = [$src].bu;
+  goto Done if $ch is zero;
+  if $limit is zero:
+    call ErrHalt(&ErrSrcName);
+  end
+  [$dst].bu = $ch;
+  $dst = $dst + 1;
+  $src = $src + 1;
+  $limit = $limit - 1;
+  goto Loop;
+  Done:
+  [$dst].bu = 0;
+  return;
+end
+
+@* Errors.
+
+Every error a tool detects is fatal.  |ErrHalt| writes the tag
+\.{PLMMIX-ERROR}, the string |ErrTagPrefix|, and then a null-terminated
+message to standard error, and halts.  The tag is the same in every
+tool, so the failure of any of them is recognised in the same way; the
+message, which the caller passes, names the tool.  A tool
+that reports a source position builds its message in its own routines
+and starts it with the same tag.
+
+The exit status is set twice.  The simulator \.{mmix} reports the value
+of |$255| as its exit status, whatever the operand of the halting trap
+says, so |ErrHalt| sets |$ioReg| to~1 just before the trap; otherwise a
+failed run could end with a zero left there by an earlier trap and pass
+for a successful one.  The trap's operand is~1 as well, for a system
+that takes the exit status from there.
+
+@<Data segment@>=
+byte ErrTagPrefix "PLMMIX-ERROR ", 0;
+
+@<Procedures@>=
+def ErrHalt($msg):
+  $ioReg = &ErrTagPrefix;
+  trap 0, FPUTS, STDERR;
+  $ioReg = $msg;
+  trap 0, FPUTS, STDERR;
+  $ioReg = 1;                     # exit status for the host simulator
+  trap 0, HALT, 1;
+end
+
+@* Character classes.
+
+The compiler's lexer, tangle's \.{include} matcher and weave's scanners
+all ask the same few questions about a byte: is it a digit, a
+hexadecimal digit, a letter, white space, a byte that may start or
+continue an identifier?  Each question has one answer, given here once
+by a table of 256 class bytes, |CharClass|, indexed by the byte.  A class
+is a bit; a byte may belong to several classes, and a question asks for
+the union of the classes that answer it, so every test is one load and
+one |AND|.
+
+The classes are ASCII ranges, plus one for the bytes from 128 up:
+\begin{itemize}
+  \item |CC_DIGIT|: \.{0}--\.{9};
+  \item |CC_ALPHA_US|: \.{A}--\.{Z}, \.{a}--\.{z} and the underscore;
+  \item |CC_HEX_ALPHA|: \.{A}--\.{F} and \.{a}--\.{f};
+  \item |CC_SPACE32|: every byte from 0 to 32, the space; so the control
+    bytes, newline and tab among them, count as white space;
+  \item |CC_HIGH|: every byte from 128 to 255.
+\end{itemize}
+An identifier of PL/MMIX starts with a letter, an underscore or a byte
+from 128 up, and continues with those or digits.  The high bytes are
+there so that names written in UTF-8 (a Greek register alias, say) pass
+through without tables of Unicode letters: every byte of such a
+character is 128 or more.
+
+@<Constants@>=
+const CC_DIGIT     = #01;
+const CC_ALPHA_US  = #02;
+const CC_HEX_ALPHA = #04;
+const CC_SPACE32   = #08;
+const CC_HIGH      = #10;
+const CC_ALNUM_US  = #03;          # digit | alpha_us
+const CC_HEX       = #05;          # digit | hex_alpha
+const CC_ID_START  = #12;          # alpha_us | high
+const CC_ID_CONT   = #13;          # digit | alpha_us | high
+
+@ |InitCharClass| fills |CharClass|, one range at a time.  The data
+segment starts zero-filled, so a byte that no range covers belongs to no
+class.  Every tool calls it once, at startup, before it looks at its
+input; the table is a fixed one in the data segment.
+
+@<Data segment@>=
+greg $CharClass[256];
+
+@<Procedures@>=
+def InitCharClass():
+  register $i, $end, $cls;
+  $i = 0;
+  SpaceLoop:
+  $end = $i - 33;
+  goto SpaceDone if $end is nonneg;
+  [$CharClass + $i].b = CC_SPACE32;
+  $i = $i + 1;
+  goto SpaceLoop;
+  SpaceDone:
+  $i = '0';
+  DigLoop:
+  $end = $i - '9';
+  goto DigDone if $end is pos;
+  [$CharClass + $i].b = CC_DIGIT;
+  $i = $i + 1;
+  goto DigLoop;
+  DigDone:
+  $i = 'A';
+  UpHexLoop:
+  $end = $i - 'F';
+  goto UpHexDone if $end is pos;
+  $cls = CC_ALPHA_US | CC_HEX_ALPHA;
+  [$CharClass + $i].b = $cls;
+  $i = $i + 1;
+  goto UpHexLoop;
+  UpHexDone:
+  $i = 'G';
+  UpLoop:
+  $end = $i - 'Z';
+  goto UpDone if $end is pos;
+  [$CharClass + $i].b = CC_ALPHA_US;
+  $i = $i + 1;
+  goto UpLoop;
+  UpDone:
+  $i = 'a';
+  LoHexLoop:
+  $end = $i - 'f';
+  goto LoHexDone if $end is pos;
+  $cls = CC_ALPHA_US | CC_HEX_ALPHA;
+  [$CharClass + $i].b = $cls;
+  $i = $i + 1;
+  goto LoHexLoop;
+  LoHexDone:
+  $i = 'g';
+  LoLoop:
+  $end = $i - 'z';
+  goto LoDone if $end is pos;
+  [$CharClass + $i].b = CC_ALPHA_US;
+  $i = $i + 1;
+  goto LoLoop;
+  LoDone:
+  [$CharClass + '_'].b = CC_ALPHA_US;
+  $i = 128;
+  HighLoop:
+  $end = $i - 256;
+  goto HighDone if $end is nonneg;
+  [$CharClass + $i].b = CC_HIGH;
+  $i = $i + 1;
+  goto HighLoop;
+  HighDone:
+  return;
+end
+
+@ The tests.  Each returns 0 when the byte is outside the classes it
+asks for and a nonzero bit pattern, not necessarily~1, when it is
+inside; callers test the result with |is zero| or |is nonzero|.
+|IsDigit| asks for a decimal digit and |IsHexDigit| for a hexadecimal
+one.  |IsIdentStart| and |IsIdentCont| ask whether a byte may start or
+continue an identifier.  |IsAlphaUS| and |IsAlnumUS| ask the same two
+questions without the high bytes, for a reader that cares only about
+ASCII names, and |IsSpace32| asks for white space.
+
+@<Procedures@>=
+def IsDigit($c) -> $r:
+  $r = [$CharClass + $c].bu;
+  $r = $r & CC_DIGIT;
+  return $r;
+end
+
+def IsHexDigit($c) -> $r:
+  $r = [$CharClass + $c].bu;
+  $r = $r & CC_HEX;
+  return $r;
+end
+
+def IsIdentStart($c) -> $r:
+  $r = [$CharClass + $c].bu;
+  $r = $r & CC_ID_START;
+  return $r;
+end
+
+def IsIdentCont($c) -> $r:
+  $r = [$CharClass + $c].bu;
+  $r = $r & CC_ID_CONT;
+  return $r;
+end
+
+def IsAlphaUS($c) -> $r:
+  $r = [$CharClass + $c].bu;
+  $r = $r & CC_ALPHA_US;
+  return $r;
+end
+
+def IsAlnumUS($c) -> $r:
+  $r = [$CharClass + $c].bu;
+  $r = $r & CC_ALNUM_US;
+  return $r;
+end
+
+def IsSpace32($c) -> $r:
+  $r = [$CharClass + $c].bu;
+  $r = $r & CC_SPACE32;
+  return $r;
+end
+
+@* Keywords.
+
+PL/MMIX reserves the words of |KeywordTable|: they cannot name a label, a
+constant or a procedure.  The compiler's lexer looks every identifier up
+in the table, and weave sets every word it finds there in bold, so the
+list is written once, here.
+
+Each entry is a length byte followed by that many bytes of the word, and
+a zero length byte ends the table.  A length-prefixed layout suits both
+readers: an identifier's length is known before it is looked up, so an
+entry of another length is passed over without a look at its bytes.  The
+longest keyword, |continue|, has eight bytes, so one length byte is more
+than enough.
+
+The position of an entry, counted from~1, is the keyword's code in the
+compiler, so adding, removing or moving an entry means renumbering the
+compiler's |KW_*| constants from that entry on.  The table holds the 72
+keywords; |len| comes last.
+
+@<Data segment@>=
+byte KeywordTable
+  3, "def",    3, "end",    5, "begin",  2, "if",     4, "elif",   4, "else",
+  5, "while",  2, "do",     4, "loop",   5, "break",  8, "continue",
+  4, "goto",   4, "call",   6, "return",
+  4, "greg",   4, "data",   3, "loc",    7, "reserve", 8, "register",
+  5, "const",  5, "local",
+  4, "code",   4, "byte",   4, "wyde",   5, "tetra",  4, "octa",
+  8, "rounding", 4, "save",   6, "unsave",
+  5, "preld",  5, "prego",  5, "prest",  5, "syncd",  6, "syncid", 4, "sync",
+  5, "cswap",  5, "ldvts",  4, "trap",   4, "trip",   6, "resume",
+  6, "likely", 8, "unlikely",
+  2, "is",     3, "neg",    4, "zero",   3, "pos",    3, "odd",
+  6, "nonneg", 7, "nonzero", 6, "nonpos", 4, "even",
+  7, "nearest", 2, "up",     4, "down",
+  4, "andn",   3, "orn",    4, "nand",   3, "nor",    4, "nxor",
+  3, "mor",    4, "mxor",   3, "mux",    4, "sadd",
+  4, "bdif",   4, "wdif",   4, "tdif",   4, "odif",
+  3, "cmp",    4, "cmpu",
+  7, "syscall", 4, "main",   3, "len",
+  0;
+
+@* Comments and hexadecimal constants.
+
+The character |#| has two jobs in PL/MMIX: it begins a comment, which
+runs to the end of the line, and it begins a hexadecimal constant such
+as |#FF|.  The compiler's lexer, tangle and weave's scanners decide
+between them by one rule, |HashStartsComment|: a |#| followed by a
+hexadecimal digit begins a constant, and any other |#|, the last byte of
+the text among them, begins a comment.  |HashStartsComment| returns~1
+when the |#| at |$p| begins a comment and 0 when it begins a constant;
+|$end| is the first byte past the text.
+
+@<Procedures@>=
+def HashStartsComment($p, $end) -> $r:
+  register $ch, $t;
+  $r = 1;
+  $t = $p + 1;
+  goto Done if $t >=u $end;
+  $ch = [$t].bu;
+  $t = call IsHexDigit($ch);
+  goto Done if $t is zero;
+  $r = 0;
+  Done:
+  return $r;
+end
+
+@* Whole-line debug controls.
+
+A code body may hold lines that belong only to a debug build.  A line
+|@@debug| or |@@debug(name)| opens such a block, and a line |@@end|
+closes it.  Tangle drops the control lines, and drops the block too
+unless the build asks for it (|--debug|, or |--debug-feature=name| for a
+named block); weave sets the block apart in a smaller type, or leaves
+it out.  The two tools read the controls by the one rule below, so a
+line that one of them takes for a control the other cannot set or copy
+as code.
+
+|MatchDebugCtl| classifies a code line, at its start, as a whole-line
+debug control.  It returns 1 for a bare |@@debug|, 3 for
+|@@debug(name)|, 2 for |@@end|, and 0 for anything else, and it
+consumes nothing; an opener is thus an odd result.  After optional
+blanks and tabs the control word must stand at the start of the line;
+|@@debug(| must be closed by a |)| on the same line, and the name is
+left in |$debug_feat_ptr| and |$debug_feat_len|, which keep it until the
+next call.  The control must then be followed by a blank, a tab, a
+newline or the end of the text, and whatever else follows on its line
+is ignored.  Any other line, an unterminated |@@debug(| or a control
+word followed by some other byte included, is not a control, and its
+bytes are code.  The probe looks only at the shape of the line, without
+asking whether a named feature is enabled.
+
+@<Data segment@>=
+greg $debug_feat_ptr = 0;
+greg $debug_feat_len = 0;
+
+@<Procedures@>=
+def MatchDebugCtl($scan, $send) -> $result:
+  register $probe, $ch;
+  $result = 0;
+  $debug_feat_len = 0;
+  $probe = $scan;
+  Lead:
+  goto Done if $probe >=u $send;
+  $ch = [$probe].bu;
+  goto At if $ch == '@';
+  goto Done if $ch == '\n';
+  goto LeadStep if $ch == ' ';
+  goto LeadStep if $ch == '\t';
+  goto Done;
+  LeadStep:
+  $probe = $probe + 1;
+  goto Lead;
+  At:
+  $probe = $probe + 1;
+  goto Done if $probe >=u $send;
+  $ch = [$probe].bu;
+  goto MaybeDebug if $ch == 'd';
+  goto MaybeEnd if $ch == 'e';
+  goto Done;
+  MaybeDebug:
+  $probe = $probe + 1;
+  goto Done if $probe >=u $send;
+  $ch = [$probe].bu;
+  goto Done if $ch != 'e';
+  $probe = $probe + 1;
+  goto Done if $probe >=u $send;
+  $ch = [$probe].bu;
+  goto Done if $ch != 'b';
+  $probe = $probe + 1;
+  goto Done if $probe >=u $send;
+  $ch = [$probe].bu;
+  goto Done if $ch != 'u';
+  $probe = $probe + 1;
+  goto Done if $probe >=u $send;
+  $ch = [$probe].bu;
+  goto Done if $ch != 'g';
+  $probe = $probe + 1;
+  $result = 1;
+  goto Done if $probe >=u $send;
+  $ch = [$probe].bu;
+  goto TailByte if $ch != '(';
+  # @@debug(name): the name runs to a closing parenthesis on this line.
+  $result = 0;
+  $probe = $probe + 1;
+  $debug_feat_ptr = $probe;
+  FeatScan:
+  goto Done if $probe >=u $send;
+  $ch = [$probe].bu;
+  goto FeatEnd if $ch == ')';
+  goto Done if $ch == '\n';
+  $probe = $probe + 1;
+  goto FeatScan;
+  FeatEnd:
+  $debug_feat_len = $probe - $debug_feat_ptr;
+  $probe = $probe + 1;
+  $result = 3;
+  goto Tail;
+  MaybeEnd:
+  $probe = $probe + 1;
+  goto Done if $probe >=u $send;
+  $ch = [$probe].bu;
+  goto Done if $ch != 'n';
+  $probe = $probe + 1;
+  goto Done if $probe >=u $send;
+  $ch = [$probe].bu;
+  goto Done if $ch != 'd';
+  $probe = $probe + 1;
+  $result = 2;
+  # The byte after the control: a blank, a tab, a newline or the end.
+  Tail:
+  goto Done if $probe >=u $send;
+  $ch = [$probe].bu;
+  TailByte:
+  goto Done if $ch == ' ';
+  goto Done if $ch == '\t';
+  goto Done if $ch == '\n';
+  $result = 0;
+  Done:
+  return $result;
+end
+
+@* Doubled at-signs.
+
+In a web the at-sign opens the sigils that cut the text into prose and
+code and that name chunks.  A doubled at-sign stands for one literal
+at-sign, in prose and in code, in a string, a comment or a chunk name
+alike: tangle writes one, and weave sets one.  The pair is read as a
+unit, so its second at-sign never opens a sigil of its own; a run of
+three is a pair and a single at-sign.  |IsDoubledAt| returns~1 when the
+byte at |$p| and the one after it, before |$end|, are both at-signs, and
+0 otherwise.
+
+@<Procedures@>=
+def IsDoubledAt($p, $end) -> $r:
+  register $q, $ch;
+  $r = 0;
+  $q = $p + 1;
+  goto Done if $q >=u $end;
+  $ch = [$p].bu;
+  goto Done if $ch != '@';
+  $ch = [$q].bu;
+  goto Done if $ch != '@';
+  $r = 1;
+  Done:
+  return $r;
+end
+
+@* Chunk names.
+
+A chunk name opens with |@@<| and runs to the next |@@>|; a definition
+then has an equals sign, a reference does not.  The name may hold any
+byte, a newline among them, and a doubled at-sign in it is read as a
+unit (|IsDoubledAt|), so |@@@@>| inside a name is an escaped at-sign and
+a |>|, not the end.  |ChunkNameLength| measures the name that starts at
+|$ns|, just after the opening sigil: it returns the number of bytes
+before the closing |@@>|, or $-1$ when no closing sigil comes before
+|$end|.  Tangle's parser and expander and every scan of weave that meets
+a chunk name end it here, so the two tools always agree on where a name
+stops and what it says.
+
+@<Procedures@>=
+def ChunkNameLength($ns, $end) -> $nr:
+  register $q, $ch, $t;
+  $q = $ns;
+  Loop:
+  goto None if $q >=u $end;
+  $ch = [$q].bu;
+  goto Step if $ch != '@';
+  $t = call IsDoubledAt($q, $end);
+  goto Pair if $t is nonzero;
+  $t = $q + 1;
+  goto None if $t >=u $end;
+  $ch = [$t].bu;
+  goto Step if $ch != '>';
+  $nr = $q - $ns;
+  return $nr;
+  Pair:
+  $q = $q + 1;
+  Step:
+  $q = $q + 1;
+  goto Loop;
+  None:
+  $nr = -1;
+  return $nr;
+end
+
+@* Strings and character literals.
+
+A string is a double-quoted span and a character literal a
+single-quoted one; inside either a backslash takes the byte after it
+along, so a quote after a backslash closes nothing.  Nothing inside a
+literal opens anything: the double quote of \.{'"'} opens no string, and
+the |#| of \.{'\#'} or \.{"\#"} no comment.  Weave sets a literal whole,
+and tangle reads past it when it asks whether a section sigil stands in
+a comment; both measure it with |SkipLiteral|.
+
+|SkipLiteral| returns the address just past the literal that opens at
+|$p|, a string (a double quote) or a character literal (a single quote):
+past the next unescaped quote of the same kind, a backslash taking the
+byte after it along.  A string that does not close runs to |$end|, and
+no further: a backslash that is the last byte before |$end| takes
+nothing along.  A character literal must close on its line (a newline
+after a backslash ends it too): a single quote without a partner there
+opens nothing, and |SkipLiteral| returns |$p| itself, so the caller
+treats the quote as an ordinary byte.
+
+@<Procedures@>=
+def SkipLiteral($p, $end) -> $next:
+  register $q, $quote, $ch, $t;
+  $quote = [$p].bu;
+  $q = $p + 1;
+  Loop:
+  goto Open if $q >=u $end;
+  $ch = [$q].bu;
+  $t = $ch - $quote;
+  goto Close if $t is zero;
+  $t = $ch - '\n';
+  goto SLNewline if $t is zero;
+  $t = $ch - 92;
+  goto Escape if $t is zero;
+  $q = $q + 1;
+  goto Loop;
+  Escape:
+  $q = $q + 1;
+  goto Open if $q >=u $end;
+  $ch = [$q].bu;
+  $t = $ch - '\n';
+  goto SLNewline if $t is zero;
+  $q = $q + 1;
+  goto Loop;
+  SLNewline:
+  $t = $quote - 39;
+  goto None if $t is zero;
+  $q = $q + 1;
+  goto Loop;
+  Open:
+  $t = $quote - 39;
+  goto None if $t is zero;
+  $next = $q;
+  return $next;
+  Close:
+  $next = $q + 1;
+  return $next;
+  None:
+  $next = $p;
+  return $next;
+end
+

@@ -1,0 +1,43 @@
+@* One command, from keystroke to disk and back.
+
+Before we take the kernel apart, here is all of it at work once. The shell,
+pid~0, has printed its prompt, the disk holds a file |/notes| of six bytes,
+|hello| and a newline, and the user types |cat /notes|.
+
+@ The shell reads its line one byte at a time. Each |fread| traps to
+|ForcedTrapHandler|, and the handler passes the read to |FsRead|. Descriptor~0
+is the terminal, so |FsRead| calls |FsReadConsole|. In cooked mode, the
+terminal's usual one, nothing can be read until a whole line has been typed,
+so the shell must wait for the terminal, and |ProcessSwitchToNextReady| looks
+for another process to run. There is none, and the machine idles with the
+terminal's interrupt enabled.
+
+@ Each keystroke sets the terminal's bit in |rQ| and brings the machine to
+|DynTrapHandler|, which hands the byte to |TtyFeedByte|, the line discipline.
+The discipline echoes the byte and adds it to the line being typed. The
+newline ends the line, and the discipline makes it readable and wakes the
+shell. The shell's |TRAP| runs again, since the shell was set aside with
+ropcode~0, and this time the bytes are there.
+
+@ The shell splits the line into |cat| and |/notes| and forks. |ProcessFork|
+gives the child, pid~1, a copy of the shell's registers and descriptors. The
+two share the shell's ordinary writable pages until one of them writes to a
+page, and only then is that page copied. The shell waits for this child with
+|waitpid(child, 0)|, and the child execs |/cat|. |FsLookupPath| finds the name
+in the root directory. The loader reads the program's pages into fresh frames,
+releases the child's old image, and starts the child at the new entry point.
+The child is now cat.
+
+@ Cat opens |/notes| and reads it. |FsRead| dispatches to |FsReadFile|,
+which uses the file's inode to map the offset to a disk block and asks
+|BufCacheGet| for the block. The block is missing from the cache, so the
+cache calls |BlockBackendRead|, which stores the block number and a read
+command into the disk's registers and loads the block back. Six bytes go
+into cat's buffer, cat writes them to descriptor~1, the terminal, and |hello|
+appears. The next read answers~0, the end of the file,
+and cat exits.
+
+@ The exit returns cat's frames to the pool, closes its descriptors, and
+wakes the shell, which finds cat's pid as the answer of its |waitpid|.
+The shell prints its prompt and reads again, and the machine idles where it
+began.

@@ -1,0 +1,564 @@
+@* The console.
+
+The kernel talks to people through its {\it console\/}@^console@>. Output
+comes first: boot's banner, a fail-loud check's last words, and every byte a
+program writes to its standard output pass through one procedure,
+|ConsoleWriteByte|. Input comes later. It arrives from the keyboard through
+the {\it terminal\/} device, and it needs a driver that keeps the typed bytes
+until a program reads them and lets the user edit a line before sending it.
+The second half of this chapter builds that driver.
+
+There are two places a byte can go. The simulator's own console is an
+address that no device claims. A byte stored at |ConsoleAddr| goes to the
+simulator's handler for unclaimed addresses, and it shows only in the
+simulator's trace. This is the console of last resort, used only when boot
+has found no terminal.
+
+@<Constants@>=
+const ConsoleAddr = #8000000000000008;
+
+@ The {\it terminal\/}@^terminal device@> is a richer device, one of those
+that the appendix {\it The NNIX Device Layer in C\/} adds to the simulator.
+It has four registers. The status register has |TTY_STATUS_RX_READY| set
+while a byte waits in the data register, and |TTY_STATUS_RX_CLOSED| set when
+none waits and none ever will, because no keyboard is attached or its input
+has closed. A load from the data register takes the waiting byte, and a store
+sends a byte to the host's standard output. A store of
+|TTY_CONTROL_RX_INTERRUPT| to the control register enables the interrupt,
+after which the device raises |TTY_RX_BIT| in |rQ| whenever a byte waits. The
+probe register reads |TTY_PROBE_MAGIC|, the letters ``NNIXTTY0'', when the
+device is present; a simulator without it leaves the address unclaimed, and
+the load reads zero.
+
+@<Constants@>=
+const TtyStatusAddr  = #8001000000000000;
+const TtyDataAddr    = #8001000000000008;
+const TtyControlAddr = #8001000000000010;
+const TtyProbeAddr   = #8001000000000018;
+const TTY_PROBE_MAGIC = #4E4E495854545930;   # "NNIXTTY0"
+const TTY_STATUS_RX_READY = 1;
+const TTY_STATUS_RX_CLOSED = 4;
+const TTY_CONTROL_RX_INTERRUPT = 1;
+const TTY_RX_BIT = #100;                     # rQ bit the terminal raises
+
+@ Every device of the machine has a probe register like the terminal's. It
+reads eight letters naming the device when the device is present, and zero
+when it is not. |DeviceProbe($addr, $magic)| answers 1 when the probe register
+at |$addr| holds |$magic| and 0 otherwise. Boot asks it for the terminal, the
+input device and the disk.
+
+@<Procedures@>=
+def DeviceProbe($addr, $magic) -> $ok:
+  $ok = [$addr].o;
+  $ok = $ok cmp $magic;
+  goto Present if $ok is zero;
+  $ok = 0;
+  return $ok;
+
+  Present:
+  $ok = 1;
+  return $ok;
+end
+
+@ While |TtyConsoleActive| is nonzero, |ConsoleWriteByte($val)| sends each
+byte to the terminal's data register, and so to the host's standard output,
+and otherwise to |ConsoleAddr|. Boot sets the cell when it finds the
+terminal. Either way |DebugConsoleCapture| then copies the byte into the
+console log ({\it Debugging aids\/}), so that what the system printed can be
+read back afterwards even when no terminal showed it.
+
+@<Kernel data@>=
+loc TtyConsoleActiveAddr;
+octa TtyConsoleActive 0;
+
+@ @<Procedures@>=
+def ConsoleWriteByte($val):
+  register $addr, $flag;
+
+  $addr = &TtyConsoleActive;
+  $flag = [$addr].o;
+  goto TtyData if $flag is nonzero;
+
+  $addr = ConsoleAddr;
+  [$addr].bu = $val;
+  goto Capture;
+
+  TtyData:
+  $addr = TtyDataAddr;
+  [$addr].o = $val;
+
+  Capture:
+  call DebugConsoleCapture($val);
+  return;
+end
+
+@ |ConsolePutStr($ptr)| writes a string that ends in a zero byte. It writes
+each nonzero byte in order and stops at the first zero, which it does not
+write: given |"ok\n"| it writes three bytes. Boot prints its banner with it.
+
+@<Procedures@>=
+def ConsolePutStr($ptr):
+  register $ch;
+
+  Loop:
+  $ch = [$ptr].bu;
+  goto Done if $ch is zero;
+  call ConsoleWriteByte($ch);
+  $ptr = $ptr + 1;
+  goto Loop;
+
+  Done:
+  return;
+end
+
+@ Three small procedures are all the rest of the kernel ever does to the
+terminal's registers. |TtyArmRxInterrupt| stores |TTY_CONTROL_RX_INTERRUPT|
+in the control register. Boot calls it once, when the probe finds the
+terminal; the device then raises |TTY_RX_BIT| whenever a byte waits, and |rK|
+decides whether that interrupts. |TtyStatus| answers the status register as
+it stands, and |TtyReadData| takes the waiting byte from the data register,
+keeping only its low eight bits.
+
+@<Procedures@>=
+def TtyArmRxInterrupt():
+  register $addr, $val;
+
+  $addr = TtyControlAddr;
+  $val = TTY_CONTROL_RX_INTERRUPT;
+  [$addr].o = $val;
+  return;
+end
+
+def TtyStatus() -> $val:
+  register $addr;
+
+  $addr = TtyStatusAddr;
+  $val = [$addr].o;
+  return $val;
+end
+
+def TtyReadData() -> $val:
+  register $addr;
+
+  $addr = TtyDataAddr;
+  $val = [$addr].o;
+  $val = $val & #FF;
+  return $val;
+end
+
+@* Cooked tty discipline.
+
+A program that reads the terminal wants one of two things: the finished lines
+a person typed and corrected, or every key the moment it is pressed. So the
+terminal is read in one of two ways. In {\it canonical\/} (cooked)
+mode@^cooked (canonical) mode@> the driver collects a whole line before a
+reader may have any of it, and lets the user edit the line as it is typed
+(backspace takes back the last character). It echoes each keystroke to the
+display, and it turns two control characters into job control. Ctrl-C sends
+|SIG_INT| to the {\it foreground process group\/}, the group the terminal
+currently belongs to, and Ctrl-Z stops its ready and running members. A
+member already blocked in a system call stays blocked. In {\it raw\/}
+mode@^raw mode@> none of that happens, and every byte reaches the reader as it
+was typed, unechoed. So the shell gets edited lines and an editor gets every
+keystroke.
+
+Below the driver, |TtyStatus| and |TtyReadData| read bytes from the
+terminal device, and the dynamic-trap handler calls |TtyRxDrain| when a
+keystroke arrives. Above it, a read of the console takes bytes from an input
+ring, parking the reader until there is something to take: a whole line in
+cooked mode, a single byte in raw mode. Echo and the erasing of a character
+go out through |ConsoleWriteByte|.
+
+@ The input ring holds the bytes typed and not yet read: 4096 of them, the
+size of Linux's |N_TTY_BUF_SIZE|. A byte that arrives when the ring is full is
+dropped, and the bytes already queued are never overwritten. The size is a
+power of two, so that a position in the ring is a count masked with
+|TTY_INPUT_RING_MASK|.
+
+@<Constants@>=
+const TTY_INPUT_RING_SIZE = 4096;
+const TTY_INPUT_RING_MASK = 4095;
+
+@ |TtyInputHead| and |TtyInputTail| are the write and read cursors, and their
+difference is the number of bytes held. Backspace and Ctrl-C may move the
+head back to discard input that has not yet been sent. |TtyLineLen| is the
+length of the line still being typed, the bytes just before the head, which
+backspace may still take back. A reader may take only the bytes before that
+line, so in canonical mode a line becomes readable all at once, when its
+newline arrives.
+
+@<Kernel data@>=
+loc TtyCountersAddr;
+octa TtyInputHead 0;
+octa TtyInputTail 0;
+octa TtyLineLen 0;
+@<Smoke hook: the count of Ctrl-C bytes@>
+
+@ The ring has a page of its own at |TtyInputRingAddr|. |TtyWaiters| counts
+the readers parked on the terminal, and its address is their wait channel;
+|TTY_NO_WAITER|, zero, is its value when none is parked.
+
+@<Constants@>=
+const TTY_NO_WAITER = 0;
+
+@<Kernel data@>=
+loc TtyInputRingAddr;
+reserve TTY_INPUT_RING_SIZE;
+loc TtyCellsAddr;
+octa TtyWaiters TTY_NO_WAITER;
+
+@ The mode word |TtyMode| holds three of the mode bits that Unix keeps in its
+{\tt termios} structure, and |TtyFeedByte| consults each in turn. The echo bit
+echoes each byte to the display. The canonical bit makes backspace edit the
+line and makes a line readable only when it ends. The signal bit enables the
+Ctrl-C and Ctrl-Z actions above. Cooked mode, |TTY_MODE_COOKED|, sets all
+three, and the terminal boots in it. Raw mode, |TTY_MODE_RAW|, clears all
+three. A program reads the word, and installs a new one, any combination of
+the bits, with |ioctl| ({\it System calls: descriptors\/}).
+
+@<Constants@>=
+const TTY_MODE_ECHO   = 1;   # echo each input byte back to the console
+const TTY_MODE_ICANON = 2;   # backspace edits the line before it's read
+const TTY_MODE_ISIG   = 4;   # Ctrl-C and Ctrl-Z act on the foreground group
+const TTY_MODE_COOKED = 7;   # all three bits set -- boot default
+const TTY_MODE_RAW    = 0;   # all three bits clear -- raw keystrokes
+
+@<Kernel data@>=
+octa TtyMode TTY_MODE_COOKED;
+
+@ There is one terminal, so its foreground process group and its session are
+two plain variables rather than fields of a per-terminal structure. Both start
+at zero, the group and session that |ProcessInitScheduler| stamps for the boot
+processes. |setsid| sets both to the caller's pid, so that a new session
+leader holds the terminal; |tcsetpgrp| sets the foreground group alone, which
+is how a shell hands the terminal to a job and takes it back. Ctrl-C and
+Ctrl-Z act on |TtyForegroundPgid|. |tcsetpgrp| consults |TtySessionId|: only a
+process of the terminal's session may set the foreground group, and only to a
+group with a member in that session.
+
+@<Kernel data@>=
+octa TtyForegroundPgid 0;
+octa TtySessionId 0;
+
+@ |TtyRxDrain| empties the terminal device into the ring. The dynamic-trap
+handler calls it when |TTY_RX_BIT| is set in |rQ|. The device may have
+gathered several keystrokes since the last interrupt, so the loop takes bytes
+until the ready bit clears, and hands each to |TtyFeedByte|.
+
+@<Procedures@>=
+def TtyRxDrain():
+  register $status, $byte, $tmp;
+
+  Loop:
+  $status = call TtyStatus();
+  $tmp = $status & TTY_STATUS_RX_READY;
+  goto Done if $tmp is zero;
+
+  $byte = call TtyReadData();
+  call TtyFeedByte($byte);
+  goto Loop;
+
+  Done:
+  return;
+end
+
+@ |TtyFeedByte($byte)| applies the discipline to one input byte. Ctrl-C,
+Ctrl-Z and backspace each take a path of their own, when the mode allows it.
+Any other byte is dropped if the ring is full, echoed if the mode asks for
+it, and put in the ring.
+
+The control characters it acts on are |TTY_INTR| (Ctrl-C), |TTY_SUSP|
+(Ctrl-Z), |TTY_BACKSPACE| and |TTY_NEWLINE|; |TTY_SPACE| is used in erasing a
+character from the display.
+
+@<Constants@>=
+const TTY_BACKSPACE = #08;
+const TTY_SPACE = #20;
+const TTY_INTR = #03;
+const TTY_SUSP = #1A;
+const TTY_NEWLINE = #0A;
+
+@<Procedures@>=
+def TtyFeedByte($byte):
+  register $tmp, $head, $addr, $len, $waiter, $mode;
+
+  @<Send Ctrl-C, Ctrl-Z and backspace to their own paths, as the mode allows@>
+  @<Drop the byte if the ring has no room for it@>
+  @<Echo the byte if the echo bit is set@>
+  @<Put the byte in the ring, ending the line on a newline@>
+  @<Rub out the previous character on backspace@>
+  @<Interrupt the foreground group on Ctrl-C@>
+  @<Stop the foreground group on Ctrl-Z@>
+end
+
+@ Ctrl-C and Ctrl-Z are special only when the signal bit is set, and
+backspace only when the canonical bit is. Otherwise each is an ordinary byte
+and goes into the ring like any other.
+
+@<Send Ctrl-C, Ctrl-Z and backspace to their own paths, as the mode allows@>=
+$mode = [&TtyMode].o;
+
+$tmp = $mode & TTY_MODE_ISIG;
+goto NotIntr if $tmp is zero;
+$tmp = $byte cmp TTY_INTR;
+goto Intr if $tmp is zero;
+$tmp = $byte cmp TTY_SUSP;
+goto Susp if $tmp is zero;
+NotIntr:
+
+$tmp = $mode & TTY_MODE_ICANON;
+goto NotBackspace if $tmp is zero;
+$tmp = $byte cmp TTY_BACKSPACE;
+goto Backspace if $tmp is zero;
+NotBackspace:
+
+@ A full ring drops the byte, unechoed. In canonical mode the last free slot is
+kept for a newline, so that a line too long for the ring still ends, and a
+reader waiting for it is not left waiting for good.
+
+@<Drop the byte if the ring has no room for it@>=
+$head = [&TtyInputHead].o;
+$tmp = [&TtyInputTail].o;
+$tmp = $head - $tmp;
+$len = TTY_INPUT_RING_SIZE;
+$len = $len - $tmp;
+goto Dropped if $len is nonpos;
+$tmp = $mode & TTY_MODE_ICANON;
+goto Room if $tmp is zero;
+$len = $len - 1;
+goto Room if $len is nonzero;
+$tmp = $byte cmp TTY_NEWLINE;
+goto Room if $tmp is zero;
+Dropped:
+return;
+Room:
+
+@ With the echo bit set, the byte goes back to the display as it goes into the
+ring.
+
+@<Echo the byte if the echo bit is set@>=
+$tmp = $mode & TTY_MODE_ECHO;
+goto NoEcho if $tmp is zero;
+call ConsoleWriteByte($byte);
+NoEcho:
+
+@ The byte goes into the ring at the head. In canonical mode an ordinary byte
+lengthens the line being typed, and a newline ends it. Without the canonical
+bit every byte ends a line of its own. Ending a line makes it readable, and
+|TtyEndLine| wakes the readers parked on the terminal. They are not handed
+the bytes: each was parked to run its read again, and the read finds the
+bytes in the ring.
+
+@<Put the byte in the ring, ending the line on a newline@>=
+$head = [&TtyInputHead].o;
+$tmp = $head & TTY_INPUT_RING_MASK;
+$addr = $tmp + TtyInputRingAddr;
+[$addr].bu = $byte;
+
+$head = $head + 1;
+[&TtyInputHead].o = $head;
+
+$tmp = $mode & TTY_MODE_ICANON;
+goto EndLine if $tmp is zero;
+$tmp = $byte cmp TTY_NEWLINE;
+goto EndLine if $tmp is zero;
+
+$addr = &TtyLineLen;
+$len = [$addr].o;
+$len = $len + 1;
+[$addr].o = $len;
+return;
+
+EndLine:
+call TtyEndLine();
+return;
+
+@ Backspace takes back the last byte of the line being typed: the line is one
+shorter, and the head steps back over the byte. On an empty line there is
+nothing to take back, and backspace does nothing. With the echo bit set, the
+character is then erased from the display with three bytes, a backspace to
+move the cursor left, a space to overwrite the character, and a second
+backspace to put the cursor back. Without it the character never reached the
+display, and nothing goes out.
+
+@<Rub out the previous character on backspace@>=
+Backspace:
+$addr = &TtyLineLen;
+$len = [$addr].o;
+goto BackspaceDone if $len is zero;
+
+$len = $len - 1;
+[$addr].o = $len;
+
+$addr = &TtyInputHead;
+$head = [$addr].o;
+$head = $head - 1;
+[$addr].o = $head;
+
+$tmp = $mode & TTY_MODE_ECHO;
+goto BackspaceDone if $tmp is zero;
+$tmp = TTY_BACKSPACE;
+call ConsoleWriteByte($tmp);
+$tmp = TTY_SPACE;
+call ConsoleWriteByte($tmp);
+$tmp = TTY_BACKSPACE;
+call ConsoleWriteByte($tmp);
+BackspaceDone:
+return;
+
+@ Ctrl-C records |SIG_INT| for every process in the foreground group, through
+|SignalSetPendingGroup|, which also ends the wait of a member parked in a
+system call. It goes to the group and not to |CurrentPid|, which is whatever
+process the keystroke interrupted and may be a background job. The byte itself
+is neither echoed nor put in the ring, and the line being typed is thrown
+away: the head steps back over it, so no reader ever sees its bytes.
+
+@<Interrupt the foreground group on Ctrl-C@>=
+Intr:
+@<Smoke hook: count a Ctrl-C@>
+$addr = &TtyLineLen;
+$len = [$addr].o;
+$head = [&TtyInputHead].o;
+$head = $head - $len;
+[&TtyInputHead].o = $head;
+$len = 0;
+[$addr].o = $len;
+
+$waiter = [&TtyForegroundPgid].o;
+call SignalSetPendingGroup($waiter, SIG_INT);
+return;
+
+@ |SIG_INT| is signal 2, its number on Linux.
+
+@<Constants@>=
+const SIG_INT = 2;               # Ctrl-C at the terminal
+
+@ Ctrl-Z calls |ProcessStopGroup| to stop the foreground group's ready and
+running members. This changes their state directly, as {\it Signals\/}
+describes. The process interrupted by the keystroke may be one of them.
+Changing its state leaves it on the CPU, so the dynamic-trap handler
+checks the current process's state as soon as |TtyRxDrain| returns and
+switches away from a process it finds |PS_STOPPED|.
+
+@<Stop the foreground group on Ctrl-Z@>=
+Susp:
+$waiter = [&TtyForegroundPgid].o;
+call ProcessStopGroup($waiter);
+return;
+
+@ |TtyEndLine| makes the line being typed readable, by setting its length to
+zero, and wakes every process waiting for console input: those parked in
+|poll|, on |PollWaiters|, and the readers parked on |TtyWaiters|. Besides the
+feed path, |ioctl| calls it whenever it sets the mode, so that a line half
+typed in canonical mode neither stays unreadable nor stays open to backspace
+under the new mode.
+
+@<Procedures@>=
+def TtyEndLine():
+  register $tmp;
+
+  $tmp = 0;
+  [&TtyLineLen].o = $tmp;
+  call ProcessWakeChannel(&PollWaiters);
+  call ProcessWakeChannel(&TtyWaiters);
+  return;
+end
+
+@ |TtyReadable| counts the bytes a reader may take now: those between the tail
+and the line still being typed. Every reader of the ring asks it, and so does
+|poll|.
+
+@<Procedures@>=
+def TtyReadable() -> $count:
+  register $head, $tmp;
+
+  $head = [&TtyInputHead].o;
+  $tmp = [&TtyLineLen].o;
+  $head = $head - $tmp;
+  $tmp = [&TtyInputTail].o;
+  $count = $head - $tmp;
+  return $count;
+end
+
+@ |TtyReadByte| takes one readable byte from the ring at the tail, without
+waiting. When nothing is readable it returns 0, which a reader cannot tell
+from a zero byte, so its one caller, |TtyReadOrBlock|, asks |TtyReadable|
+first.
+
+@<Procedures@>=
+def TtyReadByte() -> $byte:
+  register $tail, $addr;
+
+  $byte = call TtyReadable();
+  goto Empty if $byte is zero;
+
+  $tail = [&TtyInputTail].o;
+  $byte = $tail & TTY_INPUT_RING_MASK;
+  $addr = $byte + TtyInputRingAddr;
+  $byte = [$addr].bu;
+
+  $tail = $tail + 1;
+  [&TtyInputTail].o = $tail;
+  return $byte;
+
+  Empty:
+  $byte = 0;
+  return $byte;
+end
+
+@ |TtyReadOrBlock| is the console's read. It returns the next readable byte;
+when there is none, it parks the caller until a line ends and does not
+return. Both reads of the console come here: the |read| of a console
+descriptor, which stores the byte in the caller's buffer and returns a count,
+and the one-byte |read| system call, which returns the byte itself. The
+reader parks on |TtyWaiters| armed to run its read again, so when it wakes the
+read starts afresh and finds the byte in the ring, and one arrangement serves
+both kinds of read.
+
+@<Procedures@>=
+def TtyReadOrBlock() -> $byte:
+  $byte = call TtyReadable();
+  goto Ready if $byte is nonzero;
+  call ProcessParkRunAgain(&TtyWaiters);
+  Ready:
+  $byte = call TtyReadByte();
+  return $byte;
+end
+
+@ A reader parked on the console is woken by the terminal's interrupt, so
+while one is parked the idle kernel must keep taking interrupts
+({\it Handing over the CPU\/}). |TtyCanWake| answers 1 while that is
+worth doing: a reader, or a |poll|, is waiting, and the terminal is present
+and its input not closed. A terminal whose input has closed can wake no one.
+
+@<Go to the sleeper idle if a device can still wake a waiter@>=
+$live = call TtyCanWake();
+goto KernelSleeperIdle if $live is nonzero;
+
+@ @<Procedures@>=
+def TtyCanWake() -> $live:
+  register $tmp;
+
+  $live = [&TtyWaiters].o;
+  $tmp = [&PollWaiters].o;
+  $live = $live | $tmp;
+  goto No if $live is zero;
+  $live = [&TtyProbeOk].o;
+  goto No if $live is zero;
+  $live = call TtyStatus();
+  $live = $live & TTY_STATUS_RX_CLOSED;
+  goto No if $live is nonzero;
+  $live = 1;
+  return $live;
+
+  No:
+  $live = 0;
+  return $live;
+end
+
+@ Boot keeps the probe's answer for the terminal in |TtyProbeOk|, and so
+|TtyCanWake| knows whether there is a terminal at all.
+
+@<Kernel data@>=
+loc TtyProbeOkAddr;
+octa TtyProbeOk 0;

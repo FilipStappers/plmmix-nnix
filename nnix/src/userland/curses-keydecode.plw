@@ -1,0 +1,137 @@
+@* curses-keydecode — a tiny standalone test of the curses key decoder.
+
+Calls |CursGetKey| exactly |KEYDECODE_COUNT| times on the console and |fwrite|s
+each decoded value as decimal ASCII followed by a newline. The
+|curses-keydecode| smoke feeds the raw byte sequence
+|'a' ESC [ A ESC [ 6 ~ ESC 'X' ESC|: a plain byte, two sequences, an Escape
+followed by an ordinary key, and a last Escape with nothing after it at all,
+which must not wait.
+
+The console never ends, so the second half turns standard input into a pipe.
+Each case writes its bytes, closes the write end, and decodes until |KEY_EOF|:
+end of input before and inside a sequence, an Escape before an ordinary key,
+and page-key sequences both complete and malformed.
+
+@<Program@>=
+@<Declare curses-keydecode constants@>
+data $DataBase:
+  @<Reserve curses-keydecode static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-bytes.plw";
+include "lib/stdlib-file.plw";
+include "curses.plw";
+@<Define curses-keydecode procedures@>
+
+@<Declare curses-keydecode constants@>=
+const SYS_HALT = 0;
+const KEYDECODE_COUNT = 6;
+const KD_ASCII_ZERO = #30;
+const KD_NEWLINE     = #0A;
+
+@<Reserve curses-keydecode static data@>=
+octa KdFds 0, 0;
+byte KdCases #1B,#5B,#1B,#78,#1B,#5B,#35,#78,#1B,#5B,#35,#7E,#1B,#5B,#35,0;
+
+@ Decimal ASCII for a 0-999 value (covers plain bytes 0-255
+and the |KEY_*| constants up to 263), no leading zeros.
+
+@<Define curses-keydecode procedures@>=
+def KdWriteDec($val):
+  register $kwH, $kwT, $kwO, $tmp, $ch, $started;
+
+  $kwH = 0;
+  HLoop:
+  $tmp = $val cmp 100;
+  goto HDone if $tmp is neg;
+  $val = $val - 100;
+  $kwH = $kwH + 1;
+  goto HLoop;
+  HDone:
+
+  $kwT = 0;
+  TLoop:
+  $tmp = $val cmp 10;
+  goto TDone if $tmp is neg;
+  $val = $val - 10;
+  $kwT = $kwT + 1;
+  goto TLoop;
+  TDone:
+  $kwO = $val;
+
+  $started = 0;
+  goto SkipH if $kwH is zero;
+  $ch = $kwH + KD_ASCII_ZERO;
+  call CursPutChar($ch);
+  $started = 1;
+  SkipH:
+
+  goto PrintT if $started is nonzero;
+  goto SkipT if $kwT is zero;
+  PrintT:
+  $ch = $kwT + KD_ASCII_ZERO;
+  call CursPutChar($ch);
+  SkipT:
+
+  $ch = $kwO + KD_ASCII_ZERO;
+  call CursPutChar($ch);
+  call CursPutChar(KD_NEWLINE);
+  return;
+end
+
+@ One case: |$len| bytes from |$off| in |KdCases| arrive on a fresh pipe
+that lands on descriptor 0, and every key is printed up to and including the
+end of the input.
+
+@<Define curses-keydecode procedures@>=
+def KdPipeCase($off, $len):
+  register $addr, $fd, $key, $tmp;
+
+  call StdlibFile_Pipe(&KdFds);
+  $addr = &KdCases;
+  $addr = $addr + $off;
+  $fd = [&KdFds + 8].o;
+  call StdlibFile_Write($fd, $addr, $len);
+  call StdlibFile_Close($fd);
+  call StdlibFile_Close(CURS_STDIN_FD);
+  $fd = [&KdFds + 0].o;
+  call StdlibFile_Dup($fd);
+  call StdlibFile_Close($fd);
+
+  Loop:
+  $key = call CursGetKey();
+  call KdWriteDec($key);
+  $tmp = $key cmp KEY_EOF;
+  goto Loop if $tmp is nonzero;
+  return;
+end
+
+@ @<Define curses-keydecode procedures@>=
+def ProgramMain():
+  register $i, $key, $tmp;
+
+  call CursInit();
+  $i = 0;
+  Loop:
+  $tmp = $i cmp KEYDECODE_COUNT;
+  goto Done if $tmp is nonneg;
+  $key = call CursGetKey();
+  call KdWriteDec($key);
+  $i = $i + 1;
+  goto Loop;
+
+  Done:
+  call KdPipeCase(0, 0);
+  call KdPipeCase(0, 2);
+  call KdPipeCase(2, 2);
+  call KdPipeCase(4, 4);
+  call KdPipeCase(8, 4);
+  call KdPipeCase(12, 3);
+  call CursFini();
+  call StdlibCore_Exit(0);
+  return;
+end

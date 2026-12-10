@@ -1,0 +1,173 @@
+@* preempttest — two processes that never yield share the CPU.
+
+The |tick-preempt| smoke's program. It forks, and both processes then compute
+without ever blocking or yielding, so only the timer can move the CPU from one
+to the other. The child spins through a number of rounds and writes one byte
+into a pipe after each. The parent spins through rounds of its own, and after
+each it drains the pipe without blocking and counts what it found.
+
+If the parent ever finds some of the child's bytes but not all of them, both
+processes have been preempted: the child ran while the parent was still in
+its loop, and the parent ran again while the child was still in its own.
+Without preemption the parent would see either nothing, if it kept the CPU
+throughout, or everything at once, if the child ran to its end first. The
+parent prints a line when it saw the middle, and reaps the child either way.
+Every round also checks that the registers it keeps live came through each
+preemption intact, since a process is preempted at whatever instruction it
+has reached.
+
+@<Program@>=
+@<Declare preempttest constants@>
+data $DataBase:
+  @<Reserve preempttest static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, PT_SIM_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-proc.plw";
+@<Define preempttest procedures@>
+
+@ A round of spinning is a thousand trips round a two-instruction loop, about
+two timer quanta, and the scheduler's base slice is four. The child's eight
+rounds therefore span several slices. The parent gives up after many more
+rounds than the child could need.
+
+@<Declare preempttest constants@>=
+const PT_SIM_HALT    = 0;
+const PT_SPIN        = 1000;
+const PT_CHILD_ROUNDS = 8;
+const PT_PARENT_ROUNDS = 400;
+const PT_BUF_LEN     = 8;
+
+@<Reserve preempttest static data@>=
+octa PtRfd 0;
+octa PtWfd 0;
+octa PtBuf 0;
+byte PtByte "c", 0;
+byte PtOk "preempt ok", 10, 0;
+byte PtBad "preempt X", 10, 0;
+
+@ The parent marks the reading end non-blocking before the fork, so that a
+read of an empty pipe answers at once instead of parking it.
+
+@<Define preempttest procedures@>=
+def ProgramMain():
+  register $pid, $rfd, $wfd;
+
+  call StdlibFile_Pipe(&PtRfd);
+  $rfd = [&PtRfd].o;
+  $wfd = [&PtWfd].o;
+  call StdlibFile_Fcntl($rfd, F_SETFL, O_NONBLOCK);
+  $pid = call StdlibProc_Fork();
+  goto Child if $pid is zero;
+  call PtParent($rfd);
+  return;
+
+  Child:
+  call PtChild($wfd);
+  return;
+end
+
+@ |PtSpin| is the computation: a count down, with two more counts kept
+beside it in the registers that follow, which a preemption must hand back
+exactly as it found them. It answers 1 if both came out right, and 0 if
+either did not.
+
+@<Define preempttest procedures@>=
+def PtSpin($n) -> $ok:
+  register $i, $up, $twice, $tmp;
+  $i = $n;
+  $up = 0;
+  $twice = 0;
+  Loop:
+  $up = $up + 1;
+  $twice = $twice + 2;
+  $i = $i - 1;
+  goto Loop if $i is pos;
+  $ok = 0;
+  $tmp = $up cmp $n;
+  goto Done if $tmp is nonzero;
+  $tmp = $n + $n;
+  $tmp = $twice cmp $tmp;
+  goto Done if $tmp is nonzero;
+  $ok = 1;
+  Done:
+  return $ok;
+end
+
+@ A child whose counts came out wrong stops sending, so that the parent
+never sees its total.
+
+@<Define preempttest procedures@>=
+def PtChild($wfd):
+  register $round, $ok;
+  $round = PT_CHILD_ROUNDS;
+  Round:
+  $ok = call PtSpin(PT_SPIN);
+  goto Bad if $ok is zero;
+  $ok = call StdlibFile_Write($wfd, &PtByte, 1);
+  $ok = $ok cmp 1;
+  goto Bad if $ok is nonzero;
+  $round = $round - 1;
+  goto Round if $round is pos;
+  call StdlibCore_Exit(0);
+  return;
+
+  Bad:
+  call StdlibCore_Exit(1);
+  return;
+end
+
+@ The parent keeps the count of the child's bytes in |$seen| and sets
+|$middle| when, after one of its rounds, the count lies strictly between zero
+and the child's total. A round whose counts came out wrong fails at once. After reaping the
+child, the parent drains any remaining markers and requires the full
+count, so partial progress cannot pass the smoke.
+
+@<Define preempttest procedures@>=
+def PtParent($rfd):
+  register $round, $seen, $middle, $n;
+  $round = PT_PARENT_ROUNDS;
+  $seen = 0;
+  $middle = 0;
+  Round:
+  $n = call PtSpin(PT_SPIN);
+  goto Bad if $n is zero;
+  $n = call StdlibFile_Read($rfd, &PtBuf, PT_BUF_LEN);
+  goto Counted if $n is nonpos;
+  $seen = $seen + $n;
+  Counted:
+  goto NotMiddle if $seen is zero;
+  $n = $seen cmp PT_CHILD_ROUNDS;
+  goto Done if $n is nonneg;
+  $middle = 1;
+  NotMiddle:
+  $round = $round - 1;
+  goto Round if $round is pos;
+
+  Done:
+  $n = call StdlibProc_Wait();
+  goto Bad if $n is neg;
+  goto Bad if $middle is zero;
+
+  Drain:
+  $n = $seen cmp PT_CHILD_ROUNDS;
+  goto Verified if $n is zero;
+  goto Bad if $n is pos;
+  $n = call StdlibFile_Read($rfd, &PtBuf, PT_BUF_LEN);
+  goto Bad if $n is nonpos;
+  $seen = $seen + $n;
+  goto Drain;
+  Verified:
+  call StdlibCore_Puts(&PtOk, len PtOk);
+  call StdlibCore_Exit(0);
+  return;
+
+  Bad:
+  call StdlibCore_Puts(&PtBad, len PtBad);
+  call StdlibCore_Exit(1);
+  return;
+end

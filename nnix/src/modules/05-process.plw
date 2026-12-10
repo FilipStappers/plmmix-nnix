@@ -1,0 +1,2629 @@
+@* Processes.
+
+The kernel runs many programs by turns, each as a {\it process\/}. A process
+that is not running must be able to start again exactly where it stopped, and
+the kernel must remember a good deal about it besides. So each process has a
+{\it process control block\/}@^process control block (PCB)@> (PCB), a record
+of everything the kernel knows about it: its saved registers, whether it is
+ready, running, blocked, stopped or finished, and the facts that outlive any
+one turn on the CPU, such as its parent, exit status, working directory and
+heap break. The PCBs form a table of |MAX_PROCS| records at the fixed address
+|PcbTableAddr|, and a process's {\it pid\/} is the index of its record.
+
+A process's registers are kept in two different ways. The special registers
+that a trap sets, |rWW|, |rXX|, |rYY| and |rZZ|, are a handful of octas, and
+so are |rBB|, |rJ| and the interrupt mask to resume with; the kernel copies
+them into the PCB one by one. The general registers live in the {\it register
+stack\/}@^register stack@>, which moves only through |SAVE| and |UNSAVE|, and
+the PCB keeps only the address of the saved block. That split shapes every
+switch from one process to another, and every return to a process.
+
+What the kernel must do with the registers depends on what a trap interrupted.
+We call whatever a trap interrupts a {\it context\/}, and a context is either
+wide or flat. A {\it wide\/}@^wide context@> context is an ordinary PL/MMIX
+program, with a register window of its own that the kernel must give back
+intact. A {\it flat\/}@^flat context@> context owns no window worth keeping.
+It may be a program written directly in assembly, or the kernel itself,
+idling while it waits for a process to become ready; its registers are
+whatever the kernel's own frame left them. The flag |UserWideContextActive|
+says which kind is running.
+
+When a trap interrupts a wide context, the handler's first act, before it
+writes any general register, is to |SAVE| the process's window and record the
+address in |UserSavedRs|. Then it |UNSAVE|s the kernel's own register stack
+from a frame kept in the kernel's data. A return |UNSAVE|s the window from
+|UserSavedRs| and abandons the kernel's call chain. We call this exchange the
+{\it entry dance\/}@^entry dance@>. A flat context skips it. The handler then
+runs on the register stack as it found it, and may make no calls, for the
+reason given in {\it The dynamic-trap handler\/}.
+
+The two kinds also differ when they give up the CPU. A wide process's PCB
+keeps the address of its saved window, and resuming the process means
+unsaving that window. A flat process has no window. Its PCB may name a kernel
+frame to unsave; if it names none, the process resumes on the register stack
+as it stands.
+
+@ Two cells tell the trap paths what kind of context is running and where a
+wide one's window was saved.
+
+@<Kernel data@>=
+loc SwitchCellsAddr;
+octa UserWideContextActive 0;
+octa UserSavedRs 0;
+
+@ We begin with the record. A PCB takes 512 bytes, |PCB_SIZE|, the next power
+of two above the space its fields need. That size makes the address of a PCB a
+shift rather than a multiply: the record of a pid lies |pid << PCB_SHIFT|
+bytes above |PcbTableAddr|, and |ProcessPcbAddr| below is the one place that
+computes it. |PCB_SIZE|, |PCB_SHIFT| and |MAX_PROCS| belong to the kernel's
+address map, in the appendix. The fields reach to the octa at offset 360, but
+most of them belong to the work they serve and are described with it: the
+scheduler's five, |PCB_SCHED_WEIGHT_OFF| to |PCB_NICE_OFF|, in {\it Choosing
+the next process\/}, the signal fields in {\it Signals\/}, and the wait fields
+with the calls that wait.
+
+The first nine octas are the {\it trap frame\/}, the part of a stopped
+process's state that the kernel copies by hand. Take pid~3 being switched
+out. Its record begins |#600| bytes above |PcbTableAddr|, which is 3 shifted
+left by nine. Offset~0 becomes |PS_READY|, since the process is runnable but
+not chosen. Offset~8 takes the address of the kernel frame saved for it, and
+offset~16 the interrupt mask to reinstate on the way back. The four trap
+specials follow: at 24 the resume PC, at 32 the resume opcode and target
+register, and at 40 and 48 the two operands of the trapped instruction. At 56
+sits |rBB|, the caller's |$255|. On the way in it holds a system call's
+argument, or for a call with several arguments the address of the argument
+frame; on the way out it holds the answer the call returns. At 64 is the
+return address |rJ|. The general registers are not here: they went out through
+|SAVE|, and only |UNSAVE| can put them back.
+
+@<Constants@>=
+const PCB_STATE_OFF = 0;             # PS_* process state code
+const PCB_SAVED_RS_OFF = 8;          # kernel-frame register-stack save addr
+const PCB_RESUME_MASK_OFF = 16;      # rK mask to restore on resume
+const PCB_SAVED_WW_OFF = 24;         # saved rWW (dyn-trap resume PC)
+const PCB_SAVED_XX_OFF = 32;         # saved rXX (dyn-trap resume opcode/reg)
+const PCB_SAVED_YY_OFF = 40;         # saved rYY (dyn-trap faulting operand)
+const PCB_SAVED_ZZ_OFF = 48;         # saved rZZ (dyn-trap Z operand)
+const PCB_SAVED_BB_OFF = 56;         # saved rBB (caller's $255: argument, answer)
+const PCB_SAVED_J_OFF = 64;          # saved rJ (return address)
+
+@ Two fields describe the address space. The first is the physical address of
+the process's page-table root, or zero when it has none. Boot gives pid~0 the
+static root |VM_SEGROOTS_PHYS|, a fork gives the child a fresh root from the
+pool, and the switch loads the value into |rV|'s root field. The second is the
+heap break, the end of the heap that |sbrk| moves. An exec sets it to
+|USER_HEAP_BASE|, and a fork copies the parent's.
+
+@<Constants@>=
+const PCB_PT_FRAME_PHYS_OFF = 160;
+const PCB_BRK_OFF = 168;
+
+@ A process may {\it pledge\/} to use only some groups of system calls, so
+that a program taken over by an attacker can do less harm. The PCB keeps the
+promises given up, the {\it denied\/} set, as a mask of promise bits, which
+the kernel tests before it serves a system call ({\it The forced-trap
+handler\/}). Zero then means unpledged, so a slot that has never held a
+process needs nothing written. Pledging |PLEDGE_ALL|, every promise, denies
+nothing. A pledge may only add to the denied set, never remove from it
+(|ProcessPledgeApply|, below), and a fork copies the mask. A process that
+breaks its pledge is killed.
+
+@<Constants@>=
+const PCB_PLEDGE_MASK_OFF = 256;
+
+@ A slot is |PS_FREE| while it holds no process, and a process that can run
+is |PS_READY|. The other states come with the code that sets them.
+
+A slot that has never held a process is zero throughout, as the data image
+left it, and reads as |PS_FREE|. The fields are chosen so that zero means
+empty wherever that is possible: no pledge, no signal, no wait. A slot that
+has held a process is another matter, since its last tenant left its values
+behind. So the code that claims a slot writes every field the new process
+depends on. This is the {\it reused-slot rule\/}@^reused-slot rule@>: a reused
+slot is stamped, never trusted to be zero.
+
+@<Constants@>=
+const PS_FREE = 0;      # slot unused, no live process
+const PS_READY = 1;     # runnable, sitting on the run queue
+
+@ |CurrentPid| is the running process, and a negative value means none is
+running.
+
+@<Kernel data@>=
+loc CurrentPidAddr;
+octa CurrentPid #FFFFFFFFFFFFFFFF;
+
+@ The process table is |MAX_PROCS| PCBs at |PcbTableAddr|.
+
+@<Kernel data@>=
+loc PcbTableAddr;
+reserve PCB_SIZE * MAX_PROCS;
+
+@ |ProcessPcbAddr| turns a pid into the address of its PCB.
+
+@<Procedures@>=
+def ProcessPcbAddr($pid):
+  $pid = $pid << PCB_SHIFT;
+  $pid = $pid + PcbTableAddr;
+  return $pid;
+end
+
+@ A pid that comes from a program must be checked before it becomes an
+address. |ProcessLookupPid| answers the PCB of |$pid|, or 0 when the pid lies
+outside the table or names a free slot; a caller answers |ERR_SRCH| for it.
+The failure is 0 rather than a negated error code because a PCB address lies
+in the kernel window and is itself negative. The range is tested first, so
+that a wild pid never becomes a PCB address at all.
+
+@<Procedures@>=
+def ProcessLookupPid($pid) -> $pcb:
+  register $addr, $tmp;
+  $pcb = 0;
+  return $pcb if $pid is neg;
+  $tmp = $pid cmp MAX_PROCS;
+  return $pcb if $tmp is nonneg;
+  $addr = call ProcessPcbAddr($pid);
+  $tmp = [$addr + PCB_STATE_OFF].o;
+  $tmp = $tmp cmp PS_FREE;
+  return $pcb if $tmp is zero;
+  $pcb = $addr;
+  return $pcb;
+end
+
+@ |ERR_SRCH| is the code for a pid that names no process.
+
+@<Constants@>=
+const ERR_SRCH = 17;        # no such process
+
+@ |ProcessPledgeApply| applies a |pledge(allowed)| call for the current
+process. |$allowed| is the set of promises the caller keeps, so the new denied
+set is |~allowed & PLEDGE_ALL|. A pledge may only add restrictions, so every
+bit already denied must stay denied. On success the procedure stores the new
+set and returns 0. On a violation it returns $-$|ERR_PERM|, and its caller,
+|syscallPledge|, kills the process instead of handing the error back. A
+process that tries to widen its pledge shows just the fault that pledge
+exists to catch, and an error it could retry would not stop it.
+
+@<Procedures@>=
+def ProcessPledgeApply($allowed) -> $err:
+  register $pcb, $field, $newDenied, $oldDenied, $tmp;
+
+  $pcb = [&CurrentPid].o;
+  $pcb = call ProcessPcbAddr($pcb);
+
+  $newDenied = $allowed & PLEDGE_ALL;
+  $tmp = PLEDGE_ALL;
+  $newDenied = $tmp - $newDenied;
+
+  $field = $pcb + PCB_PLEDGE_MASK_OFF;
+  $oldDenied = [$field].o;
+
+  # old_denied must be a subset of new_denied, i.e.
+  # (old_denied & new_denied) == old_denied.
+  $tmp = $oldDenied & $newDenied;
+  $tmp = $tmp cmp $oldDenied;
+  $err = 0;
+  goto ShrinkOk if $tmp is zero;
+  $err = -ERR_PERM;
+  return $err;
+
+  ShrinkOk:
+  [$field].o = $newDenied;
+  return $err;
+end
+
+@ |ERR_PERM|, not permitted, is the generic refusal, for a call that has no
+more specific reason to give.
+
+@<Constants@>=
+const ERR_PERM = 1;         # not permitted; the generic refusal
+
+@* Choosing the next process.
+
+Given a set of ready processes, which one runs next? The answer should share
+the CPU fairly, let a user favour one process over another, and never starve
+anyone. NNIX answers with a weighted earliest-deadline scheduler modelled on
+the one Linux uses, {\it EEVDF\/}@^EEVDF@>, Earliest Eligible Virtual Deadline
+First.
+
+The scheduler has three parts. The first is {\it weight\/}. Each process has
+a {\it nice level\/} from $-20$ to 19, higher meaning kinder to the others,
+and a geometric table turns it into a weight: each weight is about 1.25 times
+the one a nice level higher, wherever on the scale it falls. The scheduler
+aims for CPU shares proportional to those weights. For two busy processes at
+nice~0 and nice~1, with weights 1024 and 820, the target shares are about 56
+and 44 percent. The second part is {\it virtual time\/}. The ticks a process
+runs are added to its |vruntime| scaled down by its weight, so a heavier
+process's clock runs slower, and it gets more real time for the same virtual
+time. The third is the {\it virtual deadline\/}@^virtual deadline@>. Each
+process's vdeadline lies one {\it slice\/}, a fixed stretch of virtual time,
+ahead of its vruntime, and the scheduler runs the ready process whose
+vdeadline is earliest. EEVDF proper considers only {\it eligible\/}
+processes, those whose virtual time is
+not ahead of the queue's; this kernel takes the earliest deadline outright,
+with no eligibility test.
+
+Among processes that stay ready, the one that has had less than its share has
+the earlier deadline and runs first. A process that becomes ready is placed
+level with the furthest any clock has been charged, so time spent blocked
+earns it no credit. A running process gives up the CPU when it blocks or
+yields, and the timer interrupt, which {\it The timer tick\/} describes,
+preempts a user process once it has run a base slice and the earliest queued
+deadline is before its own.
+
+The ready processes are kept in a binary min-heap ordered by vdeadline, so the
+next process is always at the root and each insertion or removal costs
+$O(\log n)$.
+
+@ The scheduler's fields lie at offsets 272 to 304. The weight comes from the
+nice level, which is kept beside it, so that |syscallNice| can check a request
+against the caller's present nice level without working it back out of the
+weight. The vruntime and vdeadline are the virtual-time accounting. The heap
+index is the process's slot in the heap, or |PCB_RQ_NOT_QUEUED| when it is off
+the heap.
+
+@<Constants@>=
+const PCB_SCHED_WEIGHT_OFF = 272;
+const PCB_SCHED_VRUNTIME_OFF = 280;
+const PCB_SCHED_VDEADLINE_OFF = 288;
+const PCB_SCHED_HEAP_IDX_OFF = 296;
+const PCB_NICE_OFF = 304;
+const PCB_RQ_NOT_QUEUED = #FFFFFFFFFFFFFFFE;
+
+@ The heap is |MAX_PROCS| pid slots at |SchedHeapAddr|, ordered by each pid's
+|PCB_SCHED_VDEADLINE_OFF|, with |SchedHeapCount| live entries. Taking from an
+empty heap answers |RUN_QUEUE_EMPTY|.
+
+@<Constants@>=
+const RUN_QUEUE_EMPTY = #FFFFFFFFFFFFFFFF;
+
+@ Nice levels map to weights through the table Linux uses, a ratio of about
+1.25 per step. The index is the nice level plus 20, which puts nice 0 at index
+20 with a weight of 1024, |SCHED_WEIGHT_UNIT|. A base slice,
+|SCHED_BASE_SLICE|, is four ticks.
+
+@<Constants@>=
+const SCHED_WEIGHT_ENTRIES = 40;
+const SCHED_WEIGHT_UNIT = 1024;
+const SCHED_VTIME_UNIT = 1048576;  # 1024 fractional units per nice-0 tick
+const SCHED_BASE_SLICE = 4;
+
+@ The forty weights are initialised data at the fixed address
+|SchedWeightTableAddr|, so nothing fills the table at boot.
+
+@<Kernel data@>=
+loc SchedWeightTableAddr;
+octa SchedWeightTable
+     88761,71755,56483,46273,36291,29154,23254,18705,
+     14949,11916,9548,7620,6100,4904,3906,3121,
+     2501,1991,1586,1277,SCHED_WEIGHT_UNIT,820,655,526,
+     423,335,272,215,172,137,110,87,
+     70,56,45,36,29,23,18,15;
+
+@ |SchedWeightForNice| looks a weight up. The caller first clamps the nice
+level to the range from $-20$ to 19, as |syscallNice| does.
+
+@<Procedures@>=
+def SchedWeightForNice($nice) -> $weight:
+  register $addr;
+  $addr = $nice + 20;
+  $addr = $addr << 3;
+  $addr = $addr + SchedWeightTableAddr;
+  $weight = [$addr].o;
+  return $weight;
+end
+
+@ Two cells hold the scheduler's clock state. |SchedRunStartTick| is the
+|TickCount| at which the running process last started a stretch of CPU, from
+which a charge works out how many ticks it has used. |SchedMinVruntime| is the
+mark a newly ready process is placed against. Each charge raises it to the
+charged process's new vruntime when that is larger, and nothing lowers it, so
+the mark is the largest vruntime any charge has produced.
+
+@<Kernel data@>=
+octa SchedRunStartTick 0;
+octa SchedMinVruntime 0;
+
+@ |TickCount| itself, the scheduler's clock, counts the timer interrupts
+since boot. Only the timer interrupt advances it ({\it The timer tick\/}).
+
+@<Kernel data@>=
+loc TickCountAddr;
+octa TickCount 0;
+
+@ The heap's storage and its count follow, at |SchedHeapAddr|.
+
+@<Kernel data@>=
+loc SchedHeapAddr;
+reserve MAX_PROCS * 8;
+octa SchedHeapCount 0;
+
+@ Before a pid can be reused, |ProcessDetachChildren| clears the parent link
+of every child that names it, so that no child takes the slot's next tenant
+for its parent. A child that has exited but whose exit status no parent has
+yet collected, a {\it zombie\/}, is freed at once. A live child keeps its
+state, with |PCB_NO_PARENT| as its parent link, and is freed when it exits,
+since no parent will wait for it.
+
+@<Procedures@>=
+def ProcessDetachChildren($parent):
+  register $pid, $pcb, $state, $link, $tmp;
+  $pid = 0;
+  $pcb = PcbTableAddr;
+  Loop:
+  $tmp = $pid cmp MAX_PROCS;
+  goto Done if $tmp is nonneg;
+  $state = [$pcb + PCB_STATE_OFF].o;
+  goto Next if $state is zero;
+  $link = [$pcb + PCB_PARENT_OFF].o;
+  $tmp = $link cmp $parent;
+  goto Next if $tmp is nonzero;
+  $link = PCB_NO_PARENT;
+  [$pcb + PCB_PARENT_OFF].o = $link;
+  $tmp = $state cmp PS_ZOMBIE;
+  goto Next if $tmp is nonzero;
+  [$pcb + PCB_STATE_OFF].o = PS_FREE;
+  Next:
+  $pid = $pid + 1;
+  $pcb = $pcb + PCB_SIZE;
+  goto Loop;
+  Done:
+  return;
+end
+
+@ The parent link is the parent's pid, or |PCB_NO_PARENT| for a process that
+has none.
+
+@<Constants@>=
+const PCB_PARENT_OFF = 128;          # parent's pid, or PCB_NO_PARENT
+const PCB_NO_PARENT = #FFFFFFFFFFFFFFFF;
+
+@ |SchedChargeRuntime| charges a process for the ticks it has run since
+|SchedRunStartTick|, adding them to its vruntime and recomputing its vdeadline
+from the new total. It has three callers. |ProcessSwitchToPid| charges the
+outgoing process at every switch. |ProcessRunQueueEnqueue| charges a running
+process that puts itself back on the queue, at a yield or a preemption. The
+timer interrupt charges the running process when its slice is up, before it
+decides whether to preempt it. Each charge sets |SchedRunStartTick| to the
+present tick, so a second charge of the same process before it switches out
+adds nothing. A pid of $-1$, meaning nothing is running yet, is not charged.
+Nor is a process whose weight is zero, since the charge would divide by zero.
+Only an unstamped slot can have that weight: boot stamps the weight of pids~0
+and~1, and a fork copies the parent's.
+
+The charge multiplies the ticks by |SCHED_VTIME_UNIT| and divides by the
+weight, so the ticks of a lighter, higher-nice process are worth more virtual
+time. The vdeadline is the vruntime plus a base slice scaled the same way: the
+point at which the process has had its slice. A nice-0 tick is 1024 virtual
+units. This fixed-point scale keeps a one-tick charge and a base slice nonzero
+even at nice $-20$, whose weight is 88761; integer ticks alone would round
+both to zero and could prevent every queued peer from running.
+
+Suppose three processes are ready, at nice $-1$, 0 and $+1$, so their weights
+are 1277, 1024 and 820, and each has just run ten ticks from a vruntime of
+zero. The same ten real ticks charge them about 8.02, 10 and 12.49 virtual
+ticks: the process at nice $+1$ is billed about half again as much as the one
+at nice $-1$ for the same CPU. Their deadlines come out at about 11.23, 14 and
+17.48 virtual ticks, and the heap hands the CPU to the nice $-1$ process.
+None was skipped or starved; each one's clock runs at a different speed.
+
+@<Procedures@>=
+def SchedChargeRuntime($pid):
+  register $field, $pcb, $weight, $vruntime, $elapsed, $start, $deadline, $min, $tmp;
+  @<Charge elapsed ticks against this process's vruntime@>
+  @<Advance the min-vruntime high-water mark@>
+
+  Done:
+  return;
+end
+
+@ Turn the ticks since |SchedRunStartTick| into weighted virtual time, add it
+to the vruntime, recompute the vdeadline, and restart the count from the
+present tick.
+
+@<Charge elapsed ticks against this process's vruntime@>=
+goto Done if $pid is neg;
+
+$pcb = call ProcessPcbAddr($pid);
+
+$field = $pcb + PCB_SCHED_WEIGHT_OFF;
+$weight = [$field].o;
+goto Done if $weight is zero;
+
+$elapsed = [&TickCount].o;
+$start = [&SchedRunStartTick].o;
+$elapsed = $elapsed - $start;
+
+$elapsed = $elapsed * SCHED_VTIME_UNIT;
+$elapsed = $elapsed / $weight;
+
+$field = $pcb + PCB_SCHED_VRUNTIME_OFF;
+$vruntime = [$field].o;
+$vruntime = $vruntime + $elapsed;
+[$field].o = $vruntime;
+
+$deadline = SCHED_BASE_SLICE * SCHED_VTIME_UNIT;
+$deadline = $deadline / $weight;
+$deadline = $vruntime + $deadline;
+$field = $pcb + PCB_SCHED_VDEADLINE_OFF;
+[$field].o = $deadline;
+
+$start = [&TickCount].o;
+[&SchedRunStartTick].o = $start;
+
+@ Raise |SchedMinVruntime| to the fresh vruntime if that is larger. A process
+whose clock is behind the mark leaves it where it is.
+
+@<Advance the min-vruntime high-water mark@>=
+$min = [&SchedMinVruntime].o;
+$tmp = $vruntime cmp $min;
+goto Done if $tmp is nonpos;
+[&SchedMinVruntime].o = $vruntime;
+
+@ A process goes on the run queue each time it becomes ready: when it is woken,
+when it is forked, when it yields, when the timer preempts it, and when its
+sleep ends. |ProcessSwitchToNextReady| takes it off again on its way to
+|PS_RUNNING|. |ProcessRunQueueEnqueue| places the process and inserts it in
+three steps.
+
+First the vruntime is clamped up to |SchedMinVruntime|. Without the clamp, a
+process that slept a long time would keep its old, low vruntime and win every
+deadline race once ready again, starving the rest. A new process, whose
+vruntime is zero, is clamped the same way and starts level with the others.
+Second, if the process is the one running, it is charged for its last stretch.
+Third, the vdeadline is recomputed from the vruntime, and the process is
+inserted.
+
+The clamp comes before the charge, because the charge computes the vdeadline
+from the vruntime it finds. Charging first and clamping after would raise the
+vruntime but leave the vdeadline below it, and a process that yielded after
+less than a tick would outrank a peer that had run as long and pick itself
+again. A process charged here is charged again by the switch that follows, and
+that second charge adds nothing. This is the {\it placement
+rule\/}@^placement rule@>: clamp before charge; a self-charge is idempotent.
+
+@<Procedures@>=
+def ProcessRunQueueReset():
+  [&SchedHeapCount].o = 0;
+  return;
+end
+
+def ProcessRunQueueEnqueue($pid):
+  register $field, $pcb, $vruntime, $min, $current, $weight, $slice, $deadline, $idx, $tmp;
+  $pcb = call ProcessPcbAddr($pid);
+  @<Clamp the vruntime up to the queue minimum@>
+  @<Charge a running process re-adding itself@>
+  @<Recompute the vdeadline and insert@>
+  return;
+end
+
+@ Raise the vruntime to |SchedMinVruntime| if it is below.
+
+@<Clamp the vruntime up to the queue minimum@>=
+$field = $pcb + PCB_SCHED_VRUNTIME_OFF;
+$vruntime = [$field].o;
+$min = [&SchedMinVruntime].o;
+$tmp = $vruntime cmp $min;
+goto VruntimeOk if $tmp is nonneg;
+[$field].o = $min;
+VruntimeOk:
+
+@ A process re-adding itself, at a yield or a preemption, is |CurrentPid|, and
+is charged here, after the clamp. A process woken by another is not running
+and has nothing to charge.
+
+@<Charge a running process re-adding itself@>=
+$current = [&CurrentPid].o;
+$tmp = $current cmp $pid;
+goto NotSelf if $tmp is nonzero;
+call SchedChargeRuntime($pid);
+NotSelf:
+
+@ Every enqueue recomputes the vdeadline from the vruntime. A process that
+was not charged would otherwise carry a key that no longer fits its clamped
+vruntime: a new process's zero vdeadline, or a sleeper's from before it slept.
+A zero vdeadline sorts first, which would let a new child run to completion
+before its parent had a turn. Recomputing uses the clamped vruntime and a
+slice scaled by the process's weight. A process charged just above gets the
+same deadline if its vruntime is unchanged. A weight of zero is skipped, as in
+|SchedChargeRuntime|.
+
+@<Recompute the vdeadline and insert@>=
+$field = $pcb + PCB_SCHED_WEIGHT_OFF;
+$weight = [$field].o;
+goto VdeadlineOk if $weight is zero;
+$field = $pcb + PCB_SCHED_VRUNTIME_OFF;
+$vruntime = [$field].o;
+$slice = SCHED_BASE_SLICE * SCHED_VTIME_UNIT;
+$slice = $slice / $weight;
+$deadline = $vruntime + $slice;
+$field = $pcb + PCB_SCHED_VDEADLINE_OFF;
+[$field].o = $deadline;
+VdeadlineOk:
+
+$field = $pcb + PCB_SCHED_HEAP_IDX_OFF;
+$idx = [$field].o;
+$tmp = $idx cmp PCB_RQ_NOT_QUEUED;
+goto NewEntry if $tmp is zero;
+call SchedHeapSiftUp($idx);
+$idx = [$field].o;
+call SchedHeapSiftDown($idx);
+goto QueueDone;
+NewEntry:
+call SchedHeapInsert($pid);
+QueueDone:
+
+@ The heap is the textbook array heap: the parent of slot $i$ is slot
+$\lfloor(i-1)/2\rfloor$, its children are $2i+1$ and $2i+2$.
+|SchedHeapSlot| gives the address of slot~$i$, |SchedHeapAddr| plus $8i$.
+|SchedHeapVdeadline| reads a pid's key, and |SchedHeapSwap| exchanges two
+slots and updates both processes' heap indexes, so every move keeps each index
+current. A sift moves an entry up only past a strictly later deadline, so a
+child inserted just after its parent with the same deadline stays below it.
+
+The heap index is also the {\it membership flag\/}@^membership flag@>: a
+process is on the heap exactly when its index is not |PCB_RQ_NOT_QUEUED|.
+|SchedHeapInsert| does nothing for a process already on it, and the pop marks
+the process off. A process's state can change while it sits on the heap: a
+job-control stop marks a ready process |PS_STOPPED| and leaves it there, and
+continuing it enqueues it again. The flag keeps such a process from being
+inserted twice. Enqueue sifts an existing entry after recomputing its key,
+reloading its index after the upward sift. Pop skips an entry that is no
+longer |PS_READY|, a {\it stale orphan\/}@^stale orphan@>.
+
+@<Procedures@>=
+def SchedHeapVdeadline($pid) -> $vd:
+  register $pcb, $field;
+  $pcb = call ProcessPcbAddr($pid);
+  $field = $pcb + PCB_SCHED_VDEADLINE_OFF;
+  $vd = [$field].o;
+  return $vd;
+end
+
+def SchedHeapSlot($i) -> $slot:
+  $slot = $i << 3;
+  $slot = $slot + SchedHeapAddr;
+  return $slot;
+end
+
+def SchedHeapSwap($i, $j):
+  register $pidI, $pidJ, $slotI, $slotJ, $pcb;
+  $slotI = call SchedHeapSlot($i);
+  $slotJ = call SchedHeapSlot($j);
+  $pidI = [$slotI].o;
+  $pidJ = [$slotJ].o;
+  [$slotI].o = $pidJ;
+  [$slotJ].o = $pidI;
+
+  $pcb = call ProcessPcbAddr($pidI);
+  $pcb = $pcb + PCB_SCHED_HEAP_IDX_OFF;
+  [$pcb].o = $j;
+  $pcb = call ProcessPcbAddr($pidJ);
+  $pcb = $pcb + PCB_SCHED_HEAP_IDX_OFF;
+  [$pcb].o = $i;
+  return;
+end
+
+def SchedHeapSiftUp($idx):
+  register $i, $parent, $pid, $parentPid, $ownVd, $parentVd, $tmp;
+  $i = $idx;
+  Loop:
+  goto Done if $i is zero;
+  $parent = $i - 1;
+
+  $parent = $parent >> 1;
+
+  $tmp = call SchedHeapSlot($i);
+  $pid = [$tmp].o;
+  $tmp = call SchedHeapSlot($parent);
+  $parentPid = [$tmp].o;
+
+  $ownVd = call SchedHeapVdeadline($pid);
+  $parentVd = call SchedHeapVdeadline($parentPid);
+  $tmp = $ownVd cmp $parentVd;
+  goto Done if $tmp is nonneg;
+
+  call SchedHeapSwap($i, $parent);
+  $i = $parent;
+  goto Loop;
+  Done:
+  return;
+end
+
+def SchedHeapSiftDown($idx):
+  register $i, $left, $right, $smallest, $count, $pid, $leftPid, $rightPid, $vd, $leftVd, $rightVd, $tmp;
+  $i = $idx;
+  $tmp = &SchedHeapCount;
+  $count = [$tmp].o;
+
+  Loop:
+  $left = $i << 1;
+  $left = $left + 1;
+  $right = $left + 1;
+  $smallest = $i;
+
+  $tmp = call SchedHeapSlot($i);
+  $pid = [$tmp].o;
+  $vd = call SchedHeapVdeadline($pid);
+
+  $tmp = $left cmp $count;
+  goto CheckRight if $tmp is nonneg;
+  $tmp = call SchedHeapSlot($left);
+  $leftPid = [$tmp].o;
+  $leftVd = call SchedHeapVdeadline($leftPid);
+  $tmp = $leftVd cmp $vd;
+  goto CheckRight if $tmp is nonneg;
+  $smallest = $left;
+  $vd = $leftVd;
+
+  CheckRight:
+  $tmp = $right cmp $count;
+  goto HaveSmallest if $tmp is nonneg;
+  $tmp = call SchedHeapSlot($right);
+  $rightPid = [$tmp].o;
+  $rightVd = call SchedHeapVdeadline($rightPid);
+  $tmp = $rightVd cmp $vd;
+  goto HaveSmallest if $tmp is nonneg;
+  $smallest = $right;
+
+  HaveSmallest:
+  $tmp = $smallest cmp $i;
+  goto Done if $tmp is zero;
+  call SchedHeapSwap($i, $smallest);
+  $i = $smallest;
+  goto Loop;
+
+  Done:
+  return;
+end
+
+def SchedHeapInsert($pid):
+  register $field, $pcb, $idx, $slot, $tmp;
+  $pcb = call ProcessPcbAddr($pid);
+  $field = $pcb + PCB_SCHED_HEAP_IDX_OFF;
+  # Insertion is idempotent: a pid whose heap index is already a real slot is
+  # on the heap and is not re-added (the membership flag).
+  $tmp = [$field].o;
+  $tmp = $tmp cmp PCB_RQ_NOT_QUEUED;
+  goto Done if $tmp is nonzero;
+
+  # Append at the end (idx = count), then sift up to restore heap order.
+  $idx = [&SchedHeapCount].o;
+
+  $slot = call SchedHeapSlot($idx);
+  [$slot].o = $pid;
+
+  $field = $pcb + PCB_SCHED_HEAP_IDX_OFF;
+  [$field].o = $idx;
+
+  $tmp = $idx + 1;
+  [&SchedHeapCount].o = $tmp;
+
+  call SchedHeapSiftUp($idx);
+
+  Done:
+  return;
+end
+
+@ |ProcessRunQueueDequeue| takes the earliest deadline. It pops the root, moves
+the last leaf into its place and sifts it down, and marks the popped process
+off the heap. If that process is not |PS_READY|, a stale orphan, it pops again,
+until a ready process comes up or the heap is empty.
+
+@<Procedures@>=
+def ProcessRunQueueDequeue() -> $pid:
+  register $root, $slot, $field, $count, $last, $lastPid, $pcb, $state, $tmp;
+  Retry:
+  $count = [&SchedHeapCount].o;
+  goto Empty if $count is zero;
+
+  $root = SchedHeapAddr;
+  $pid = [$root].o;
+
+  # Move the last leaf into the root slot, then sift down to restore order.
+  $last = $count - 1;
+  [&SchedHeapCount].o = $last;
+
+  goto MarkOff if $last is zero;
+
+  $slot = call SchedHeapSlot($last);
+  $lastPid = [$slot].o;
+  [$root].o = $lastPid;
+
+  $pcb = call ProcessPcbAddr($lastPid);
+  $field = $pcb + PCB_SCHED_HEAP_IDX_OFF;
+  [$field].o = 0;
+
+  call SchedHeapSiftDown(0);
+
+  MarkOff:
+  $pcb = call ProcessPcbAddr($pid);
+  $field = $pcb + PCB_SCHED_HEAP_IDX_OFF;
+  [$field].o = PCB_RQ_NOT_QUEUED;
+
+  $state = [$pcb + PCB_STATE_OFF].o;
+  $tmp = $state cmp PS_READY;
+  goto Retry if $tmp is nonzero;
+
+  return $pid;
+
+  Empty:
+  $pid = RUN_QUEUE_EMPTY;
+  return $pid;
+end
+
+@ |ProcessInitScheduler| starts the process table and the scheduler, once, at
+boot. It resets the counters and the run queue, stamps the two boot pids, 0
+and 1, and gives pid 0 the static page table. Every other slot stays as the
+data image left it, |PS_FREE|, until a fork claims it and stamps it by the
+reused-slot rule, so a large |MAX_PROCS| costs nothing at boot.
+
+@<Procedures@>=
+def ProcessInitScheduler():
+  register $pid, $pcb, $rs, $field, $tmp;
+  @<Reset the counters and the run queue@>
+  @<Stamp pids 0 and 1@>
+  @<Point pid 0's page table at the static table@>
+  @<Paint the debug guard bands@>
+  return;
+end
+
+@ No process is running yet, and no process is ready or asleep.
+
+@<Reset the counters and the run queue@>=
+[&CurrentPid].o = #FFFFFFFFFFFFFFFF;
+
+@<Smoke hook: record the process-table size@>
+
+# start with an empty run queue; staged-ready processes enqueue below.
+call ProcessRunQueueReset();
+
+# no sleepers at boot -- gates the per-tick wake scan off.
+[&SleeperCount].o = 0;
+
+@<Smoke hook: clear the preempt and yield masks@>
+
+@ One loop stamps both boot pids, |$pid| the pid and |$pcb| its PCB, a field
+group at a time.
+
+@<Stamp pids 0 and 1@>=
+$pid = 0;
+$pcb = PcbTableAddr;
+
+ParentLoop:
+$tmp = $pid cmp 2;
+goto ParentDone if $tmp is zero;
+
+@<Stamp the boot trap frame@>
+@<Stamp the parent link, wait state, and cwd@>
+@<Clear the page-table fields@>
+@<Stamp the scheduler fields@>
+@<Stamp the heap break@>
+@<Stamp the mmap cursor@>
+@<Stamp the root identity@>
+@<Stamp the process group and session@>
+
+$pid = $pid + 1;
+$pcb = $pcb + PCB_SIZE;
+goto ParentLoop;
+
+ParentDone:
+
+@ Each boot pid starts free, with every saved trap register zero. Its saved
+register-stack address points at a bootstrap frame, which {\it Returning to a
+process\/} lays out: exec's frame for pid~0, which boot loads the first program
+into, and the free PCB's frame for pid~1.
+
+@<Stamp the boot trap frame@>=
+[$pcb + PCB_STATE_OFF].o = PS_FREE;
+$rs = ExecFrameRsAddr;
+$rs = FreePcbFrameRsAddr if $pid is nonzero;
+[$pcb + PCB_SAVED_RS_OFF].o = $rs;
+[$pcb + PCB_RESUME_MASK_OFF].o = 0;
+[$pcb + PCB_SAVED_WW_OFF].o = 0;
+[$pcb + PCB_SAVED_XX_OFF].o = 0;
+[$pcb + PCB_SAVED_YY_OFF].o = 0;
+[$pcb + PCB_SAVED_ZZ_OFF].o = 0;
+[$pcb + PCB_SAVED_BB_OFF].o = 0;
+[$pcb + PCB_SAVED_J_OFF].o = 0;
+
+@ A boot pid has no parent and waits for no one, and its working directory is
+the root, |FS_ROOT_INUM| from {\it Files and directories\/}. A parent link of
+zero would name pid 0, so the boot pids get |PCB_NO_PARENT|. The |wait| scans
+pass over |PS_FREE| slots before they read the parent link, so an unstamped
+slot is never taken for a child of pid 0.
+
+@<Stamp the parent link, wait state, and cwd@>=
+[$pcb + PCB_PARENT_OFF].o = PCB_NO_PARENT;
+[$pcb + PCB_WAITING_OFF].o = 0;
+# no pending wait target (only meaningful while PCB_WAITING != 0).
+[$pcb + PCB_WAIT_TARGET_OFF].o = PCB_WAIT_ANY;
+[$pcb + PCB_EXIT_STATUS_OFF].o = 0;
+[$pcb + PCB_CWD_INUM_OFF].o = FS_ROOT_INUM;
+
+@ No page-table frame and no saved user window: both boot pids start flat.
+Pid 0's page table is set below.
+
+@<Clear the page-table fields@>=
+[$pcb + PCB_PT_FRAME_PHYS_OFF].o = 0;
+[$pcb + PCB_USER_SAVED_RS_OFF].o = 0;
+
+@ The scheduler fields are where zero is not a neutral value. A heap index of
+zero reads as ``on the heap at slot 0'', so |SchedHeapInsert| would drop every
+enqueue of the process. A weight of zero turns |SchedChargeRuntime| off, and a
+fork child copies it, so the whole accounting would stay dead. Pid 0 is
+started by |ProcessSetUserEntry| ({\it Returning to a process\/}), which
+records only an entry point and a mask, so these fields are stamped here.
+
+@<Stamp the scheduler fields@>=
+$field = $pcb + PCB_SCHED_WEIGHT_OFF;
+[$field].o = SCHED_WEIGHT_UNIT;
+$field = $pcb + PCB_SCHED_VRUNTIME_OFF;
+[$field].o = 0;
+$field = $pcb + PCB_SCHED_VDEADLINE_OFF;
+[$field].o = 0;
+$field = $pcb + PCB_SCHED_HEAP_IDX_OFF;
+[$field].o = PCB_RQ_NOT_QUEUED;
+$field = $pcb + PCB_NICE_OFF;
+[$field].o = 0;
+
+@ The heap is empty, its break at |USER_HEAP_BASE|.
+
+@<Stamp the heap break@>=
+[$pcb + PCB_BRK_OFF].o = USER_HEAP_BASE;
+
+@ The |mmap| cursor starts at |USER_MMAP_BASE|.
+
+@<Stamp the mmap cursor@>=
+[$pcb + PCB_MMAP_NEXT_OFF].o = USER_MMAP_BASE;
+
+@ Both boot pids are root.
+
+@<Stamp the root identity@>=
+[$pcb + PCB_UID_OFF].o = ROOT_UID;
+[$pcb + PCB_GID_OFF].o = ROOT_UID;
+
+@ A {\it process group\/} is a set of processes that the shell stops and
+continues together, such as those started for one command line, and a {\it
+session\/} is the set of groups that share one terminal. Both boot pids are
+in process group~0 and session~0, so pid~0 leads both, and every process
+forked from it inherits them until it calls |setpgid| or |setsid|.
+
+@<Stamp the process group and session@>=
+[$pcb + PCB_PGID_OFF].o = 0;
+[$pcb + PCB_SID_OFF].o = 0;
+
+@ Pid 0's page-table frame is the static |VmSegRoots| table. The boot stages
+mappings into |VmSegRoots| while |CurrentPid| is $-1$, and a switch to pid 0
+sets |rV| back to |BOOT_RV|, so those mappings stay live.
+
+@<Point pid 0's page table at the static table@>=
+$pcb = PcbTableAddr;
+[$pcb + PCB_PT_FRAME_PHYS_OFF].o = VM_SEGROOTS_PHYS;
+
+@ The kernel's data holds {\it guard bands\/}, stretches of slack that correct
+code never touches. A debug build paints a sentinel into each, and the switch
+checks them, so that a |SAVE|, |UNSAVE| or store that overruns its region is
+caught near where it happened ({\it Debugging aids\/}). A release build leaves
+the call out.
+
+@<Paint the debug guard bands@>=
+@debug
+call DebugPoisonKernelGuards();
+@end
+
+@* Handing over the CPU.
+
+The scheduler names the process that runs next; the
+switch@^context switch@> gives it the CPU. It changes the address space and
+resumes the process where it stopped, in the way its kind requires: a wide
+process by unsaving its own register window, a flat one by unsaving the
+kernel frame its PCB records and restoring its trap specials.
+
+Switches go through |ProcessSwitchToNextReady|, which takes the earliest
+deadline off the run queue and switches to it. When nothing is ready it puts
+the machine into one of two idle states, whose loops belong to boot ({\it Boot
+entry sequence\/}). The {\it halt loop\/}@^halt loop@> spins with every
+interrupt masked, and nothing leaves it. The {\it sleeper
+idle\/}@^sleeper idle@> spins with the timer and the two input devices
+unmasked, so that a tick or an arriving byte can make a process ready again.
+It is chosen while some process sleeps until a deadline, waits for an alarm,
+or waits on a device that can still deliver.
+
+None of these procedures returns to its caller. A switch ends in a |RESUME|
+into the chosen process, and an idle state is left, if at all, by an
+interrupt.
+
+@ |ProcessSwitchToPid| takes a pid known to be ready. Every switch reaches it
+through |ProcessSwitchToNextReady|.
+
+@<Procedures@>=
+def ProcessSwitchToPid($pid):
+  register $outgoing, $pcb, $phys, $rv, $asn, $tick, $rs, $tmp;
+  @<Charge the outgoing process@>
+  @<Point rV at the incoming page table and ASN@>
+  @<Mark the incoming process running from this tick@>
+  @<Resume it flat, or through its own window@>
+end
+
+@ While the kernel idles until a sleeper or a device waiter can run,
+|KernelSleeperIdling| is 1. Finding it set, the dynamic-trap handler switches
+to a woken process instead of resuming the idle spin.
+
+@<Kernel data@>=
+loc SleeperIdlingAddr;
+octa KernelSleeperIdling 0;
+
+@ A switch ends any stay in the sleeper idle, so it first clears
+|KernelSleeperIdling|, the marker by which the timer interrupt recognises
+that state. The outgoing process, still |CurrentPid|, is charged for its run,
+before anything else touches its PCB; a |CurrentPid| of $-1$, as after a fork,
+is charged nothing. A debug build then audits the kernel's guard bands ({\it
+Debugging aids\/}), so that a |SAVE|, |UNSAVE| or store that overran its
+region during the run just ended is counted in |KernelGuardViolationCount| at
+the first switch after it.
+
+@<Charge the outgoing process@>=
+[&KernelSleeperIdling].o = 0;
+$outgoing = [&CurrentPid].o;
+call SchedChargeRuntime($outgoing);
+
+@debug
+call DebugCheckKernelGuards();
+@end
+
+@ Each process has a page table of its own, so the switch changes address
+space by pointing |rV| at the incoming one; no entries are copied. The root
+field of |rV| takes the physical address of the page-table root, which
+|ProcessPtFramePhys| supplies, already in the right bit positions. The ASN
+field takes the address-space number. A process whose table is the static
+|VmSegRoots|, as pid 0's is, keeps ASN 0, since it shares those
+translations; any other process has $8\times\hbox{pid}$, the value
+|ProcessPageAsn| gives. Since the translation cache tags each entry with its
+ASN, the switch flushes nothing. For pid 0 the value is |BOOT_RV| exactly.
+
+@<Point rV at the incoming page table and ASN@>=
+$pcb = call ProcessPcbAddr($pid);
+
+$phys = call ProcessPtFramePhys($pid);
+$rv = BOOT_RV_BASE;
+$rv = $rv | $phys;
+
+$tmp = $phys cmp VM_SEGROOTS_PHYS;
+goto AsnDone if $tmp is zero;
+$asn = $pid << 3;
+$rv = $rv | $asn;
+AsnDone:
+$rV = $rv;
+
+@ The incoming process becomes |CurrentPid| and |PS_RUNNING|. Its run is
+timed from the present tick, which the charge at the next switch measures
+against, and the switch is counted.
+
+@<Mark the incoming process running from this tick@>=
+[&CurrentPid].o = $pid;
+[$pcb + PCB_STATE_OFF].o = PS_RUNNING;
+
+$tick = [&TickCount].o;
+[&SchedRunStartTick].o = $tick;
+@<Smoke hook: count a switch@>
+
+@ Only one process at a time is |PS_RUNNING|, and it is |CurrentPid|.
+
+@<Constants@>=
+const PS_RUNNING = 2;   # currently the CPU's CurrentPid
+
+@ The PCB says which kind the process is. A nonzero |PCB_USER_SAVED_RS_OFF|
+is the address of a wide process's saved window, and the switch resumes it
+through |ProcessResumeWideContext|. First it sets |UserWideContextActive|
+again, so that the process's next trap takes the entry dance; the sleeper
+idle clears the flag, and the switch that ends the idle must restore it.
+
+A zero there means a flat process, resumed with the kernel's register state
+rather than a window of its own. The switch unsaves the frame at
+|PCB_SAVED_RS_OFF|, if there is one, and |ProcessResumeCurrentContext|
+restores the trap specials and resumes. A zero frame address means no frame
+was saved, and the process resumes on the register stack as it stands; a park
+of a flat process leaves that zero, as the park rule below explains. The flat
+path clears |UserWideContextActive|, which the outgoing process may have left
+set, so that the flat process's next trap skips the entry dance.
+
+@<Resume it flat, or through its own window@>=
+$rs = [$pcb + PCB_USER_SAVED_RS_OFF].o;
+goto Wide if $rs is nonzero;
+
+[&UserWideContextActive].o = 0;
+
+$253 = [$pcb + PCB_SAVED_RS_OFF].o;
+goto Fresh if $253 is zero;
+unsave $253;
+
+Fresh:
+call ProcessResumeCurrentContext();
+goto KernelHaltLoop;
+
+Wide:
+[&UserWideContextActive].o = 1;
+call ProcessResumeWideContext();
+goto KernelHaltLoop;
+
+@ The address of a wide process's saved window has a field of its own; zero
+there means flat.
+
+@<Constants@>=
+const PCB_USER_SAVED_RS_OFF = 152;
+
+@ |ProcessResumeCurrentContext| resumes a flat |CurrentPid|. It loads the six
+trap specials, |rWW|, |rXX|, |rYY|, |rZZ|, |rBB| and |rJ|, from the PCB,
+puts the PCB's resume mask in |$255|, and resumes; |RESUME| makes the mask
+the new |rK|.
+
+@<Procedures@>=
+def ProcessResumeCurrentContext():
+  register $pid, $pcb, $val;
+  $pid = [&CurrentPid].o;
+  $pcb = call ProcessPcbAddr($pid);
+
+  $val = [$pcb + PCB_SAVED_WW_OFF].o;
+  $rWW = $val;
+  $val = [$pcb + PCB_SAVED_XX_OFF].o;
+  $rXX = $val;
+  $val = [$pcb + PCB_SAVED_YY_OFF].o;
+  $rYY = $val;
+  $val = [$pcb + PCB_SAVED_ZZ_OFF].o;
+  $rZZ = $val;
+  $val = [$pcb + PCB_SAVED_BB_OFF].o;
+  $rBB = $val;
+  $val = [$pcb + PCB_SAVED_J_OFF].o;
+  $rJ = $val;
+
+  $255 = [$pcb + PCB_RESUME_MASK_OFF].o;
+  resume 1;
+end
+
+@ |ProcessResumeWideContext| resumes a wide |CurrentPid| by unsaving its own
+register window, so that the process finds its locals, |rL| and |rO| again.
+The switch abandons its kernel call chain, and wide trap entry rebuilds
+the stack root before making any calls. The resume does not return.
+
+@<Procedures@>=
+def ProcessResumeWideContext():
+  register $pid, $pcb, $val;
+  @<Install the surviving trap specials and unsave the user window@>
+  @<Reload the resume mask and resume@>
+end
+
+@ |UNSAVE| replaces every local register and the globals from |rG| up, but
+leaves |rWW|, |rXX|, |rYY|, |rZZ| and |rBB| alone, so these go in first,
+from the PCB. The window itself is unsaved from |PCB_USER_SAVED_RS_OFF|.
+
+@<Install the surviving trap specials and unsave the user window@>=
+$pid = [&CurrentPid].o;
+$pcb = call ProcessPcbAddr($pid);
+
+$val = [$pcb + PCB_SAVED_WW_OFF].o;
+$rWW = $val;
+$val = [$pcb + PCB_SAVED_XX_OFF].o;
+$rXX = $val;
+$val = [$pcb + PCB_SAVED_YY_OFF].o;
+$rYY = $val;
+$val = [$pcb + PCB_SAVED_ZZ_OFF].o;
+$rZZ = $val;
+$val = [$pcb + PCB_SAVED_BB_OFF].o;
+$rBB = $val;
+
+# Restore the user's wide register window.
+$255 = [$pcb + PCB_USER_SAVED_RS_OFF].o;
+unsave $255;
+
+@ After the |UNSAVE| every general register but |$255| belongs to the process,
+and not only at a system call: a process the timer preempted resumes here in
+the middle of its computation, with every local live. So the tail works
+through |$255| alone, as the wide resume of {\it Returning to the process\/}
+does, and |RESUME| then restores |$255| from |rBB|. The tail re-arms |rI| with
+a fresh |QUANTUM| and takes the mask from |UserResumeMask|, the user mask
+every system call returns with. The PCB's resume-mask field serves the flat
+resume only, and for a wide process it never changes: boot clears it, and each
+fork copies the parent's zero.
+
+@<Reload the resume mask and resume@>=
+$255 = QUANTUM;
+$rI = $255;
+$255 = &UserResumeMask;
+$255 = [$255].o;
+resume 1;
+
+@ |ProcessSwitchToNextReady| switches to the earliest deadline on the run
+queue. With the queue empty it chooses an idle state: the sleeper idle while
+some process waits for a deadline, an alarm or a live device, the halt loop
+otherwise. Before it chooses, it ends the waits that a signal has reached.
+
+@<Procedures@>=
+def ProcessSwitchToNextReady():
+  register $due, $pid, $pcb, $sig, $count, $tick, $live, $tmp;
+  @<Wake the sleepers whose deadline has come@>
+  @<End the waits a signal has reached@>
+  @<Dispatch the next ready process, or fall through@>
+  @<Skip the halt if any process is sleeping@>
+  @<Skip the halt for an armed alarm, then scan for the waiter@>
+  @<Skip the halt while a device can still wake a waiter@>
+end
+
+@ A sleeper the timer tick found due is woken first.
+
+@<Wake the sleepers whose deadline has come@>=
+$due = [&SleeperWakeDue].o;
+goto SwitchNoSleeperDue if $due is zero;
+call ProcessWakeSleepers();
+SwitchNoSleeperDue:
+
+@ The timer interrupt's wake scan walks all |MAX_PROCS| PCBs, which it cannot
+afford on every tick, so |SleeperCount| counts the sleepers and the scan is
+skipped when it is zero. Every site that sets a wake tick adds one, and every
+site that clears one subtracts one, which keeps the count exact. |AlarmCount|
+does the same for alarms: |syscallAlarm| adds one when it arms a deadline and
+subtracts one when it cancels or replaces a pending one, and the scan
+subtracts one when an alarm fires.
+
+Two flags carry work from the timer interrupt, which may make no calls, to a
+place where calls are allowed. The alarm scan sets |SignalWakeDue| when it
+gives a parked process its |SIG_ALRM|, so that the process's wait is ended
+there, as below. The sleeper scan sets |SleeperWakeDue| when it finds a
+deadline come, so that |ProcessWakeSleepers| runs there too.
+
+@<Kernel data@>=
+loc SleeperCellsAddr;
+octa SleeperCount 0;
+octa AlarmCount 0;
+octa SignalWakeDue 0;
+octa SleeperWakeDue 0;
+
+@ A signal sent to a process parked in a system call normally ends its wait
+on the spot, but in two cases it cannot ({\it Signals\/}). Every park ends
+here, so the switch is where both are caught. When the alarm scan has set
+|SignalWakeDue|, |SignalWakeParked| ends the waits of the parked processes it
+gave a signal. And the process still in |CurrentPid|, the one that has just
+parked if any has, may have parked with a signal pending that it took while
+it was ready. It is offered to |SignalWakeTarget|, which ends the new wait at
+once if the signal can be delivered. A process made ready in this way is on
+the run queue for the dispatch below.
+
+@<End the waits a signal has reached@>=
+$due = [&SignalWakeDue].o;
+goto SwitchNoWakeDue if $due is zero;
+call SignalWakeParked();
+SwitchNoWakeDue:
+$pid = [&CurrentPid].o;
+goto SwitchSignalsDone if $pid is neg;
+$pcb = call ProcessPcbAddr($pid);
+$sig = [$pcb + PCB_SIG_PENDING_OFF].o;
+goto SwitchSignalsDone if $sig is zero;
+call SignalWakeTarget($pid);
+SwitchSignalsDone:
+
+@ The root of the run queue is the earliest deadline, so no scan of the table
+is needed. An empty queue answers |RUN_QUEUE_EMPTY|, which is negative, and
+control goes on to the idle decision.
+
+@<Dispatch the next ready process, or fall through@>=
+$pid = call ProcessRunQueueDequeue();
+goto SwitchNoneReady if $pid is neg;
+call ProcessSwitchToPid($pid);
+goto KernelHaltLoop;
+
+@ In the halt loop the timer is masked and |TickCount| stops, so a sleeper's
+deadline would never arrive and an armed alarm would never fire. The idle
+decision therefore looks for either, and finding one goes to the sleeper idle
+instead, where the timer runs and its interrupt wakes the sleeper when the
+time comes. |SleeperCount| and |AlarmCount| keep the common case cheap: the
+table is scanned only when one of them is nonzero. The scan looks for a slot
+with a wake tick or an alarm tick, and the first one found sends the machine
+to the sleeper idle. It need not test the state, since only a |PS_BLOCKED|
+process holds a wake tick: the wake and |ProcessInterruptWait| clear the tick
+as the process leaves its wait, and a stop leaves a blocked process alone. A
+scan that finds neither, like a zero in both counts, goes on to the device
+test rather than to the halt, for a reader parked on a device is not counted
+in either.
+
+@<Skip the halt if any process is sleeping@>=
+SwitchNoneReady:
+$count = [&SleeperCount].o;
+goto SleeperScan if $count is nonzero;
+
+@<Skip the halt for an armed alarm, then scan for the waiter@>=
+$count = [&AlarmCount].o;
+goto DeviceWaitCheck if $count is zero;
+
+SleeperScan:
+$pid = 0;
+$pcb = PcbTableAddr;
+SleeperScanLoop:
+$tmp = $pid cmp MAX_PROCS;
+goto DeviceWaitCheck if $tmp is zero;
+$tick = [$pcb + PCB_WAKE_TICK_OFF].o;
+goto KernelSleeperIdle if $tick is nonzero;
+$tick = [$pcb + PCB_ALARM_TICK_OFF].o;
+goto KernelSleeperIdle if $tick is nonzero;
+$pid = $pid + 1;
+$pcb = $pcb + PCB_SIZE;
+goto SleeperScanLoop;
+
+@ A process waiting on the console or the input device is woken by that
+device's interrupt, which the halt loop would never take. So while such a
+process is parked and its device can still deliver, the machine idles in the
+sleeper idle too, which takes the device interrupts as well as the timer's. A
+device that can no longer deliver, such as a terminal whose input has closed,
+cannot wake anyone, and then the halt loop is right. Each such device knows
+best whether it can still deliver, so the tests come with the devices, in
+{\it The console\/} and in {\it GUI framebuffer and input devices\/}.
+
+@<Skip the halt while a device can still wake a waiter@>=
+DeviceWaitCheck:
+@<Go to the sleeper idle if a device can still wake a waiter@>
+goto KernelHaltLoop;
+
+@* Returning to a process.
+
+Every way from the kernel back to a process, whether to start a program, to
+end a system call, or to enter a signal handler or leave one, ends in a
+|RESUME|. A process gets the CPU back by a |RESUME 1| whose |rWW| and |rXX|
+the kernel has chosen, and the answer of a system call travels in |rBB|,
+which the |RESUME| puts back in |$255|. |RETURN_DISPATCH_XX|, with its top bit
+set, has the |RESUME| go to the address in |rWW| without completing any
+instruction. |SYSCALL_RETURN_XX| is the same word, named for its use after a
+system call, where |rWW| is the instruction after the |TRAP|.
+
+Before it resumes a wide process, each procedure that follows runs the
+entry dance in reverse: |UNSAVE| the process's window from |UserSavedRs| and
+discard the kernel call chain. The |UNSAVE| restores the process's |rL|, |rO|
+and |rS| however far the kernel's calls have moved them, which is what lets
+the kernel call freely before it returns. After it, every local register is
+the process's, and nothing is called before the |RESUME|. A flat process skips
+the exchange and resumes with its registers as they stand.
+
+@<Constants@>=
+const RETURN_DISPATCH_XX = #8000000000000000;
+const SYSCALL_RETURN_XX = RETURN_DISPATCH_XX;
+
+@ |ProcessReturnDispatchPc| starts the current process at |$pc|, the first
+instruction of a program just placed in its memory, with the interrupt mask
+|$mask|. It sets the resume address, runs the reverse dance for a wide
+process, checks the kernel's register stack for a runaway, and resumes.
+It does not return, and it leaves |rI| as its caller set it.
+
+@<Procedures@>=
+def ProcessReturnDispatchPc($pc, $mask):
+  register $tmp, $wide, $limit, $nr;
+  @<Set the resume PC and stash the mask@>
+  @<Skip the reverse dance for a flat context@>
+  @<Guard against a runaway kernel register stack@>
+  @<Reload the mask and resume@>
+end
+
+@ |rWW| takes the address and |rXX| the dispatch encoding. The mask goes to
+|SyscallReturnMask| in memory, since the |UNSAVE| below replaces the local
+that holds it. A flat context, which |UserWideContextActive| shows, then
+skips the dance. For a wide one, the active kernel stack pointer is read
+before the user's stack is restored.
+
+@<Set the resume PC and stash the mask@>=
+$rWW = $pc;
+$tmp = RETURN_DISPATCH_XX;
+$rXX = $tmp;
+[&SyscallReturnMask].o = $mask;
+
+@<Skip the reverse dance for a flat context@>=
+$wide = [&UserWideContextActive].o;
+goto ResumeAfterDance if $wide is zero;
+
+$255 = $rS;
+
+@ The mask and the |rXX| of the way back wait in cells of their own, for
+the trap handler's |TrapResume| to install.
+
+@<Kernel data@>=
+loc SyscallReturnCellsAddr;
+octa SyscallReturnMask 0;
+octa SyscallReturnRxx 0;
+
+@ A {\it fail-loud check\/}@^fail-loud checks@> stops the machine at the
+first sign of a broken invariant instead of letting it run on. It stores a
+code that says what broke in |HaltReason|, and two octabytes of detail in
+|HaltDetailA| and |HaltDetailB|, and goes to the halt loop. The guard below
+is the first such check; boot and the journal report their failures the same
+way.
+
+@<Kernel data@>=
+loc HaltCellsAddr;
+octa HaltReason 0;
+octa HaltDetailA 0;
+octa HaltDetailB 0;
+
+@ @<Constants@>=
+const HALT_RS_OVERRUN = #DE03;
+
+@ The kernel's register stack lives from |KernelRStackBaseAddr| up to
+|ExecFrameAddr|. A spill pointer that has reached the upper bound is about to
+run into the per-process register-stack regions above. The guard stops the
+machine here, at the breach: it records the runaway top in |HaltDetailA|, the
+number of the system call being returned from in |HaltDetailB|, and
+|HALT_RS_OVERRUN| in |HaltReason|, and goes to the halt loop. It uses plain
+stores and a jump, since a call would move the very stack it is inspecting.
+Within bounds, the process's window is unsaved from |UserSavedRs|. Last, the
+mask comes back from memory into |$255|, and |RESUME| makes it the new |rK|.
+
+@<Guard against a runaway kernel register stack@>=
+$limit = ExecFrameAddr;
+$tmp = $255 cmp $limit;
+goto RsWithinArena if $tmp is neg;
+[&HaltDetailA].o = $255;
+$nr = [&SyscallNumber].o;
+[&HaltDetailB].o = $nr;
+[&HaltReason].o = HALT_RS_OVERRUN;
+goto KernelHaltLoop;
+
+RsWithinArena:
+$255 = [&UserSavedRs].o;
+unsave $255;
+
+ResumeAfterDance:
+
+@<Reload the mask and resume@>=
+$255 = &SyscallReturnMask;
+$255 = [$255].o;
+resume 1;
+
+@ |ProcessReturnScalar| ends every system call. It is given the answer
+|$answer| and the mask. It records the call in the debug trace, puts the
+answer in |rBB|, and offers the return to |ProcessDeliverSignal|, which may
+divert it to a signal handler and not come back. Otherwise it leaves the
+encoding and the mask for the trap handler to resume with, and answers what
+|ProcessDeliverSignal| answered. That is zero, or the exit status of a
+signal's default action, which tells the trap handler to end the process
+instead of resuming it. Nothing between here and the |RESUME| writes |rBB|.
+
+@<Procedures@>=
+def ProcessReturnScalar($answer, $mask) -> $status:
+  register $traceTag, $traceVal, $rxx;
+  @<Trace the return@>
+  $rBB = $answer;
+  $rxx = SYSCALL_RETURN_XX;
+  $status = call ProcessDeliverSignal($rxx, 0, $mask);
+  @<Hand the result to the trap epilogue@>
+end
+
+@ The trace records one pair per return, before anything else: the call's
+number, from |SyscallNumber|, where the dispatch left it, and the value
+being returned.
+
+@<Trace the return@>=
+$traceTag = DEBUG_TAG_SYS_NR;
+$traceVal = [&SyscallNumber].o;
+call DebugTrace($traceTag, $traceVal);
+$traceTag = DEBUG_TAG_SYS_RET;
+$traceVal = $answer;
+call DebugTrace($traceTag, $traceVal);
+
+@ The trap handler resumes from |SyscallReturnRxx|, |SyscallReturnMask| and
+|rBB|, through |TrapResume|: with the reverse dance for a wide caller,
+directly for a flat one.
+
+@<Hand the result to the trap epilogue@>=
+[&SyscallReturnRxx].o = $rxx;
+[&SyscallReturnMask].o = $mask;
+return $status;
+
+@ A signal is delivered at one of two moments, when the process is about to
+go back to its own instructions ({\it Signals\/}): at the end of a system
+call, and when the timer interrupt returns to a wide process ({\it The timer
+tick\/}). |ProcessDeliverSignal| is the one place that delivers it.
+|ProcessReturnScalar| calls it at the first moment, the timer interrupt at the
+second. At either, the context the process will resume is complete: the trap
+specials, the window the entry dance saved at |UserSavedRs| for a wide
+process, and the three values the procedure is given, the |rXX| and |rZZ| the
+resume would install and the mask. It asks |SignalDue| for a signal that may
+be delivered now, and answers 0 when there is none. With no handler installed
+it takes the default action: the signal is consumed, and the answer is the
+exit status, for the caller to end the process with. Otherwise it saves the
+context, gives a wide handler a register frame of its own, and resumes at the
+handler.
+
+@<Procedures@>=
+def ProcessDeliverSignal($rxx, $zz, $mask) -> $status:
+  register $pcb, $sig, $handler, $base, $len, $top, $tmp, $field;
+  @<Find the signal due, or answer 0@>
+  @<Take the default action when no handler is installed@>
+  @<Make room for the handler's frame above a wide window@>
+  @<Save the context the handler displaces@>
+  @<Build the handler's frame@>
+  @<Resume at the handler@>
+end
+
+@ When |CurrentPid| is negative there is no process to deliver to.
+
+@<Find the signal due, or answer 0@>=
+$status = 0;
+$pcb = [&CurrentPid].o;
+goto Done if $pcb is neg;
+$sig = call SignalDue($pcb);
+goto Done if $sig is zero;
+$pcb = call ProcessPcbAddr($pcb);
+$handler = [$pcb + PCB_SIG_HANDLER_OFF].o;
+
+@ The default action for signal $n$ ends the process with exit status
+$128+n$. The caller ends it, by the same exit as a fault, since it can do so
+from the trap handler's own frame.
+
+@<Take the default action when no handler is installed@>=
+goto Catch if $handler is nonzero;
+[$pcb + PCB_SIG_PENDING_OFF].o = 0;
+$status = $sig + EXIT_STATUS_SIGNAL;
+Done:
+return $status;
+Catch:
+
+@ A wide context's window is the frame the entry dance saved, whose top
+octa, the packed word of |rG| and |rA|, lies at |UserSavedRs|. |sigreturn|
+will unsave that window again, so the handler must not disturb it, and it
+gets a frame of its own just above, laid out as |SAVE| writes one: a local
+count of zero, then a copy of the window's globals, special registers and
+packed word. Unsaved, that frame gives the handler the program's globals and
+no locals, on a register stack that starts above the window; nothing the
+handler pushes can reach the window below. There are |256-rG| globals, and
+with the twelve special registers and the packed word the copy is
+|RS_FRAME_TAIL|${}-{}$rG octas, at most 237.
+
+The frame may cross onto a page of the register stack that nothing has touched
+yet, and the kernel's own store to a page that is not mapped is dropped, not
+trapped. So |VmZeroFillFault| first backs the page of the frame's last octa,
+which it does only if that page is missing. A frame that would lie above the
+growth window cannot be backed, and the signal then stays pending, for a later
+boundary. A flat context has no window: its handler runs on the registers it
+interrupted, as the call rule of {\it The dynamic-trap handler\/} leaves them,
+and |$base| stays zero.
+
+@<Constants@>=
+const RS_FRAME_TAIL = 269;   # 256 + twelve special registers + the packed word
+
+@<Make room for the handler's frame above a wide window@>=
+$base = 0;
+$tmp = [&UserWideContextActive].o;
+goto RoomDone if $tmp is zero;
+$base = [&UserSavedRs].o;
+$tmp = [$base].o;
+$tmp = $tmp >>u 56;
+$len = RS_FRAME_TAIL;
+$len = $len - $tmp;
+$len = $len << 3;
+$top = $base + 8;
+$top = $top + $len;
+$tmp = call VmZeroFillFault($top);
+$tmp = call VmLookupPte($top);
+goto Done if $tmp is zero;
+RoomDone:
+
+@ The context goes to the PCB: the address the resume would have continued
+at, the |rXX|, |rYY|, |rZZ| and |rBB| it would have installed, the mask, and
+the window's address. The saved PC, nonzero from now until |sigreturn|,
+marks the handler as running. The signal is consumed.
+
+@<Save the context the handler displaces@>=
+$tmp = $rWW;
+[$pcb + PCB_SIG_SAVED_PC_OFF].o = $tmp;
+[$pcb + PCB_SIG_SAVED_XX_OFF].o = $rxx;
+$tmp = $rYY;
+$field = $pcb + PCB_SIG_SAVED_YY_OFF;
+[$field].o = $tmp;
+[$pcb + PCB_SIG_SAVED_ZZ_OFF].o = $zz;
+$tmp = $rBB;
+$field = $pcb + PCB_SIG_SAVED_BB_OFF;
+[$field].o = $tmp;
+[$pcb + PCB_SIG_SAVED_MASK_OFF].o = $mask;
+$field = $pcb + PCB_SIG_SAVED_RS_OFF;
+[$field].o = $base;
+[$pcb + PCB_SIG_PENDING_OFF].o = 0;
+
+@ The handler's frame is written above the window: the count of zero at
+|$base+8|, then the copy, whose last octa, the new packed word, is at |$top|.
+|UserSavedRs| then names the new frame, which the resume below unsaves.
+
+@<Build the handler's frame@>=
+goto Resume if $base is zero;
+$tmp = $base + 8;
+[$tmp].o = 0;
+$tmp = $base - $len;
+$tmp = $tmp + 8;
+$base = $base + 16;
+call MemCopyOctas($base, $tmp, $len);
+[&UserSavedRs].o = $top;
+
+@ The handler starts at its address through the dispatch encoding, with the
+signal's number in |$255|, which |RESUME| takes from |rBB|. For a wide
+context the reverse entry dance follows, with the handler's frame in place of
+the window. After its |UNSAVE| every general register but |$255| is the
+handler's, so the tail works through |$255| alone, as every wide resume does:
+it re-arms |rI| with |QUANTUM|, loads the mask, and resumes.
+
+@<Resume at the handler@>=
+Resume:
+$rWW = $handler;
+$tmp = RETURN_DISPATCH_XX;
+$rXX = $tmp;
+$rBB = $sig;
+[&SyscallReturnMask].o = $mask;
+$tmp = [&UserWideContextActive].o;
+goto HandlerTail if $tmp is zero;
+
+$255 = [&UserSavedRs].o;
+unsave $255;
+
+HandlerTail:
+$255 = QUANTUM;
+$rI = $255;
+$255 = &SyscallReturnMask;
+$255 = [$255].o;
+resume 1;
+
+@ |ProcessReturnFromSignal| serves |sigreturn| for process |$pid|. It puts
+back everything the delivery saved, so the process resumes exactly where the
+signal found it: in the middle of its computation after a timer interrupt,
+or with the interrupted call's result after a system call. It does not
+return. With no handler running there is nothing to put back, and it returns
+at once; the call then fails.
+
+@<Procedures@>=
+def ProcessReturnFromSignal($pid):
+  register $pcb, $val, $field;
+  @<Restore the context the handler displaced@>
+  @<Resume the interrupted context@>
+end
+
+@ The trap specials come back from the PCB, and the saved PC is cleared,
+which ends the handler's run, so that the next signal can be delivered. The
+mask goes to |SyscallReturnMask|, and the window's address to |UserSavedRs|,
+in place of the handler's window that the |sigreturn| trap saved there; the
+resume below finds both. A flat context has no window, and |UserSavedRs| is
+left alone.
+
+@<Restore the context the handler displaced@>=
+$pcb = call ProcessPcbAddr($pid);
+
+$val = [$pcb + PCB_SIG_SAVED_PC_OFF].o;
+goto NotInHandler if $val is zero;
+$rWW = $val;
+[$pcb + PCB_SIG_SAVED_PC_OFF].o = 0;
+$val = [$pcb + PCB_SIG_SAVED_XX_OFF].o;
+$rXX = $val;
+$field = $pcb + PCB_SIG_SAVED_YY_OFF;
+$val = [$field].o;
+$rYY = $val;
+$val = [$pcb + PCB_SIG_SAVED_ZZ_OFF].o;
+$rZZ = $val;
+$field = $pcb + PCB_SIG_SAVED_BB_OFF;
+$val = [$field].o;
+$rBB = $val;
+$val = [$pcb + PCB_SIG_SAVED_MASK_OFF].o;
+[&SyscallReturnMask].o = $val;
+$field = $pcb + PCB_SIG_SAVED_RS_OFF;
+$val = [$field].o;
+goto WindowKept if $val is zero;
+[&UserSavedRs].o = $val;
+WindowKept:
+
+@ A wide context is resumed through the reverse entry dance, from the window
+the signal interrupted; the handler's own frame is abandoned. The |UNSAVE|
+restores every general register below |$255|, with |rL|, |rO|, |rS|, |rJ|
+and |rA|, as the trap that delivered the signal found them, and |RESUME|
+restores |$255| from |rBB|. So the tail touches only |$255|. A flat context
+resumes with its registers as they stand.
+
+@<Resume the interrupted context@>=
+$val = [&UserWideContextActive].o;
+goto InterruptedTail if $val is zero;
+
+$255 = [&UserSavedRs].o;
+unsave $255;
+
+InterruptedTail:
+$255 = QUANTUM;
+$rI = $255;
+$255 = &SyscallReturnMask;
+$255 = [$255].o;
+resume 1;
+
+NotInHandler:
+return;
+
+@ Three register-stack regions lie in the kernel's data: the kernel's own,
+which runs from |KernelRStackBaseAddr| up to |ExecFrameAddr|; exec's register
+frame; and the frame a free PCB points at. Each begins with a {\it bootstrap
+frame\/}@^bootstrap frame@>, a frame laid out as |SAVE| writes one, so that
+the first |UNSAVE| has a register set to rebuild. A frame is addressed by its
+last octa, the packed word, which holds |rG| in its top byte and |rA| below
+it; |RS_BOOTSTRAP_PACKED| gives |rG| 253 and |rA| zero.
+
+The kernel's bootstrap frame is seventeen octas, |RS_BOOTSTRAP_FRAME_SIZE|
+bytes: a local count of zero, the three globals |$253| to |$255|, the twelve
+special registers |SAVE| stores, and the packed word. The rest of the
+kernel's region, four megabytes with the frame, is room for the active
+call chain of a trap; wide entry resets this region's stack to its root.
+Four megabytes is far more than a trap's calls need, but the simulator gives
+physical memory to a page only when it is first touched, so only the pages
+actually used cost memory.
+
+Exec's frame and the free PCB's frame have room for globals from |$32| up, the
+most a program can have: with the local count, the twelve specials and the
+packed word they make 1904 bytes, |RS_BOOTSTRAP_FRAME_SIZE_WIDE|. Exec writes
+the globals and the packed word of every program it loads into exec's frame
+({\it Staging a new image\/}). Each frame is padded out to 4096 bytes, half a
+page.
+
+@<Constants@>=
+const RS_BOOTSTRAP_FRAME_SIZE = 136;
+const RS_BOOTSTRAP_PACKED = #FD00000000000000;
+
+@<Kernel data@>=
+loc KernelRStackBaseAddr;
+octa KernelBootstrapLocalCount 0;
+octa KernelBootstrapG253 0;
+octa KernelBootstrapG254 0;
+octa KernelBootstrapG255 0;
+octa KernelBootstrapRB 0;
+octa KernelBootstrapRD 0;
+octa KernelBootstrapRE 0;
+octa KernelBootstrapRH 0;
+octa KernelBootstrapRJ 0;
+octa KernelBootstrapRM 0;
+octa KernelBootstrapRR 0;
+octa KernelBootstrapRP 0;
+octa KernelBootstrapRW 0;
+octa KernelBootstrapRX 0;
+octa KernelBootstrapRY 0;
+octa KernelBootstrapRZ 0;
+octa KernelBootstrapPacked RS_BOOTSTRAP_PACKED;
+
+@<Kernel data@>=
+reserve (ExecFrameAddr - KernelRStackBaseAddr - RS_BOOTSTRAP_FRAME_SIZE);
+
+loc ExecFrameAddr;
+octa ExecFrameLocalCount 0;
+octa ExecFrameGregs 0;
+reserve (NNIXMO01_MAX_GREGS - 1) * 8;
+octa ExecFrameRB 0;
+octa ExecFrameRD 0;
+octa ExecFrameRE 0;
+octa ExecFrameRH 0;
+octa ExecFrameRJ 0;
+octa ExecFrameRM 0;
+octa ExecFrameRR 0;
+octa ExecFrameRP 0;
+octa ExecFrameRW 0;
+octa ExecFrameRX 0;
+octa ExecFrameRY 0;
+octa ExecFrameRZ 0;
+octa ExecFramePacked RS_BOOTSTRAP_PACKED;
+reserve (FreePcbFrameAddr - ExecFrameAddr - RS_BOOTSTRAP_FRAME_SIZE_WIDE);
+
+loc FreePcbFrameAddr;
+octa FreePcbFrameLocalCount 0;
+octa FreePcbFrameGregs 0;
+reserve (NNIXMO01_MAX_GREGS - 1) * 8;
+octa FreePcbFrameRB 0;
+octa FreePcbFrameRD 0;
+octa FreePcbFrameRE 0;
+octa FreePcbFrameRH 0;
+octa FreePcbFrameRJ 0;
+octa FreePcbFrameRM 0;
+octa FreePcbFrameRR 0;
+octa FreePcbFrameRP 0;
+octa FreePcbFrameRW 0;
+octa FreePcbFrameRX 0;
+octa FreePcbFrameRY 0;
+octa FreePcbFrameRZ 0;
+octa FreePcbFramePacked RS_BOOTSTRAP_PACKED;
+reserve (FreePcbFrameAddr - ExecFrameAddr - RS_BOOTSTRAP_FRAME_SIZE_WIDE);
+
+@ The boot starts the first process with two calls, after exec has loaded its
+program. |ProcessSetUserEntry| records the entry point and the resume
+mask; the mask, |UserResumeMask|, is also the one every later system call
+returns with.
+
+|ProcessStartUser| then starts the program. Exec has written the program's
+globals into its register frame, but that frame lies in the kernel's data.
+Unsaved from there, the program's register stack would grow into kernel space,
+and the first |PUSHJ| that spilled registers would trap. So the procedure maps
+a register-stack page in user space and copies the frame into it. Then it
+exchanges the kernel's registers for the program's by unsaving from that
+page, and resumes at the entry point. It does not return.
+
+@<Procedures@>=
+def ProcessSetUserEntry($entryPc, $mask):
+  [&UserEntryPc].o = $entryPc;
+
+  [&UserResumeMask].o = $mask;
+  return;
+end
+
+@<Procedures@>=
+def ProcessStartUser():
+  register $src, $dst, $tmp;
+  @<Map and register the user register-stack page@>
+  @<Copy the bootstrap frame into it@>
+  @<Swap the kernel window for the user's@>
+  @<Stage the first trap exit and resume@>
+end
+
+@ The entry point and the mask wait in cells of their own until the start.
+
+@<Kernel data@>=
+loc UserEntryCellsAddr;
+octa UserEntryPc 0;
+octa UserResumeMask 0;
+
+@ |VmMapPage| maps the page at |USER_RS_VADDR| to the frame
+|FIRST_RS_PHYS| in the running process's page table, read-write without
+execute, since a register stack holds no code. From there a fork's
+|ProcessForkClonePtFrames| gives the child a private copy of the page, so that
+parent and child each spill into a register stack of their own. Exec keeps the
+mapping, since |ProcessReleaseUserImage| drops only segment~0, and |FrameFree|
+leaves |FIRST_RS_PHYS| alone, since it lies below the frame pool.
+
+The pages above, from |USER_RS_GROW_LO| to |USER_RS_GROW_HI|, are
+registered as zero-fill, so a chain of calls deep enough to spill past the
+first page has each new page backed by a zeroed frame on first touch
+(|VmZeroFillFault|). |VmZeroFillRegister| ignores a range it holds already.
+These calls come before the |UNSAVE|, while calls are still safe. The
+frame is then copied to |FirstRsKernelAddr|, the kernel's view of the same
+physical page.
+
+@<Map and register the user register-stack page@>=
+$tmp = call VmMapPage(USER_RS_VADDR, FIRST_RS_PHYS, PTE_PROT_RW_NOEXEC);
+
+$tmp = call VmZeroFillRegister(USER_RS_GROW_LO, USER_RS_GROW_HI);
+
+@<Copy the bootstrap frame into it@>=
+$src = ExecFrameAddr;
+$dst = FirstRsKernelAddr;
+call MemCopyOctas($dst, $src, RS_BOOTSTRAP_FRAME_SIZE_WIDE);
+
+@ The program is wide, so |UserWideContextActive| is set, and its window is
+unsaved from |UserStartRsVaddr|, the copied frame's user address. Its first
+trap will restore the kernel's stack root.
+
+@<Swap the kernel window for the user's@>=
+[&UserWideContextActive].o = 1;
+
+# Now wide-UNSAVE the user context.
+$253 = UserStartRsVaddr;
+unsave $253;
+
+@ After that |UNSAVE| the procedure's named locals are gone. Code that runs
+without a procedure's registers of its own, as this does and as the trap
+handlers do, works in three scratch registers with fixed names:
+
+@<Register aliases@>=
+register $state_addr = $2;
+register $trap_word = $3;
+register $trap_tmp = $4;
+
+@ The rest of the start goes through |$state_addr| and |$trap_word|, special
+registers and memory. The trap-exit slots are primed with the dispatch
+encoding and the user mask, so that they hold sound values before the
+program's first trap. Then |rWW| takes the entry point, |rXX| the
+dispatch encoding, |$255| the mask and |rI| a fresh quantum, and the program
+starts.
+
+@<Stage the first trap exit and resume@>=
+$state_addr = &SyscallReturnRxx;
+$trap_word = RETURN_DISPATCH_XX;
+[$state_addr].o = $trap_word;
+$state_addr = &UserResumeMask;
+$trap_word = [$state_addr].o;
+$state_addr = &SyscallReturnMask;
+[$state_addr].o = $trap_word;
+
+# Set rWW = entry PC and resume.
+$state_addr = &UserEntryPc;
+$trap_word = [$state_addr].o;
+$rWW = $trap_word;
+$trap_word = RETURN_DISPATCH_XX;
+$rXX = $trap_word;
+$state_addr = &UserResumeMask;
+$trap_word = [$state_addr].o;
+$255 = $trap_word;
+$trap_word = QUANTUM;
+$rI = $trap_word;
+resume 1;
+
+@* Parking and waking.
+
+A running process gives up the CPU in one of three ways. It yields, or the
+timer preempts it, and it stays ready. It blocks in a system
+call@^blocking@>, to wait for a deadline, for a child to end, for input to
+arrive, or for some other process to act. Or it is stopped by {\it job
+control\/}, which lets the user stop a program and continue it later. In each
+case it {\it parks\/}: its trap frame is saved in its PCB, its state is set,
+its register stack is kept for the resume, and the CPU goes to the next ready
+process. A {\it wake\/} makes a parked process ready again, setting it
+|PS_READY| and putting it on the run queue, and the next switch to it resumes
+it with the trap frame it parked with.
+
+How the register stack is kept follows from the wide and flat distinction,
+and every park obeys the same {\it park rule\/}@^park rule@>. A wide
+process's window was saved by this trap's entry dance, and its address is in
+|UserSavedRs|. The park copies that address to |PCB_USER_SAVED_RS_OFF| and
+saves nothing more: the switch will resume the process through its own
+window, and the kernel's frame for this trap is abandoned. A flat process has
+no window of its own. Its park makes a |save $253| and records |$253| in
+|PCB_SAVED_RS_OFF|, but the save does not execute: a flat context keeps the
+|rG| of 255 the machine starts with, so |$253| is a local register, and a
+|SAVE| that names a local is illegal and skipped. |$253| lies above |rL| and
+reads zero, so the PCB records no frame, and the switch resumes the process
+on the register stack as it stands. A park that forgot to choose between the
+two ways would go unnoticed until a wake unsaved whatever frame address the
+slot last held, and the kernel would die far from the cause. Every park in the
+kernel therefore ends in one procedure, |ProcessPark|, and the choice itself
+is made in one procedure, |ProcessKeepRs|, which the park and the fork share.
+
+@ A blocked process is |PS_BLOCKED|, and records what it waits for; a field
+that is zero means it is not waiting that way. A sleeper keeps its deadline as
+a tick count; it is woken once the count is reached, and the wake scan passes
+over every process whose field is zero. A process that waits for data,
+from the console, the input device or another process, records its {\it wait
+channel\/}@^wait channel@>: the address of the waiter slot of the object it
+waits on, a cell that counts the processes parked there. Any number of
+processes may wait on one channel, and a wake readies them all; each runs its
+call again, and those that still find nothing to do park again. A signal can
+also take one process off a channel, and the slot's count then drops by one
+(|ProcessInterruptWait|, below). Every park saves the trap frame first, and
+saving it clears the channel, so a process parked for any other reason never
+carries a stale one.
+
+@<Constants@>=
+const PS_BLOCKED = 3;   # waiting on sleep/wait/pipe/tty/futex
+const PCB_WAKE_TICK_OFF = 176;
+const PCB_WAIT_CHAN_OFF = 184;
+
+@ |ProcessSaveTrapFrame| copies the six trap specials, |rWW|, |rXX|, |rYY|,
+|rZZ|, |rBB| and |rJ|, into |$pid|'s PCB, where the resume of either kind
+finds them. Every park calls it, and so does a fork. It also clears the wait
+channel; a park on a channel sets it again afterwards.
+
+@<Procedures@>=
+def ProcessSaveTrapFrame($pid):
+  register $pcb, $val;
+  $pcb = call ProcessPcbAddr($pid);
+
+  $val = $rWW;
+  [$pcb + PCB_SAVED_WW_OFF].o = $val;
+  $val = $rXX;
+  [$pcb + PCB_SAVED_XX_OFF].o = $val;
+  $val = $rYY;
+  [$pcb + PCB_SAVED_YY_OFF].o = $val;
+  $val = $rZZ;
+  [$pcb + PCB_SAVED_ZZ_OFF].o = $val;
+  $val = $rBB;
+  [$pcb + PCB_SAVED_BB_OFF].o = $val;
+  $val = $rJ;
+  [$pcb + PCB_SAVED_J_OFF].o = $val;
+
+  [$pcb + PCB_WAIT_CHAN_OFF].o = 0;
+  return;
+end
+
+@ |ProcessKeepRs| keeps the register stack of the process whose PCB is at
+|$pcb| by the park rule. A wide process records the window address its entry
+dance saved, a flat one the zero that its skipped |save $253| leaves in
+|$253|. The |save| does not execute, so |$pcb| still holds the PCB after it.
+
+@<Procedures@>=
+def ProcessKeepRs($pcb):
+  register $tmp;
+  $tmp = [&UserWideContextActive].o;
+  goto Wide if $tmp is nonzero;
+  save $253;
+  [$pcb + PCB_SAVED_RS_OFF].o = $253;
+  return;
+  Wide:
+  $tmp = [&UserSavedRs].o;
+  [$pcb + PCB_USER_SAVED_RS_OFF].o = $tmp;
+  return;
+end
+
+@ |ProcessPark| parks the current process, whose trap frame its caller has
+saved and stamped, in the state |$nextState|: |PS_READY| for a process that
+stays ready, |PS_BLOCKED| for one about to wait, or |PS_STOPPED| for one that
+job control has stopped. A ready process goes back on the run queue, where
+the placement rule charges it for its run. A blocked or stopped one is not
+queued. Then |ProcessKeepRs| keeps the register stack, and the CPU goes to
+the next ready process. The procedure does not return.
+
+@<Procedures@>=
+def ProcessPark($nextState):
+  register $pid, $pcb, $tmp;
+  @<Record the new state, and queue the process if ready@>
+Keep:
+  call ProcessKeepRs($pcb);
+  call ProcessSwitchToNextReady();
+end
+
+@ @<Record the new state, and queue the process if ready@>=
+$pid = [&CurrentPid].o;
+$pcb = call ProcessPcbAddr($pid);
+[$pcb + PCB_STATE_OFF].o = $nextState;
+$tmp = $nextState cmp PS_READY;
+@<Smoke hook: count a parked process@>
+goto Keep if $tmp is nonzero;
+call ProcessRunQueueEnqueue($pid);
+
+@ |ProcessScheduleFromTrap| saves the current process's trap frame as the trap
+left it and parks the process in |$nextState|. The timer's preemption parks
+with it, and so does the console interrupt after a Ctrl-Z: the process
+resumes at the instruction the interrupt found it at.
+
+@<Procedures@>=
+def ProcessScheduleFromTrap($nextState):
+  register $pid;
+  $pid = [&CurrentPid].o;
+  call ProcessSaveTrapFrame($pid);
+  call ProcessPark($nextState);
+end
+
+@ A system call that parks its caller must say how the call returns when the
+caller runs again. |ProcessParkCaller| saves the trap frame, stamps the saved
+|rXX| with |SYSCALL_RETURN_XX|, so that the resume returns from the |TRAP|,
+and the saved |rBB| with |$answer|, the value the call will return, and parks
+the process in |$nextState|. A sleep, a yield and a futex wait return 0. A
+wait parks with 0 too, but the exit that wakes it writes the child's pid over
+that answer; a caller that stops itself with |kill| or |sigraise| returns 0
+when a |SIG_CONT| continues it.
+
+@<Procedures@>=
+def ProcessParkCaller($nextState, $answer):
+  register $pid, $pcb, $tmp;
+  $pid = [&CurrentPid].o;
+  call ProcessSaveTrapFrame($pid);
+  $pcb = call ProcessPcbAddr($pid);
+  $tmp = SYSCALL_RETURN_XX;
+  [$pcb + PCB_SAVED_XX_OFF].o = $tmp;
+  [$pcb + PCB_SAVED_BB_OFF].o = $answer;
+  call ProcessPark($nextState);
+end
+
+@ A wait whose result the waker can hand over is parked with the result's
+place ready in the saved frame: the wake stages the value in the saved
+|rBB|, and the resume puts it in the caller's |$255|, as for a futex wait
+or a |waitpid|. A read cannot end that way, because its byte belongs in the
+caller's buffer, and the waker runs in another process's address space. So a
+parked reader is armed to {\it run its call again\/}@^run again@>: the park
+clears the high half of the saved |rXX|, and with it the ropcode in its
+leading byte. Ropcode zero makes the resume execute the saved instruction,
+the |TRAP|, once more, so the woken process enters its read afresh and finds
+the byte by itself; the waker only makes it ready. A repaired page fault runs
+its access again in the same way. |RUN_AGAIN_XX_MASK| keeps the low half,
+the trapped instruction. The console and |/dev/input| reads, |poll|, a pipe
+read or write and |accept| park this way. A signal can end the wait before
+anything wakes it, and the call then answers |ERR_INTR|, the code for a wait
+a signal ended, instead of running again ({\it Signals\/}).
+
+|ProcessParkRunAgain| parks the current process armed to run its call again,
+on the wait channel |$chan|. A channel is the address of a cell that counts
+the processes parked on it; the park adds one, and the wake below empties it.
+
+@<Constants@>=
+const RUN_AGAIN_XX_MASK = #FFFFFFFF;
+const ERR_INTR = 29;        # a signal ended the wait
+
+@<Procedures@>=
+def ProcessParkRunAgain($chan):
+  register $pid, $pcb, $tmp, $mask;
+
+  $pid = [&CurrentPid].o;
+  call ProcessSaveTrapFrame($pid);
+  $pcb = call ProcessPcbAddr($pid);
+  $tmp = [$pcb + PCB_SAVED_XX_OFF].o;
+  $mask = RUN_AGAIN_XX_MASK;
+  $tmp = $tmp & $mask;
+  [$pcb + PCB_SAVED_XX_OFF].o = $tmp;
+  [$pcb + PCB_WAIT_CHAN_OFF].o = $chan;
+  $tmp = [$chan].o;
+  $tmp = $tmp + 1;
+  [$chan].o = $tmp;
+  call ProcessPark(PS_BLOCKED);
+end
+
+@ |ProcessWakePid| is the wake. It sets |$pid| to |PS_READY|, counts it, and
+puts it on the run queue, which places it by the placement rule. Every
+blocking wait in the kernel ends here, whether a parent waiting for a child,
+a reader or writer of a pipe, or a reader of the console, and so does a
+continued stop.
+
+@<Procedures@>=
+def ProcessWakePid($pid):
+  register $pcb;
+  $pcb = call ProcessPcbAddr($pid);
+  [$pcb + PCB_STATE_OFF].o = PS_READY;
+  @<Smoke hook: count a woken process@>
+
+  # a woken process (wait/pipe/tty-read) rejoins the run queue.
+  call ProcessRunQueueEnqueue($pid);
+  return;
+end
+
+@ |ProcessWakeChannel| wakes every process parked on the wait channel |$chan|
+and empties the channel's count, clearing each process's channel as it goes.
+The count says how many are parked, so the scan of the table stops as soon as
+it has found them all, and an empty channel costs a load.
+
+@<Procedures@>=
+def ProcessWakeChannel($chan):
+  register $count, $i, $pcb, $tmp;
+
+  $count = [$chan].o;
+  goto Done if $count is zero;
+  [$chan].o = 0;
+  $i = 0;
+  $pcb = PcbTableAddr;
+  Scan:
+  goto Done if $count is zero;
+  $tmp = $i cmp MAX_PROCS;
+  goto Done if $tmp is zero;
+  $tmp = [$pcb + PCB_WAIT_CHAN_OFF].o;
+  $tmp = $tmp cmp $chan;
+  goto Next if $tmp is nonzero;
+  $tmp = [$pcb + PCB_STATE_OFF].o;
+  $tmp = $tmp cmp PS_BLOCKED;
+  goto Next if $tmp is nonzero;
+  [$pcb + PCB_WAIT_CHAN_OFF].o = 0;
+  call ProcessWakePid($i);
+  $count = $count - 1;
+  Next:
+  $i = $i + 1;
+  $pcb = $pcb + PCB_SIZE;
+  goto Scan;
+  Done:
+  return;
+end
+
+@ |ProcessWakeSleepers| wakes every sleeper whose deadline has come. The timer
+tick finds them, but it may make no calls, so it only sets |SleeperWakeDue|,
+and the wake runs at the next place where calls are allowed: the tick's return
+to a wide process, the idle loop's switch, or the next switch. The scan ends
+when no sleeper is left.
+
+@<Procedures@>=
+def ProcessWakeSleepers():
+  register $pid, $pcb, $tick, $wake, $tmp;
+
+  [&SleeperWakeDue].o = 0;
+  $tick = [&TickCount].o;
+  $pid = 0;
+  $pcb = PcbTableAddr;
+  Loop:
+  $tmp = $pid cmp MAX_PROCS;
+  goto Done if $tmp is zero;
+  $wake = [$pcb + PCB_WAKE_TICK_OFF].o;
+  goto Next if $wake is zero;
+  $tmp = [$pcb + PCB_STATE_OFF].o;
+  $tmp = $tmp cmp PS_BLOCKED;
+  goto Next if $tmp is nonzero;
+  $tmp = $wake cmp $tick;
+  goto Next if $tmp is pos;
+  [$pcb + PCB_WAKE_TICK_OFF].o = 0;
+  $tmp = [&SleeperCount].o;
+  $tmp = $tmp - 1;
+  [&SleeperCount].o = $tmp;
+  call ProcessWakePid($pid);
+  $tmp = [&SleeperCount].o;
+  goto Done if $tmp is zero;
+  Next:
+  $pid = $pid + 1;
+  $pcb = $pcb + PCB_SIZE;
+  goto Loop;
+  Done:
+  return;
+end
+
+@ A signal can end a wait before its event comes ({\it Signals\/}).
+|ProcessInterruptWait| takes the |PS_BLOCKED| process |$pid| off whatever it
+waits on and makes it ready, armed to answer |ERR_INTR|. It leaves the wait
+so that every count stays exact. A process on a wait channel comes out of the
+count in the channel's slot, which the channel's next wake relies on to end
+its scan; a sleeper leaves |SleeperCount|; a futex waiter and a waiting parent
+clear the fields their wakers match, so that no later wake takes them for
+waiters still.
+
+Then the saved |rXX| becomes |INTR_RETURN_XX|, whatever the park had armed:
+the instruction |TRAP 1,0,SYS_INTR|, with ropcode zero. The resume executes
+it in place of the process's own call, and |SYS_INTR| answers |ERR_INTR|
+through the ordinary return of a system call, which is where a signal is
+delivered. So one arrangement serves both kinds of park, the calls armed to
+run again and those whose waker stages a result, and the handler runs before
+the process sees the answer.
+
+@<Procedures@>=
+def ProcessInterruptWait($pid):
+  register $pcb, $chan, $field, $tmp;
+
+  $pcb = call ProcessPcbAddr($pid);
+
+  $chan = [$pcb + PCB_WAIT_CHAN_OFF].o;
+  goto NoChannel if $chan is zero;
+  $tmp = [$chan].o;
+  $tmp = $tmp - 1;
+  [$chan].o = $tmp;
+  [$pcb + PCB_WAIT_CHAN_OFF].o = 0;
+  NoChannel:
+
+  $tmp = [$pcb + PCB_WAKE_TICK_OFF].o;
+  goto NoDeadline if $tmp is zero;
+  [$pcb + PCB_WAKE_TICK_OFF].o = 0;
+  $tmp = [&SleeperCount].o;
+  $tmp = $tmp - 1;
+  [&SleeperCount].o = $tmp;
+  NoDeadline:
+
+  $field = $pcb + PCB_FUTEX_PHYS_OFF;
+  [$field].o = 0;
+  [$pcb + PCB_WAITING_OFF].o = 0;
+  $field = $pcb + PCB_SIM_FGETS_COUNT_OFF;
+  [$field].o = 0;
+  $tmp = INTR_RETURN_XX;
+  [$pcb + PCB_SAVED_XX_OFF].o = $tmp;
+  call ProcessWakePid($pid);
+  return;
+end
+
+@ |ProcessFutexWake| wakes up to |$max| processes blocked on the futex at
+|$phys|, and answers how many it woke. It scans the table for |PS_BLOCKED|
+slots whose |PCB_FUTEX_PHYS_OFF| equals |$phys|, clears the address, and wakes
+each with |ProcessWakePid|. |MAX_PROCS| is small enough that a plain scan
+serves.
+
+@<Procedures@>=
+def ProcessFutexWake($phys, $max) -> $woken:
+  register $i, $pcb, $tmp, $state, $waitPhys, $field;
+  $woken = 0;
+  goto Done if $max is nonpos;
+
+  $i = 0;
+  $pcb = PcbTableAddr;
+  Scan:
+  $tmp = $woken cmp $max;
+  goto Done if $tmp is nonneg;
+  $tmp = $i cmp MAX_PROCS;
+  goto Done if $tmp is nonneg;
+
+  $field = $pcb + PCB_FUTEX_PHYS_OFF;
+  $waitPhys = [$field].o;
+  $tmp = $waitPhys cmp $phys;
+  goto Next if $tmp is nonzero;
+  $state = [$pcb + PCB_STATE_OFF].o;
+  $tmp = $state cmp PS_BLOCKED;
+  goto Next if $tmp is nonzero;
+
+  [$field].o = 0;
+
+  call ProcessWakePid($i);
+  $woken = $woken + 1;
+
+  Next:
+  $i = $i + 1;
+  $pcb = $pcb + PCB_SIZE;
+  goto Scan;
+  Done:
+  return $woken;
+end
+
+@ A process waiting on a futex records the physical address its futex word
+resolved to, and zero means it is not waiting on one. A wake looks for a
+matching physical address, not a pid, because a futex is the shared word
+itself, which each waiter may reach through a different virtual address.
+
+@<Constants@>=
+const PCB_FUTEX_PHYS_OFF = 264;
+
+@ Job control stops and continues processes by setting their state directly,
+not through the pending-signal fields, for the reason {\it Signals\/} gives.
+These are the kernel's side of |SIG_TSTP| and |SIG_CONT|. |ProcessStopPid|
+and |ProcessContinuePid| act on one process, and |ProcessStopGroup| and
+|ProcessContinueGroup| apply them to each member of a process group.
+
+A stop turns a |PS_READY| or |PS_RUNNING| process into |PS_STOPPED|. A
+stopped process that was ready may still sit on the run queue, and the pop
+passes over it as a stale orphan. A |PS_BLOCKED| process is left alone,
+since one state field cannot say both blocked and stopped without losing what
+it waits for; so a sleeper in a stopped group still wakes ready when its
+deadline comes. Job control needs no more, for the shell stops a foreground
+job that is computing, and such a job is ready or running.
+
+A stop changes only the state. If it stops the running process, its caller
+must switch away rather than resume it: the console interrupt after a Ctrl-Z
+through |ProcessScheduleFromTrap(PS_STOPPED)|, and |kill| and |sigraise|,
+when they stop their own caller, through |ProcessParkCaller(PS_STOPPED, 0)|.
+
+@<Constants@>=
+const PS_STOPPED = 5;   # job-control stopped (SIG_TSTP), resumable by SIG_CONT
+
+@ A |waitpid| with |WUNTRACED| answers a child's pid both for an exit and for
+a stop, and the waiter's |PCB_WAIT_STOPPED_OFF| says which. |wait| and
+|waitpid| clear it on entry, and a stop that wakes a waiting parent sets it; a
+program reads it with a system call of its own, |waitstopped|. It is a field
+of each process, not one cell for the kernel, because the answer is read by a
+second call: between the two the waiter can be preempted, and another
+process's wait would otherwise overwrite it.
+
+|ProcessCheckWuntracedWake| is the stop's counterpart to the wake an exit
+gives a waiting parent. |ProcessStopPid| calls it for each process it has
+just made |PS_STOPPED|. If the process's parent waits with the |WUNTRACED|
+bit set, for this child or for any, the parent's wait is ended: its return is
+staged as |SYSCALL_RETURN_XX| with the stopped child's pid, its wait field is
+cleared, its |PCB_WAIT_STOPPED_OFF| is set, and the parent is woken. The
+child is not reaped, as an exited one would be: it is alive, and |fg| or |bg|
+will continue it.
+
+@<Procedures@>=
+def ProcessCheckWuntracedWake($pid):
+  register $parent, $pcb, $ppcb, $waiting, $target, $field, $tmp;
+
+  $pcb = call ProcessPcbAddr($pid);
+  $parent = [$pcb + PCB_PARENT_OFF].o;
+
+  goto Done if $parent is neg;
+  $tmp = $parent cmp MAX_PROCS;
+  goto Done if $tmp is nonneg;
+
+  $ppcb = call ProcessPcbAddr($parent);
+  $waiting = [$ppcb + PCB_WAITING_OFF].o;
+  $tmp = $waiting & PCB_WAITING_WUNTRACED_BIT;
+  goto Done if $tmp is zero;
+
+  $target = [$ppcb + PCB_WAIT_TARGET_OFF].o;
+  $tmp = $target cmp PCB_WAIT_ANY;
+  goto Match if $tmp is zero;
+  $tmp = $target cmp $pid;
+  goto Done if $tmp is nonzero;
+
+  Match:
+  [$ppcb + PCB_SAVED_BB_OFF].o = $pid;
+  [$ppcb + PCB_SAVED_XX_OFF].o = SYSCALL_RETURN_XX;
+  [$ppcb + PCB_WAITING_OFF].o = 0;
+
+  $field = $ppcb + PCB_WAIT_STOPPED_OFF;
+  [$field].o = 1;
+
+  call ProcessWakePid($parent);
+
+  Done:
+  return;
+end
+
+@ |ProcessStopPid| stops |$pid| if it is ready or running, and reports it to
+a waiting parent. |ProcessContinuePid| wakes |$pid| if it is stopped, with
+|ProcessWakePid|, as a blocked reader is woken when its byte arrives; the
+process resumes with the trap frame it had when it stopped. A |kill| of
+|SIG_TSTP| or |SIG_CONT| aimed at one pid calls them directly, where matching
+by group would catch its siblings too.
+
+@<Procedures@>=
+def ProcessStopPid($pid):
+  register $pcb, $state, $tmp;
+
+  $pcb = call ProcessPcbAddr($pid);
+  $state = [$pcb + PCB_STATE_OFF].o;
+  $tmp = $state cmp PS_READY;
+  goto Match if $tmp is zero;
+  $tmp = $state cmp PS_RUNNING;
+  goto Done if $tmp is nonzero;
+
+  Match:
+  $state = PS_STOPPED;
+  [$pcb + PCB_STATE_OFF].o = $state;
+  call ProcessCheckWuntracedWake($pid);
+
+  Done:
+  return;
+end
+
+def ProcessContinuePid($pid):
+  register $pcb, $state, $tmp;
+
+  $pcb = call ProcessPcbAddr($pid);
+  $state = [$pcb + PCB_STATE_OFF].o;
+  $tmp = $state cmp PS_STOPPED;
+  goto Done if $tmp is nonzero;
+  call ProcessWakePid($pid);
+
+  Done:
+  return;
+end
+
+@ |ProcessStopGroup| and |ProcessContinueGroup| scan the table and apply the
+per-pid form to every process of group |$pgid|. A free slot may keep the group
+of its last tenant, but neither form acts on a free process.
+
+@<Procedures@>=
+def ProcessStopGroup($pgid):
+  register $pid, $pcb, $tmp;
+  $pid = 0;
+  $pcb = PcbTableAddr;
+  Loop:
+  $tmp = $pid cmp MAX_PROCS;
+  goto Done if $tmp is zero;
+  $tmp = [$pcb + PCB_PGID_OFF].o;
+  $tmp = $tmp cmp $pgid;
+  goto Next if $tmp is nonzero;
+  call ProcessStopPid($pid);
+  Next:
+  $pid = $pid + 1;
+  $pcb = $pcb + PCB_SIZE;
+  goto Loop;
+  Done:
+  return;
+end
+
+def ProcessContinueGroup($pgid):
+  register $pid, $pcb, $tmp;
+  $pid = 0;
+  $pcb = PcbTableAddr;
+  Loop:
+  $tmp = $pid cmp MAX_PROCS;
+  goto Done if $tmp is zero;
+  $tmp = [$pcb + PCB_PGID_OFF].o;
+  $tmp = $tmp cmp $pgid;
+  goto Next if $tmp is nonzero;
+  call ProcessContinuePid($pid);
+  Next:
+  $pid = $pid + 1;
+  $pcb = $pcb + PCB_SIZE;
+  goto Loop;
+  Done:
+  return;
+end
+
+@<Scheduler self-test entries@>
+
+@* Fork.
+
+|fork|@^fork@> makes a new process, the {\it child\/}, as a copy of its
+caller, the {\it parent\/}. The child runs the same program from the same
+point, with the same registers and a copy of the same memory, and the one
+difference either can see is what |fork| returns: the child's pid in the
+parent, 0 in the child.
+
+|ProcessFork| is the kernel's side of the call. The slot may have held a
+process before, so by the reused-slot rule every field the child depends on is
+written, copied from the parent or set; none is trusted to be zero. On success
+|ProcessFork| does not return, since the switch at its end resumes whichever
+process the scheduler picks. It returns only on failure, when there is no
+current process, no free slot, or too few frames to copy the page table, and
+the system call then fails with |ERR_AGAIN| ({\it System calls: processes\/}).
+
+@<Procedures@>=
+def ProcessFork():
+  register $parent, $parentPcb, $child, $childPcb;
+  register $state, $tmp, $word, $off, $end, $field, $idxField, $err;
+  register $scanIdx, $scanPcb;
+  @<Claim a free slot for the child@>
+  @<Give the child the parent's trap frame and each side its return value@>
+  @<Copy the inherited fields and clear the rest@>
+  @<Copy the unveil table and the descriptors@>
+  @<Clone the address space copy-on-write@>
+  @<Record where each side's registers resume, then queue both and switch@>
+end
+
+@ |ERR_AGAIN| says the call may work if it is tried again, here once another
+process has exited and given back its slot or its frames. A non-blocking
+call that would have to wait answers it too.
+
+@<Constants@>=
+const ERR_AGAIN = 13;       # it would block, or may work if tried again
+
+@ The parent is |CurrentPid|; with none, the fork fails. The parent's trap
+frame is saved first, so that the copy below takes the registers of this very
+call. Then the table is scanned from pid 0 for a |PS_FREE| slot, and a full
+table fails the fork.
+
+@<Claim a free slot for the child@>=
+$parent = [&CurrentPid].o;
+goto Fail if $parent is neg;
+
+call ProcessSaveTrapFrame($parent);
+
+$parentPcb = call ProcessPcbAddr($parent);
+
+$scanIdx = 0;
+$scanPcb = PcbTableAddr;
+
+ScanLoop:
+$tmp = $scanIdx cmp MAX_PROCS;
+goto Fail if $tmp is zero;
+
+$tmp = $scanIdx cmp $parent;
+goto ScanAdvance if $tmp is zero;
+
+$state = [$scanPcb + PCB_STATE_OFF].o;
+$tmp = $state cmp PS_FREE;
+goto SlotFound if $tmp is zero;
+
+ScanAdvance:
+$scanIdx = $scanIdx + 1;
+$scanPcb = $scanPcb + PCB_SIZE;
+goto ScanLoop;
+
+SlotFound:
+$child = $scanIdx;
+$childPcb = $scanPcb;
+
+@<Smoke hook: record the child's pid@>
+
+@ The child gets the parent's saved trap frame: the resume mask and the six
+trap specials, which lie one after another from |PCB_RESUME_MASK_OFF| up to
+|PCB_SIG_PENDING_OFF|, so one loop copies them. Then each side's return is
+staged, |SYSCALL_RETURN_XX| with the child's pid for the parent and with 0
+for the child. The child's parent link names the parent, for |wait|.
+
+@<Give the child the parent's trap frame and each side its return value@>=
+$off = PCB_RESUME_MASK_OFF;
+CopyFrameLoop:
+$word = [$parentPcb + $off].o;
+[$childPcb + $off].o = $word;
+$off = $off + 8;
+$tmp = $off cmp PCB_SIG_PENDING_OFF;
+goto CopyFrameLoop if $tmp is neg;
+
+# Parent gets child PID delivered as fork() return.
+$word = SYSCALL_RETURN_XX;
+[$parentPcb + PCB_SAVED_XX_OFF].o = $word;
+[$parentPcb + PCB_SAVED_BB_OFF].o = $child;
+@<Smoke hook: record the parent's fork result@>
+
+# Child sees fork() == 0.
+[$childPcb + PCB_SAVED_XX_OFF].o = $word;
+$word = 0;
+[$childPcb + PCB_SAVED_BB_OFF].o = $word;
+@<Smoke hook: record the child's fork result@>
+
+[$childPcb + PCB_PARENT_OFF].o = $parent;
+
+@ Most of what the child inherits is a field of the PCB copied as it stands,
+and most of what it does not is a field set to zero, so the fork works from
+two lists of PCB offsets. |ForkCopiedFields| lists the fields copied. The
+child starts in its parent's working directory, with its parent's heap break,
+|mmap| cursor and BSS range. The address space it receives below holds the
+parent's heap, |mmap| regions and touched BSS pages at the same addresses, so
+each of these values describes the child's memory as truly as the parent's; a
+fresh |mmap| cursor, for one, would hand the child's next |mmap| an address
+already in use. The child has its parent's uid and gid, and so its
+privilege. It has its parent's weight and nice level too, for niceness is
+inherited across a fork, as in POSIX. The child of a pledged parent is as
+restricted as its parent, so the pledge mask is copied. The child joins its
+parent's process group and session, which |setpgid| or |setsid| can change
+later.
+
+@<Kernel data@>=
+loc ForkFieldListsAddr;
+octa ForkCopiedFields PCB_CWD_INUM_OFF, PCB_BRK_OFF, PCB_MMAP_NEXT_OFF,
+     PCB_BSS_LO_OFF, PCB_BSS_HI_OFF, PCB_UID_OFF, PCB_GID_OFF,
+     PCB_SCHED_WEIGHT_OFF, PCB_NICE_OFF, PCB_PLEDGE_MASK_OFF,
+     PCB_PGID_OFF, PCB_SID_OFF;
+
+@ |ForkClearedFields| lists the fields set to zero, each of which a former
+owner of the slot may have left behind. The child waits for nothing, and has
+neither the answer of a last wait nor the count of a line the simulator's
+|Fgets| had half read. Its virtual time is not inherited: the vruntime and
+vdeadline start at zero, and the enqueue at the end clamps them up to the
+queue's mark, as for any process that becomes ready. It starts with no signal
+state: nothing pending, no handler, no handler running, no signal blocked and
+no alarm armed, for a stale alarm tick would fire a signal at a child that
+never set one. Its exit status is zero.
+
+@<Kernel data@>=
+octa ForkClearedFields PCB_WAITING_OFF, PCB_WAIT_STOPPED_OFF,
+     PCB_SIM_FGETS_COUNT_OFF, PCB_SCHED_VRUNTIME_OFF, PCB_SCHED_VDEADLINE_OFF,
+     PCB_SIG_PENDING_OFF, PCB_SIG_HANDLER_OFF, PCB_SIG_SAVED_PC_OFF,
+     PCB_SIG_SAVED_XX_OFF, PCB_SIG_SAVED_ZZ_OFF, PCB_SIG_SAVED_MASK_OFF,
+     PCB_SIG_BLOCKED_MASK_OFF, PCB_ALARM_TICK_OFF, PCB_EXIT_STATUS_OFF;
+
+@ One loop walks each list. The heap index is in neither: it is set to
+|PCB_RQ_NOT_QUEUED|, since an index left by the slot's last tenant would read
+as membership of the heap.
+
+@<Copy the inherited fields and clear the rest@>=
+$off = &ForkCopiedFields;
+$end = $off + len ForkCopiedFields;
+CopyFieldLoop:
+$field = [$off].o;
+$word = [$parentPcb + $field].o;
+[$childPcb + $field].o = $word;
+$off = $off + 8;
+$tmp = $off cmp $end;
+goto CopyFieldLoop if $tmp is neg;
+
+$off = &ForkClearedFields;
+$end = $off + len ForkClearedFields;
+$word = 0;
+ClearFieldLoop:
+$field = [$off].o;
+[$childPcb + $field].o = $word;
+$off = $off + 8;
+$tmp = $off cmp $end;
+goto ClearFieldLoop if $tmp is neg;
+
+$idxField = $childPcb + PCB_SCHED_HEAP_IDX_OFF;
+[$idxField].o = PCB_RQ_NOT_QUEUED;
+
+@ Two more things a child inherits live in pools of their own beside the
+PCBs: the {\it unveil\/} table, which lists the parts of the file tree a
+process may still see, and the descriptors, the process's numbered handles on
+open files. |FsCloneUnveilTable| ({\it Unveil\/}) gives the child a copy of
+its parent's unveil table, and |FsCloneFdTable| ({\it Open files\/}) a copy
+of its parent's descriptors, each sharing its open file, pipe end or socket
+with the parent's.
+
+@<Copy the unveil table and the descriptors@>=
+call FsCloneUnveilTable($child, $parent);
+call FsCloneFdTable($child, $parent);
+
+@ |ProcessForkClonePtFrames|, from {\it Copy-on-write\/}, builds the child's
+page table from the parent's. The child gets page-table entries of its own,
+but the parent's ordinary pages are shared copy-on-write: both
+sides read the same frame until one of them writes,
+and the write fault then gives the writer a private copy. Shared mappings
+stay shared, and the register-stack pages are copied at once, since they are
+written at every call.
+
+A clone that runs out of frames undoes its own work. What the fork has
+already written into the slot is plain data, which the next fork into it
+overwrites, and the slot is still |PS_FREE|. The descriptor copy is the
+exception: it added a reference to every open file, pipe end and socket
+the parent holds, and a pipe whose writer count never fell back would deny
+its reader end of file for ever. So a failed clone goes to |FailFds|, which
+drops those references with |ProcessReleaseFds|, the sweep an exit makes,
+before the common failure return.
+
+@<Clone the address space copy-on-write@>=
+$err = call ProcessForkClonePtFrames($parent, $child);
+goto FailFds if $err is neg;
+
+@ Parent and child both resume as parked processes, so |ProcessKeepRs| keeps
+each side's register stack by the park rule, the child's first. For a wide
+parent the window address this trap's entry dance left in |UserSavedRs| goes
+into both PCBs, for the child's copy of the register-stack page holds the same
+frame at the same address. For a flat parent both PCBs record no frame. The
+child's |PCB_USER_SAVED_RS_OFF| is cleared first, because the slot may last
+have held a wide process, and the switch would otherwise resume a flat child
+through that tenant's window.
+
+Both processes are then made |PS_READY|, counted, and queued, parent first,
+and |CurrentPid| is set to $-1$: neither is running now, and the parent's
+enqueue has charged it already. The child's deadline is never earlier than
+its parent's. The parent's charge raises the queue's mark to at least its own
+vruntime, and the child is clamped up to the mark. Still, which of the two
+runs first is the heap's choice, and a program may not count on it. The
+switch to the next ready process ends the fork.
+
+@<Record where each side's registers resume, then queue both and switch@>=
+[$childPcb + PCB_USER_SAVED_RS_OFF].o = 0;
+call ProcessKeepRs($childPcb);
+call ProcessKeepRs($parentPcb);
+
+# Mark both processes ready and hand off to the scheduler.
+[$parentPcb + PCB_STATE_OFF].o = PS_READY;
+[$childPcb + PCB_STATE_OFF].o = PS_READY;
+@<Smoke hook: count a ready process@>
+@<Smoke hook: count a ready process@>
+
+call ProcessRunQueueEnqueue($parent);
+call ProcessRunQueueEnqueue($child);
+
+[&CurrentPid].o = #FFFFFFFFFFFFFFFF;
+
+call ProcessSwitchToNextReady();
+goto KernelHaltLoop;
+
+FailFds:
+call ProcessReleaseFds($child);
+Fail:
+@<Smoke hook: record a failed fork@>
+return;

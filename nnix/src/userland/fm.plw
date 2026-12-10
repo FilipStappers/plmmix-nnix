@@ -1,0 +1,276 @@
+@* fm: a full-screen file manager.
+
+|fm| lists the entries of the root directory, one to a row, and marks one of
+them with a bar in inverse video. The up and down arrow keys move the bar.
+Enter shows the marked file 512 bytes at a time: any key shows the next
+piece, and |q| goes back to the list before the end. |q| at the list, or the
+end of the input, leaves |fm| through |CursFini|. It does not enter
+subdirectories.
+
+The entries are read once, at the start, into a table of |FM_MAX_ENTRIES|.
+A name keeps its first |FM_NAME_CAP| bytes and its whole length. A longer
+name is shown cut short, and it cannot be viewed: its first bytes do not name
+the file, and a path built from them might open another file that is called
+exactly that. Moving the bar redraws only the row it leaves and the row it
+enters; the whole list is drawn, as one frame, at the start and after a file
+has been shown.
+
+@<Program@>=
+@<Declare fm constants@>
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-bytes.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-dir.plw";
+include "curses.plw";
+data $DataBase:
+  @<Reserve fm static data@>
+end
+@<Define fm procedures@>
+
+@ An entry of the directory arrives in |FmDirEnt|, |DIR_ENT_SIZE| bytes, as
+|ReadDirFd| writes it. The names take 20 slots of 64 bytes.
+
+@<Declare fm constants@>=
+const SYS_HALT = 0;
+const FM_MAX_ENTRIES     = 20;
+const FM_NAME_CAP        = 64;
+
+@<Reserve fm static data@>=
+byte FmRootPath "/", 0;
+greg $FmDirEnt[DIR_ENT_SIZE];
+greg $FmLens[FM_MAX_ENTRIES * 8];
+reserve FmNames FM_MAX_ENTRIES * FM_NAME_CAP;
+octa FmCount 0;
+
+@ |FmLoadEntries| opens |/|, reads up to |FM_MAX_ENTRIES| names into |FmNames|
+and their lengths into |FmLens|, closes the directory, and records the count
+in |FmCount|. A slot takes at most |FM_NAME_CAP| bytes of a name, but the scan
+runs on to the terminating 0, so that |FmLens| holds the whole length.
+
+@<Define fm procedures@>=
+def FmLoadEntries():
+  register $fd, $inum, $i, $tmp, $src, $dst, $j, $byte, $dstBase;
+
+  $fd = call StdlibFile_OpenPath(&FmRootPath, len FmRootPath, OPEN_R);
+  goto Done if $fd is neg;
+
+  $i = 0;
+  Loop:
+  $tmp = $i cmp FM_MAX_ENTRIES;
+  goto Close if $tmp is nonneg;
+  $inum = call StdlibDir_ReadDirFd($fd, $FmDirEnt);
+  goto Close if $inum is nonpos;
+
+  $src = $FmDirEnt + DIR_ENT_NAME_OFF;
+  $dstBase = $i * FM_NAME_CAP;
+  $tmp = &FmNames;
+  $dstBase = $dstBase + $tmp;
+  $j = 0;
+  NameLoop:
+  $dst = $src + $j;
+  $byte = [$dst].bu;
+  goto NameDone if $byte is zero;
+  $tmp = $j cmp FM_NAME_CAP;
+  goto NameFull if $tmp is nonneg;
+  $dst = $dstBase + $j;
+  [$dst].bu = $byte;
+  NameFull:
+  $j = $j + 1;
+  goto NameLoop;
+  NameDone:
+  $tmp = $i * 8;
+  [$FmLens + $tmp].o = $j;
+
+  $i = $i + 1;
+  goto Loop;
+
+  Close:
+  call StdlibFile_Close($fd);
+  [&FmCount].o = $i;
+
+  Done:
+  return;
+end
+
+@ |FmDraw| clears the screen and lists the entries, one to a row, with entry
+|$sel| in inverse video.
+
+@<Define fm procedures@>=
+def FmDraw($sel):
+  register $count, $i, $tmp, $inv;
+
+  call CursClear();
+  $count = [&FmCount].o;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $count;
+  goto Done if $tmp is nonneg;
+
+  $tmp = $i cmp $sel;
+  $inv = 0;
+  $inv = 1 if $tmp is zero;
+  call FmDrawRow($i, $inv);
+
+  $i = $i + 1;
+  goto Loop;
+  Done:
+  return;
+end
+
+@ |FmEntry| answers where the name of entry |$idx| is kept and its whole
+length.
+
+@<Define fm procedures@>=
+def FmEntry($idx) -> $name, $len:
+  register $tmp;
+  $name = $idx * FM_NAME_CAP;
+  $tmp = &FmNames;
+  $name = $name + $tmp;
+  $tmp = $idx * 8;
+  $len = [$FmLens + $tmp].o;
+  return $name, $len;
+end
+
+@ |FmDrawRow| overwrites an entry at its existing position and restores the
+terminal's normal rendition before returning from an inverse draw.
+
+@<Define fm procedures@>=
+def FmDrawRow($row, $inv):
+  register $tmp, $nameAddr, $len;
+
+  call CursMoveTo($row, 0);
+  call CursSetInverse(1) if $inv is nonzero;
+
+  $nameAddr, $len = call FmEntry($row);
+  $tmp = $len cmp FM_NAME_CAP;
+  goto ShortName if $tmp is nonpos;
+  $len = FM_NAME_CAP;
+  ShortName:
+  call CursPutStr($nameAddr, $len);
+
+  call CursSetInverse(0) if $inv is nonzero;
+  return;
+end
+
+@ |FmView| puts |/| before the name, opens the file, and shows it
+|FM_VIEW_BUF_LEN| bytes at a time. Any key shows the next piece, |q| or the
+end of the input returns early, and the end of the file returns. A name too
+long to have been kept, or an open that fails, returns at once and shows
+nothing.
+
+@<Define fm procedures@>=
+def FmView($idx):
+  register $nameAddr, $len, $tmp, $fd, $count, $key;
+
+  $nameAddr, $len = call FmEntry($idx);
+  $tmp = $len cmp FM_NAME_CAP;
+  goto Done if $tmp is pos;
+
+  $tmp = FM_CHAR_SLASH;
+  [&FmPathBuf].bu = $tmp;
+  $tmp = &FmPathBuf;
+  $tmp = $tmp + 1;
+  call StdlibBytes_Copy($tmp, $nameAddr, $len);
+  $len = $len + 1;
+
+  $fd = call StdlibFile_OpenPath(&FmPathBuf, $len, OPEN_R);
+  goto Done if $fd is neg;
+
+  PageLoop:
+  $count = call StdlibFile_Read($fd, &FmViewBuf, FM_VIEW_BUF_LEN);
+  goto Close if $count is nonpos;
+
+  call CursClear();
+  call CursMoveTo(0, 0);
+  call CursPutStr(&FmViewBuf, $count);
+  $key = call CursGetKey();
+  $tmp = $key cmp FM_KEY_Q;
+  goto Close if $tmp is zero;
+  $tmp = $key cmp KEY_EOF;
+  goto Close if $tmp is zero;
+  goto PageLoop;
+
+  Close:
+  call StdlibFile_Close($fd);
+  Done:
+  return;
+end
+
+@ @<Declare fm constants@>=
+const FM_VIEW_BUF_LEN    = 512;
+const FM_KEY_Q     = #71;
+const FM_CHAR_SLASH = #2F;
+
+@ The path to view is a slash and one of the names.
+
+@<Reserve fm static data@>=
+reserve FmPathBuf FM_NAME_CAP + 1;
+reserve FmViewBuf FM_VIEW_BUF_LEN;
+
+@ |ProgramMain| enters full-screen mode, loads the list, and then acts on one
+key at a time. The bar stops at the first and the last entry.
+
+@<Define fm procedures@>=
+def ProgramMain():
+  register $sel, $count, $tmp, $key, $step;
+
+  call CursBeginFrame();
+  call CursInit();
+  call FmLoadEntries();
+  $sel = 0;
+  call FmDraw($sel);
+  call CursEndFrame();
+
+  Loop:
+  $key = call CursGetKey();
+
+  $tmp = $key cmp FM_KEY_Q;
+  goto Quit if $tmp is zero;
+  $tmp = $key cmp KEY_EOF;
+  goto Quit if $tmp is zero;
+
+  $tmp = $key cmp KEY_DOWN;
+  goto Down if $tmp is zero;
+  $tmp = $key cmp KEY_UP;
+  goto Up if $tmp is zero;
+  $tmp = $key cmp FM_KEY_ENTER;
+  goto Enter if $tmp is zero;
+  goto Loop;
+
+  Down:
+  $count = [&FmCount].o;
+  $count = $count - 1;
+  $tmp = $sel cmp $count;
+  goto Loop if $tmp is nonneg;
+  $step = 1;
+  goto Move;
+
+  Up:
+  goto Loop if $sel is nonpos;
+  $step = -1;
+
+  Move:
+  call FmDrawRow($sel, 0);
+  $sel = $sel + $step;
+  call FmDrawRow($sel, 1);
+  goto Loop;
+
+  Enter:
+  call FmView($sel);
+  call CursBeginFrame();
+  call FmDraw($sel);
+  call CursEndFrame();
+  goto Loop;
+
+  Quit:
+  call CursFini();
+  call StdlibCore_Exit(0);
+  return;
+end
+
+@ @<Declare fm constants@>=
+const FM_KEY_ENTER = #0A;

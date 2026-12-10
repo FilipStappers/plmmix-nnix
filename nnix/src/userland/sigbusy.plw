@@ -1,0 +1,77 @@
+@* sigbusy — a handler reaches a process that never calls the kernel.
+
+The |signal-busy-loop| smoke's program. It installs a handler, arms an alarm
+for two ticks, and spins on a word in memory that only the handler sets,
+making no system call while it spins. The alarm's signal is delivered on the
+return from a timer interrupt, between two of the loop's instructions; the
+handler sets the word and the loop ends. A signal delivered only at a system
+call's return would leave the loop spinning, and the smoke would run out of
+cycles. The program then checks that the handler ran exactly once and prints
+a line saying so.
+
+@<Program@>=
+@<Declare sigbusy constants@>
+data $DataBase:
+  @<Reserve sigbusy static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, BB_SIM_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-proc.plw";
+@<Define sigbusy procedures@>
+
+@ @<Declare sigbusy constants@>=
+const BB_SIM_HALT  = 0;
+const SYS_ALARM    = 53;
+const BB_TICKS     = 2;
+
+@<Reserve sigbusy static data@>=
+octa BbHandled 0;
+byte BbOk "busy ok", 10, 0;
+byte BbBad "busy ?", 10, 0;
+
+@ The handler counts its runs and resumes the program.
+
+@<Define sigbusy procedures@>=
+def BbHandler():
+  register $tmp;
+  $tmp = [&BbHandled].o;
+  $tmp = $tmp + 1;
+  [&BbHandled].o = $tmp;
+  call StdlibProc_SigReturn();
+  return;
+end
+
+@ The alarm is a trap, and a trap is made from a procedure of its own.
+
+@<Define sigbusy procedures@>=
+def BbAlarm($ticks) -> $left:
+  $left = syscall SYS_ALARM($ticks);
+  return $left;
+end
+
+@ @<Define sigbusy procedures@>=
+def ProgramMain():
+  register $tmp, $spins;
+
+  $tmp = call StdlibProc_Signal(&BbHandler);
+  $tmp = call BbAlarm(BB_TICKS);
+  $spins = 0;
+  Spin:
+  $spins = $spins + 1;
+  $tmp = [&BbHandled].o;
+  goto Spin if $tmp is zero;
+
+  $tmp = $tmp cmp 1;
+  goto Bad if $tmp is nonzero;
+  call StdlibCore_Puts(&BbOk, len BbOk);
+  call StdlibCore_Exit(0);
+  return;
+
+  Bad:
+  call StdlibCore_Puts(&BbBad, len BbBad);
+  call StdlibCore_Exit(1);
+  return;
+end

@@ -1,0 +1,33 @@
+@* about: print one fixed line.
+
+|about| prints the line |nnix builtin| and exits with status~0, or status~1
+if output fails. It needs only
+the two calls of the core library, |Puts| and |Exit|.
+
+@<Program@>=
+@<Declare about constants@>
+data $DataBase:
+  @<Reserve about static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+@<Define about procedures@>
+
+@<Declare about constants@>=
+const SYS_HALT       = 0;
+const ABOUT_RC_OK    = 0;
+
+@<Reserve about static data@>=
+byte AboutText "nnix builtin\n", 0;
+
+@<Define about procedures@>=
+def ProgramMain():
+  register $result;
+  $result = call StdlibCore_Puts(&AboutText, len AboutText);
+  call StdlibCore_Exit(1) if $result is neg;
+  call StdlibCore_Exit(ABOUT_RC_OK);
+  return;
+end

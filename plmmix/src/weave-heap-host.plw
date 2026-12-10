@@ -1,0 +1,16 @@
+@* The heap arena.  The arena from which |Alloc| carves weave's big
+buffers is a fixed |greg| array of |HEAP_ARENA_BYTES|, 10~MB, in the data
+segment.  The simulator takes memory pages only when they are first
+written, so the size costs nothing until a buffer is used, and weave's
+\LaTeX{} depends only on its logic, not on where its buffers live.
+
+@<Heap arena storage@>=
+greg $FixedArena[HEAP_ARENA_BYTES];
+
+@ |HeapInit| points the bump cursor |$heap_next| at the arena.
+
+@<Procedures@>=
+def HeapInit():
+  $heap_next = $FixedArena;
+  return;
+end

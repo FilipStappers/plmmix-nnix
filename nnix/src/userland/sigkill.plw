@@ -1,0 +1,190 @@
+@* sigkill — what kill and the other signal calls accept.
+
+The |kill-checks| smoke's program. It runs as the first process, pid 0, in
+group 0. The parent checks, in this order:
+
+\item{1.} |kill| of a pid outside the table fails with |ERR_SRCH|.
+\item{2.} |kill| of a free slot fails with |ERR_SRCH|.
+\item{3.} A signal number above the highest, or below zero, fails with
+|ERR_INVAL|.
+\item{4.} |sigprocmask| with an unknown |how| fails with |ERR_INVAL| and
+leaves the old-mask word alone; so does a mask with bit 0 set.
+\item{5.} |sigaction| of a kernel address fails with |ERR_INVAL|.
+\item{6.} |kill(pid, 0)| of the child answers 0 and sends nothing: the child,
+waiting in a read, does not wake, and later reads the byte the parent writes.
+\item{7.} |kill(0, sig)| answers 0 and reaches the whole group: the parent's
+own handler runs, and so does the child's, whose second read the signal ends.
+
+The child checks its side and prints a line of its own; the parent prints a
+line naming the first check that failed, or saying that all of them held.
+
+@<Program@>=
+@<Declare sigkill constants@>
+data $DataBase:
+  @<Reserve sigkill static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, KC_SIM_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-proc.plw";
+@<Define sigkill procedures@>
+
+@ Slot 500 of the table is free: the program never makes more than two
+processes.
+
+@<Declare sigkill constants@>=
+const KC_SIM_HALT    = 0;
+const SYS_SIGPROCMASK = 52;
+const KC_SIG_USR     = 10;
+const KC_MAX_PROCS   = 1024;
+const KC_FREE_PID    = 500;
+const KC_SLEEP       = 3;
+const KC_SENTINEL    = 77;
+
+@<Reserve sigkill static data@>=
+octa KcRfd 0;
+octa KcWfd 0;
+octa KcBuf 0;
+octa KcOld 0;
+octa KcHandled 0;
+byte KcByte "p", 0;
+byte KcOk "kill ok", 10, 0;
+byte KcBad "kill ?", 10, 0;
+byte KcChildOk "child ok", 10, 0;
+byte KcChildBad "child ?", 10, 0;
+
+@ One handler serves both processes, each counting in its own copy of
+|KcHandled|.
+
+@<Define sigkill procedures@>=
+def KcHandler():
+  register $tmp;
+  $tmp = [&KcHandled].o;
+  $tmp = $tmp + 1;
+  [&KcHandled].o = $tmp;
+  call StdlibProc_SigReturn();
+  return;
+end
+
+@ @<Define sigkill procedures@>=
+def KcMask($how, $mask, $old) -> $rc:
+  $rc = syscall SYS_SIGPROCMASK($how, $mask, $old);
+  return $rc;
+end
+
+@ The child installs the handler for itself, since a fork does not pass it
+on, and reads twice. The first read must take the parent's byte, which comes
+after the probe; the second must end in |ERR_INTR| with the handler run.
+
+@<Define sigkill procedures@>=
+def KcChild():
+  register $rfd, $n, $tmp;
+
+  $tmp = call StdlibProc_Signal(&KcHandler);
+  $rfd = [&KcRfd].o;
+  $n = call StdlibFile_Read($rfd, &KcBuf, 1);
+  $tmp = $n cmp 1;
+  goto Bad if $tmp is nonzero;
+  $tmp = [&KcHandled].o;
+  goto Bad if $tmp is nonzero;
+  $n = call StdlibFile_Read($rfd, &KcBuf, 1);
+  $n = $n + ERR_INTR;
+  goto Bad if $n is nonzero;
+  $tmp = [&KcHandled].o;
+  $tmp = $tmp cmp 1;
+  goto Bad if $tmp is nonzero;
+  call StdlibCore_Puts(&KcChildOk, len KcChildOk);
+  call StdlibCore_Exit(0);
+  return;
+
+  Bad:
+  call StdlibCore_Puts(&KcChildBad, len KcChildBad);
+  call StdlibCore_Exit(1);
+  return;
+end
+
+@ The parent counts the checks in |$step|, so that a failure names the first
+check that did not hold.
+
+@<Define sigkill procedures@>=
+def ProgramMain():
+  register $step, $pid, $n, $tmp;
+
+  $step = 1;
+  $n = call StdlibProc_Kill(KC_MAX_PROCS, KC_SIG_USR);
+  $n = $n + ERR_SRCH;
+  goto Bad if $n is nonzero;
+
+  $step = 2;
+  $n = call StdlibProc_Kill(KC_FREE_PID, KC_SIG_USR);
+  $n = $n + ERR_SRCH;
+  goto Bad if $n is nonzero;
+
+  $step = 3;
+  $n = call StdlibProc_Kill(0, 64);
+  $n = $n + ERR_INVAL;
+  goto Bad if $n is nonzero;
+  $n = call StdlibProc_Kill(0, -1);
+  $n = $n + ERR_INVAL;
+  goto Bad if $n is nonzero;
+
+  $step = 4;
+  $tmp = KC_SENTINEL;
+  [&KcOld].o = $tmp;
+  $n = call KcMask(7, 0, &KcOld);
+  $n = $n + ERR_INVAL;
+  goto Bad if $n is nonzero;
+  $n = call KcMask(0, 1, &KcOld);
+  $n = $n + ERR_INVAL;
+  goto Bad if $n is nonzero;
+  $tmp = [&KcOld].o;
+  $tmp = $tmp cmp KC_SENTINEL;
+  goto Bad if $tmp is nonzero;
+
+  $step = 5;
+  $n = call StdlibProc_Signal(-8);
+  $n = $n + ERR_INVAL;
+  goto Bad if $n is nonzero;
+
+  $step = 6;
+  $tmp = call StdlibProc_Signal(&KcHandler);
+  call StdlibFile_Pipe(&KcRfd);
+  $pid = call StdlibProc_Fork();
+  goto Child if $pid is zero;
+  call StdlibProc_Sleep(KC_SLEEP);
+  $n = call StdlibProc_Kill($pid, 0);
+  goto Bad if $n is nonzero;
+  $tmp = [&KcWfd].o;
+  call StdlibFile_Write($tmp, &KcByte, 1);
+  call StdlibProc_Sleep(KC_SLEEP);
+  $tmp = [&KcHandled].o;
+  goto Bad if $tmp is nonzero;
+
+  $step = 7;
+  $n = call StdlibProc_Kill(0, KC_SIG_USR);
+  goto Bad if $n is nonzero;
+  $tmp = [&KcHandled].o;
+  $tmp = $tmp cmp 1;
+  goto Bad if $tmp is nonzero;
+  $n = call StdlibProc_Wait();
+  goto Bad if $n is neg;
+
+  call StdlibCore_Puts(&KcOk, len KcOk);
+  call StdlibCore_Exit(0);
+  return;
+
+  Child:
+  call KcChild();
+  return;
+
+  Bad:
+  $step = $step + '0';
+  $tmp = &KcBad;
+  [$tmp + 5].bu = $step;
+  call StdlibCore_Puts(&KcBad, len KcBad);
+  call StdlibCore_Exit(1);
+  return;
+end

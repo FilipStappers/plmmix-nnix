@@ -1,0 +1,1009 @@
+@* shell: the command interpreter.
+
+|shell| is the program a user talks to. It prints a prompt, reads a line from
+the console, and runs the command the line names, until it reads |q| or its
+input ends. The line is split at spaces into words, and the first word names
+a program in the root directory: |cat /notes| runs |/cat| with the two words
+|cat| and |/notes| as its arguments. The shell keeps no list of programs, so
+any program there can be run by its name. A word |>| sends the command's
+output to the file named by the next word, and a word |<| takes its input from
+one. A word that is a lone vertical bar joins the commands on either side of
+it with a pipe, and a final |&| runs the command in the background. A
+pipeline takes no redirection and no |&|: on either side of the bar, |<|, |>|
+and |&| are plain arguments.
+
+A few commands the shell carries out itself, because they change the shell or
+the tree every process sees: |cd|, |mount| and |umount|, |fg| and |bg| for
+background jobs, |h| for a line of help, and |q|. An empty line only prompts
+again. A command that cannot be started prints |shell: could not run command|.
+A |cd|, |mount| or |umount| that fails prints |!|.
+
+@<Program@>=
+@<Declare shell constants@>
+data $DataBase:
+  @<Reserve shell static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-bytes.plw";
+include "lib/stdlib-proc.plw";
+include "lib/stdlib-file.plw";
+@<Define shell procedures@>
+
+@ @<Declare shell constants@>=
+const SYS_HALT      = 0;
+
+@<Reserve shell static data@>=
+byte ShellBanner "nnix sh\n", 0;
+byte ShellPrompt "$ ", 0;
+byte ShellHelp "builtins: cd mount umount fg bg h q\n", 0;
+byte ShellTooLong "?\n", 0;
+byte ShellFail "shell: could not run command\n", 0;
+
+@ A line is read into a buffer of |SHELL_LINE_BUF_LEN| bytes and split at
+spaces into at most |SHELL_ARGV_MAX| words.
+
+@<Declare shell constants@>=
+const SHELL_LINE_BUF_LEN = 32;
+const SHELL_ARGV_MAX = 8;
+const SHELL_SPACE = #20;
+
+@ The argument vector handed to exec is |ShellArgvTable|, an array of
+|SHELL_ARGV_MAX| pairs of octabytes |{ptr,len}|, one for each word, and
+|ShellArgc| counts the words in it. Each pointer points into |ShellLineBuf|,
+the |SHELL_LINE_BUF_LEN| bytes of the line, so no word is copied.
+
+@<Reserve shell static data@>=
+octa ShellArgvTable 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0;
+octa ShellArgc 0;
+
+@ |ShellParseLine| splits the |$lineLen| bytes in |ShellLineBuf| at runs of
+spaces into words and fills |ShellArgvTable| and |ShellArgc|. The first word
+is the command and the rest are its arguments. Spaces before, between and
+after the words are skipped. The answer is the length of the command word,
+0 for a line of spaces, or $-1$ if the line has more than |SHELL_ARGV_MAX|
+words. The caller discards an overlong line before it can run a command.
+
+@<Define shell procedures@>=
+def ShellParseLine($lineLen) -> $cmdLen:
+  register $i, $byte, $addr, $base, $tblBase, $tokStart, $tokLen;
+  register $argc, $slot, $tmp;
+  $base = &ShellLineBuf;
+  $tblBase = &ShellArgvTable;
+  $argc = 0;
+  $i = 0;
+  Scan:
+  $tmp = $i cmp $lineLen;
+  goto ScanDone if $tmp is nonneg;
+  $addr = $base + $i;
+  $byte = [$addr].bu;
+  $tmp = $byte cmp SHELL_SPACE;
+  goto SkipSpace if $tmp is zero;
+  # Start of a token: scan to the next space or end of line.
+  $tokStart = $i;
+  TokScan:
+  $tmp = $i cmp $lineLen;
+  goto TokEnd if $tmp is nonneg;
+  $addr = $base + $i;
+  $byte = [$addr].bu;
+  $tmp = $byte cmp SHELL_SPACE;
+  goto TokEnd if $tmp is zero;
+  $i = $i + 1;
+  goto TokScan;
+  TokEnd:
+  $tokLen = $i - $tokStart;
+
+  $tmp = $argc cmp SHELL_ARGV_MAX;
+  goto TooMany if $tmp is nonneg;
+  $slot = $argc << 4;
+  $addr = $tblBase + $slot;
+  $tmp = $base + $tokStart;
+  [$addr].o = $tmp;
+  $addr = $addr + 8;
+  [$addr].o = $tokLen;
+  $argc = $argc + 1;
+  goto Scan;
+SkipSpace:
+  $i = $i + 1;
+  goto Scan;
+ScanDone:
+  [&ShellArgc].o = $argc;
+  $cmdLen = 0;
+  goto NoTok if $argc is zero;
+  $addr = $tblBase + 8;
+  $cmdLen = [$addr].o;
+NoTok:
+  return $cmdLen;
+TooMany:
+  $cmdLen = -1;
+  return $cmdLen;
+end
+
+@ |ShellWordIs| answers 1 when word |$i| of the vector is the single byte
+|$ch|, and 0 otherwise. The operators |>|, |<|, the bar and |&| are such
+words.
+
+@<Define shell procedures@>=
+def ShellWordIs($i, $ch) -> $is:
+  register $slot, $tmp;
+  $is = 0;
+  $slot = $i << 4;
+  $tmp = &ShellArgvTable;
+  $slot = $slot + $tmp;
+  $tmp = [$slot + 8].o;
+  $tmp = $tmp cmp 1;
+  goto Done if $tmp is nonzero;
+  $slot = [$slot].o;
+  $tmp = [$slot].bu;
+  $tmp = $tmp cmp $ch;
+  goto Done if $tmp is nonzero;
+  $is = 1;
+  Done:
+  return $is;
+end
+
+@ |ShellDetectRedirect| looks through the words for the redirection
+operators, a word |>| for output and a word |<| for input. The word after an
+operator names its file, which is recorded in |ShellRedirPtr| and
+|ShellRedirLen| for |>| and in |ShellRedirInPtr| and |ShellRedirInLen| for
+|<|. Then the vector is cut at the first operator, so the program sees
+neither the operators nor their files. Both flags are cleared first, so a
+line without a redirection leaves the vector alone.
+
+An operator must be a word of its own: |>out| is one word, and a plain
+argument. An operator with no word after it is a plain argument too. Both may
+appear on one line, as in |cat < in > out|; the scan steps over each file
+name, so a file named |>| is not taken for an operator.
+
+@<Define shell procedures@>=
+def ShellDetectRedirect():
+  register $i, $argc, $tblBase, $slot, $tmp;
+  register $earliest, $tgtPtr, $tgtLen, $isLt;
+  [&ShellRedirActive].o = 0;
+  [&ShellRedirInActive].o = 0;
+  $argc = [&ShellArgc].o;
+  $tblBase = &ShellArgvTable;
+  # $earliest = argc means "no operator seen"; the final trim to it is a no-op.
+  $earliest = $argc;
+  $i = 0;
+  Scan:
+  $tmp = $i cmp $argc;
+  goto Finish if $tmp is nonneg;
+  $isLt = 0;
+  $tmp = call ShellWordIs($i, SHELL_CHAR_GT);
+  goto IsOp if $tmp is nonzero;
+  $tmp = call ShellWordIs($i, SHELL_CHAR_LT);
+  goto Next if $tmp is zero;
+  $isLt = 1;
+  IsOp:
+  # Operator at $i; the target is the next token, if present.
+  $tmp = $i + 1;
+  $tmp = $tmp cmp $argc;
+  goto Next if $tmp is nonneg;   # no target -> treat operator as literal
+  $slot = $i + 1;
+  $slot = $slot << 4;
+  $tgtPtr = $tblBase + $slot;
+  $tgtLen = $tgtPtr + 8;
+  $tgtLen = [$tgtLen].o;
+  $tgtPtr = [$tgtPtr].o;
+  goto BindIn if $isLt is nonzero;
+  # Output redirect ">": bind fd 1 to the target.
+  [&ShellRedirPtr].o = $tgtPtr;
+  [&ShellRedirLen].o = $tgtLen;
+  [&ShellRedirActive].o = 1;
+  goto Mark;
+  BindIn:
+  # Input redirect "<": bind fd 0 to the target.
+  [&ShellRedirInPtr].o = $tgtPtr;
+  [&ShellRedirInLen].o = $tgtLen;
+  [&ShellRedirInActive].o = 1;
+  Mark:
+  $tmp = $i cmp $earliest;
+  goto SkipTarget if $tmp is nonneg;
+  $earliest = $i;
+  SkipTarget:
+  # Advance past the operator AND its consumed target token.
+  $i = $i + 2;
+  goto Scan;
+  Next:
+  $i = $i + 1;
+  goto Scan;
+  Finish:
+
+  [&ShellArgc].o = $earliest;
+  return;
+end
+
+@ @<Declare shell constants@>=
+const SHELL_CHAR_GT = #3E;
+const SHELL_CHAR_LT = #3C;
+
+@ The redirection state is set once per line and used in the forked child,
+never in the parent. One trio describes an output redirect, bound to
+descriptor~1, the other an input redirect, bound to descriptor~0. The pointer
+and length in each are a span inside the line buffer rather than a copy,
+which is safe because the child binds them before the exec that would
+discard the buffer.
+
+@<Reserve shell static data@>=
+octa ShellRedirActive 0;
+octa ShellRedirPtr 0;
+octa ShellRedirLen 0;
+octa ShellRedirInActive 0;
+octa ShellRedirInPtr 0;
+octa ShellRedirInLen 0;
+
+@ |ShellChildBindRedirect| runs in the forked child just before exec and binds
+any redirects the line carried. It returns zero, or a negative number when a
+redirect could not be bound, and then the child must not exec: a command that
+meant to read a file or write one would otherwise run against the terminal.
+
+Each redirect is opened, checked, and moved onto the descriptor it stands for
+with |dup2|, and the spare descriptor closed. Nothing depends on which
+descriptor the open happens to return, so a failed input open cannot leave
+descriptor 0 free for the output open to take. Input comes first, and a failure
+there ends the binding before the output file is even created.
+
+@<Define shell procedures@>=
+def ShellChildBindRedirect() -> $rc:
+  register $active, $tmp;
+  $rc = 0;
+  $active = [&ShellRedirInActive].o;
+  goto Out if $active is zero;
+  $tmp = call ShellBindOne(&ShellRedirInPtr, STDIN_FD, 0);
+  goto Fail if $tmp is neg;
+Out:
+  $active = [&ShellRedirActive].o;
+  goto Done if $active is zero;
+  $tmp = call ShellBindOne(&ShellRedirPtr, STDOUT_FD, 1);
+  goto Fail if $tmp is neg;
+Done:
+  return $rc;
+Fail:
+  $rc = -1;
+  return $rc;
+end
+
+@ @<Declare shell constants@>=
+const STDIN_FD      = 0;
+
+@ |ShellBindOne| binds the redirect whose |{ptr,len}| pair of octabytes is at
+|$slot| to descriptor |$target|. An output target, for which |$create| is
+nonzero, is made first with |StdlibFile_Replace|, so it is empty whatever the
+file held before, and a target that cannot be made fails the redirection.
+
+@<Define shell procedures@>=
+def ShellBindOne($slot, $target, $create) -> $rc:
+  register $ptr, $len, $fd, $tmp;
+  $rc = -1;
+  $ptr = [$slot].o;
+  $len = [$slot + 8].o;
+  $fd = OPEN_R;
+  goto Open if $create is zero;
+  $tmp = call StdlibFile_Replace($ptr, $len);
+  goto Done if $tmp is neg;
+  $fd = OPEN_W;
+Open:
+  $fd = call StdlibFile_OpenPath($ptr, $len, $fd);
+  goto Done if $fd is neg;
+  $tmp = $fd cmp $target;
+  goto Ok if $tmp is zero;
+  $tmp = call StdlibFile_Dup2($fd, $target);
+  $rc = call StdlibFile_Close($fd);
+  goto Done if $tmp is neg;
+  goto Done if $rc is neg;
+  Ok:
+  $rc = 0;
+  Done:
+  return $rc;
+end
+
+@ |ShellBuildSlashPath| writes a slash and the word at |$ptr| into |$dst|, so
+that |echo| becomes |/echo|, and answers the length, one more than the
+word's.
+
+@<Define shell procedures@>=
+def ShellBuildSlashPath($ptr, $len, $dst) -> $pathLen:
+  register $byte, $addr;
+  $byte = SHELL_CHAR_SLASH;
+  [$dst].bu = $byte;
+  $addr = $dst + 1;
+  call StdlibBytes_Copy($addr, $ptr, $len);
+  $pathLen = $len + 1;
+  return $pathLen;
+end
+
+@ No word is longer than the line, so a path buffer of |SHELL_PATH_CAP| bytes
+always holds the slash and the word, and nothing is clamped. A name too long
+to be a file is found out by the exec, which fails.
+
+@<Declare shell constants@>=
+const SHELL_PATH_CAP = 33;
+const SHELL_CHAR_SLASH = #2F;
+
+@ |ShellDetectPipe| looks for a word that is a lone vertical bar,
+|SHELL_CHAR_PIPE|. If it finds one with a command on each side, it splits the
+vector there into a {\it left\/} command, the words before the bar, and a
+{\it right\/} command, the words after it, records each as a slice of
+|ShellArgvTable| with its program path, and answers 1. Otherwise it answers 0,
+and the line runs as a single command with a bar at either end as a plain
+argument. A line holds one pipe at most: a second bar is an argument of the
+right command.
+
+@<Define shell procedures@>=
+def ShellDetectPipe() -> $active:
+  register $argc, $i, $tblBase, $slot, $tmp;
+  register $split, $tokPtr, $tokLen, $rBase, $path;
+  $argc = [&ShellArgc].o;
+  $tblBase = &ShellArgvTable;
+  $split = -1;
+  $i = 0;
+  Scan:
+  $tmp = $i cmp $argc;
+  goto ScanDone if $tmp is nonneg;
+  $tmp = call ShellWordIs($i, SHELL_CHAR_PIPE);
+  goto Found if $tmp is nonzero;
+  $i = $i + 1;
+  goto Scan;
+  Found:
+  $split = $i;
+  ScanDone:
+  goto No if $split is neg;
+  # Require a command on each side: split in [1, argc-2].
+  $tmp = $split cmp 1;
+  goto No if $tmp is neg;
+  $tmp = $split + 1;
+  $tmp = $tmp cmp $argc;
+  goto No if $tmp is nonneg;
+
+  # LEFT: argv[0..split-1]; path = "/" + argv[0].
+  [&ShellPipeLArgvPtr].o = $tblBase;
+  [&ShellPipeLArgc].o = $split;
+  $tokPtr = [&ShellArgvTable].o;
+  $tmp = &ShellArgvTable;
+  $tmp = $tmp + 8;
+  $tokLen = [$tmp].o;
+  $path = call ShellBuildSlashPath($tokPtr, $tokLen, &ShellPipeLPathBuf);
+  [&ShellPipeLPathLen].o = $path;
+
+  # RIGHT: argv[split+1..argc-1]; path = "/" + argv[split+1].
+  $slot = $split + 1;
+  $slot = $slot << 4;
+  $rBase = $tblBase + $slot;
+  [&ShellPipeRArgvPtr].o = $rBase;
+  $tmp = $argc - $split;
+  $tmp = $tmp - 1;
+  [&ShellPipeRArgc].o = $tmp;
+  $tokPtr = [$rBase].o;
+  $tmp = $rBase + 8;
+  $tokLen = [$tmp].o;
+  $path = call ShellBuildSlashPath($tokPtr, $tokLen, &ShellPipeRPathBuf);
+  [&ShellPipeRPathLen].o = $path;
+
+  $active = 1;
+  return $active;
+  No:
+  $active = 0;
+  return $active;
+end
+
+@ @<Declare shell constants@>=
+const SHELL_CHAR_PIPE = #7C;
+
+@ The pipe state is set by |ShellDetectPipe| and used by |ShellSpawnPipe|.
+|SYS_PIPE| writes the pair |{rfd,wfd}| into |ShellPipeFdsRfd| and
+|ShellPipeFdsWfd| through the library. The |L| and |R| cells describe the
+commands left and right of the bar: each one's vector is a slice of
+|ShellArgvTable|, a start and a count, and its program path is built in
+|ShellPipeLPathBuf| or |ShellPipeRPathBuf|.
+
+@<Reserve shell static data@>=
+octa ShellPipeFdsRfd 0;
+octa ShellPipeFdsWfd 0;
+octa ShellPipeLArgvPtr 0;
+octa ShellPipeLArgc 0;
+octa ShellPipeLPathLen 0;
+octa ShellPipeRArgvPtr 0;
+octa ShellPipeRArgc 0;
+octa ShellPipeRPathLen 0;
+
+@ |ShellLineBuf| holds the line as read. |ShellCmdPathBuf| holds the program
+path of a command that is not part of a pipeline.
+
+@<Reserve shell static data@>=
+reserve ShellLineBuf SHELL_LINE_BUF_LEN;
+reserve ShellCmdPathBuf SHELL_PATH_CAP;
+reserve ShellPipeLPathBuf SHELL_PATH_CAP;
+reserve ShellPipeRPathBuf SHELL_PATH_CAP;
+
+@ |ShellSpawnPipe| creates the pipe before forking. Each child binds its
+end with |Dup2| and closes the spare descriptors before exec. The parent
+closes both copies and waits for the two pids it started. A failed second
+fork closes the pipe, interrupts the writer and reaps it.
+
+@<Define shell procedures@>=
+def ShellSpawnPipe():
+  register $tmp, $writer, $reader, $rfd, $wfd;
+
+  $tmp = call StdlibFile_Pipe(&ShellPipeFdsRfd);
+  goto PipeFail if $tmp is neg;
+  $writer = call StdlibProc_Fork();
+  goto FirstForkFailed if $writer is neg;
+  goto Writer if $writer is zero;
+
+  $reader = call StdlibProc_Fork();
+  goto Reader if $reader is zero;
+
+  $rfd = [&ShellPipeFdsRfd].o;
+  call StdlibFile_Close($rfd);
+  $wfd = [&ShellPipeFdsWfd].o;
+  call StdlibFile_Close($wfd);
+  goto SecondForkFailed if $reader is neg;
+
+  call StdlibProc_Waitpid($writer, 0);
+  call StdlibProc_Waitpid($reader, 0);
+  return;
+
+  FirstForkFailed:
+  $rfd = [&ShellPipeFdsRfd].o;
+  call StdlibFile_Close($rfd);
+  $wfd = [&ShellPipeFdsWfd].o;
+  call StdlibFile_Close($wfd);
+  goto PipeFail;
+
+  SecondForkFailed:
+  call StdlibProc_Kill($writer, SHELL_SIG_INT);
+  call StdlibProc_Waitpid($writer, 0);
+
+  PipeFail:
+  call StdlibCore_Puts(&ShellFail, len ShellFail);
+  return;
+
+  Writer:
+  call ShellPipeChild(STDOUT_FD);
+  return;
+
+  Reader:
+  call ShellPipeChild(STDIN_FD);
+  return;
+end
+
+@ The shell sends signals by the kernel's numbers, from {\it Signals\/}; the
+library does not declare them.
+
+@<Declare shell constants@>=
+const SHELL_SIG_INT = 2;
+
+@ |ShellPipeChild| runs in each forked child of a pipeline. It binds the
+pipe's read end to descriptor~0 or its write end to descriptor~1, as
+|$target| says, and closes each pipe descriptor that is not |$target|. A pipe
+descriptor can already have the standard number, when that slot was free at
+the |pipe| call, and then it is the bound descriptor and stays open.
+
+@<Define shell procedures@>=
+def ShellPipeChild($target):
+  register $fd, $tmp, $rfd, $wfd, $path, $len, $argv, $argc;
+  $rfd = [&ShellPipeFdsRfd].o;
+  $wfd = [&ShellPipeFdsWfd].o;
+  $fd = $rfd;
+  $fd = $wfd if $target is nonzero;
+  $tmp = call StdlibFile_Dup2($fd, $target);
+  goto ChildFailed if $tmp is neg;
+  $tmp = $rfd cmp $target;
+  call StdlibFile_Close($rfd) if $tmp is nonzero;
+  $tmp = $wfd cmp $target;
+  call StdlibFile_Close($wfd) if $tmp is nonzero;
+
+  goto ReadSide if $target is zero;
+  $path = &ShellPipeLPathBuf;
+  $len = [&ShellPipeLPathLen].o;
+  $argv = [&ShellPipeLArgvPtr].o;
+  $argc = [&ShellPipeLArgc].o;
+  goto ExecSide;
+
+  ReadSide:
+  $path = &ShellPipeRPathBuf;
+  $len = [&ShellPipeRPathLen].o;
+  $argv = [&ShellPipeRArgvPtr].o;
+  $argc = [&ShellPipeRArgc].o;
+  ExecSide:
+  call StdlibProc_ExecPathArgv($path, $len, $argv, $argc);
+
+  ChildFailed:
+  call StdlibCore_Puts(&ShellFail, len ShellFail);
+  call StdlibCore_Exit(1);
+  return;
+end
+
+@ |ShellSpawn| forks, execs the program at |$path| in the child, and waits in
+the parent for that child's pid. The child first binds any redirection. When
+that fails, or the exec does, the child prints |ShellFail| and exits, so that
+it never returns to the shell's loop. A failed fork prints the message in the
+shell, which goes back to the prompt.
+
+@<Define shell procedures@>=
+def ShellSpawn($path, $len, $argv, $argc):
+  register $rc, $tmp;
+  $rc = call StdlibProc_Fork();
+  goto ForkFail if $rc is neg;
+  goto Child if $rc is zero;
+  $tmp = call StdlibProc_Waitpid($rc, 0);
+  return;
+  Child:
+  $tmp = call ShellChildBindRedirect();
+  goto BindFail if $tmp is neg;
+  $tmp = call StdlibProc_ExecPathArgv($path, $len, $argv, $argc);
+  # ExecPathArgv only returns on failure.
+  BindFail:
+  call StdlibCore_Puts(&ShellFail, len ShellFail);
+  call StdlibCore_Exit(1);
+  ForkFail:
+  call StdlibCore_Puts(&ShellFail, len ShellFail);
+  return;
+end
+
+@ |ShellDetectBackground| answers 1 when the last word is a lone |&|, and
+takes that word off the vector; otherwise it answers 0. An |&| anywhere else
+is a plain argument.
+
+@<Define shell procedures@>=
+def ShellDetectBackground() -> $active:
+  register $argc;
+  $active = 0;
+  $argc = [&ShellArgc].o;
+  goto Done if $argc is zero;
+  $argc = $argc - 1;
+  $active = call ShellWordIs($argc, SHELL_CHAR_AMP);
+  goto Done if $active is zero;
+  [&ShellArgc].o = $argc;
+  Done:
+  return $active;
+end
+
+@ @<Declare shell constants@>=
+const SHELL_CHAR_AMP = #26;
+
+@ The job table has |SHELL_JOB_MAX| slots.
+
+@<Declare shell constants@>=
+const SHELL_JOB_MAX = 4;
+
+@ Each slot of the job table holds a pid and an active flag. Every background
+job is put in a fresh group of its own right after the fork, numbered by its
+pid, so the pid also names the job's group. |ShellLastJobIdx| is the {\it
+current job\/}, the one |fg| and |bg| act on: the job last sent to the
+background, or $-1$ when there is none. |ShellOwnPgid| is the shell's own
+group, recorded at startup, so that |fg| can give the terminal back to the
+shell when the job stops or exits.
+
+@<Reserve shell static data@>=
+octa ShellJobPid  0, 0, 0, 0;
+octa ShellJobActive 0, 0, 0, 0;
+octa ShellLastJobIdx -1;
+octa ShellOwnPgid 0;
+
+@ |ShellReapJobs| runs before each prompt and collects completed children by
+pid. Zero from |Waitpid| means a matching job still exists, including a
+stopped one. A reaped child frees its table slot. A stale slot with no
+matching child is cleared too.
+
+@<Define shell procedures@>=
+def ShellReapJobs():
+  register $i, $off, $base, $active, $pid, $tmp, $missing;
+  $i = 0;
+  Scan:
+  $tmp = $i cmp SHELL_JOB_MAX;
+  goto Done if $tmp is nonneg;
+  $off = $i << 3;
+  $base = &ShellJobActive;
+  $active = $base + $off;
+  $tmp = [$active].o;
+  goto Next if $tmp is zero;
+  $base = &ShellJobPid;
+  $pid = $base + $off;
+  $pid = [$pid].o;
+  $tmp = call StdlibProc_Waitpid($pid, WNOHANG);
+  goto Clear if $tmp is pos;
+  $missing = -ERR_CHILD;
+  $tmp = $tmp cmp $missing;
+  goto Next if $tmp is nonzero;
+  Clear:
+  [$active].o = 0;
+  $tmp = [&ShellLastJobIdx].o;
+  $tmp = $tmp cmp $i;
+  goto Next if $tmp is nonzero;
+  [&ShellLastJobIdx].o = -1;
+  Next:
+  $i = $i + 1;
+  goto Scan;
+  Done:
+  return;
+end
+
+@ |ShellJobSlot| finds a free slot of the job table before a job starts, and
+answers $-1$ when the table is full; a full table refuses the command while
+all the existing jobs remain available for collection. |ShellJobAdd| records
+the job's pid in its slot and makes it the current job.
+
+@<Define shell procedures@>=
+def ShellJobSlot() -> $idx:
+  register $off, $addr, $tmp;
+  $idx = 0;
+  Scan:
+  $tmp = $idx cmp SHELL_JOB_MAX;
+  goto Full if $tmp is nonneg;
+  $off = $idx << 3;
+  $addr = &ShellJobActive;
+  $addr = $addr + $off;
+  $tmp = [$addr].o;
+  goto Done if $tmp is zero;
+  $idx = $idx + 1;
+  goto Scan;
+  Full:
+  $idx = -1;
+  Done:
+  return $idx;
+end
+
+def ShellJobAdd($pid, $idx):
+  register $off, $addr;
+  $off = $idx << 3;
+  $addr = &ShellJobPid;
+  $addr = $addr + $off;
+  [$addr].o = $pid;
+  $addr = &ShellJobActive;
+  $addr = $addr + $off;
+  [$addr].o = 1;
+  [&ShellLastJobIdx].o = $idx;
+  return;
+end
+
+@ |ShellSpawnBackground| runs |cmd &|. It forks as |ShellSpawn| does, but
+the parent records the job, prints |bg|, and goes back to the prompt without
+waiting. Parent and child both call |setpgid| to put the child in a fresh
+group of its own, numbered by its pid. The two calls have the same effect, so
+whichever comes first, the child has its group before it execs and before the
+parent records the job. The child binds any redirection as |ShellSpawn|'s
+child does.
+
+@<Define shell procedures@>=
+def ShellSpawnBackground($path, $len):
+  register $rc, $tmp, $idx, $argv, $argc;
+  $idx = call ShellJobSlot();
+  goto ForkFail if $idx is neg;
+  $rc = call StdlibProc_Fork();
+  goto ForkFail if $rc is neg;
+  goto Child if $rc is zero;
+
+  $tmp = call StdlibProc_Setpgid($rc, 0);
+  call ShellJobAdd($rc, $idx);
+  call StdlibCore_Puts(&ShellBgMsg, len ShellBgMsg);
+  return;
+
+  Child:
+  $tmp = call StdlibProc_Setpgid(0, 0);
+  $tmp = call ShellChildBindRedirect();
+  goto BindFail if $tmp is neg;
+  $argv = &ShellArgvTable;
+  $argc = [&ShellArgc].o;
+  $tmp = call StdlibProc_ExecPathArgv($path, $len, $argv, $argc);
+  call StdlibCore_Puts(&ShellFail, len ShellFail);
+  call StdlibCore_Exit(1);
+
+  BindFail:
+  call StdlibCore_Puts(&ShellFail, len ShellFail);
+  call StdlibCore_Exit(1);
+
+  ForkFail:
+  call StdlibCore_Puts(&ShellFail, len ShellFail);
+  return;
+end
+
+@ |ShellCmdFg| brings the current job to the foreground. It gives the job the
+terminal with |tcsetpgrp|, sends its group |SIG_CONT| in case it is stopped,
+which does a running group no harm, and waits for it with |waitpid| and
+|WUNTRACED|, so that the wait ends when the job stops as well as when it
+exits. A job that stopped stays in the table, and the shell prints
+|Stopped|; a job that exited frees its slot, and no job is current. Either
+way the shell takes the terminal back. With no current job, |fg| prints
+|no job|.
+
+@<Define shell procedures@>=
+def ShellCmdFg():
+  register $off, $val, $tmp, $stopped;
+
+  $off = [&ShellLastJobIdx].o;
+  goto None if $off is neg;
+  $off = $off << 3;
+  $tmp = [&ShellJobActive + $off].o;
+  goto None if $tmp is zero;
+
+  $val = [&ShellJobPid + $off].o;
+  $tmp = call StdlibProc_Tcsetpgrp($val);
+  $tmp = -$val;
+  $tmp = call StdlibProc_Kill($tmp, SIG_CONT);
+  $tmp = call StdlibProc_Waitpid($val, WUNTRACED);
+  $stopped = call StdlibProc_Waitstopped();
+  goto Exited if $stopped is zero;
+
+  call StdlibCore_Puts(&ShellStoppedMsg, len ShellStoppedMsg);
+  goto Back;
+
+  Exited:
+  [&ShellJobActive + $off].o = 0;
+  [&ShellLastJobIdx].o = -1;
+  Back:
+  $val = [&ShellOwnPgid].o;
+  $tmp = call StdlibProc_Tcsetpgrp($val);
+  return;
+
+  None:
+  call StdlibCore_Puts(&ShellNoJobMsg, len ShellNoJobMsg);
+  return;
+end
+
+@ @<Declare shell constants@>=
+const SIG_CONT = 19;
+
+@ |ShellCmdBg| sends the current job's group |SIG_CONT| and prints |bg|. It
+neither gives the job the terminal nor waits, so the job runs on in the
+background.
+
+@<Define shell procedures@>=
+def ShellCmdBg():
+  register $off, $tmp;
+  $off = [&ShellLastJobIdx].o;
+  goto None if $off is neg;
+  $off = $off << 3;
+  $tmp = [&ShellJobActive + $off].o;
+  goto None if $tmp is zero;
+
+  $tmp = [&ShellJobPid + $off].o;
+  $tmp = -$tmp;
+  $tmp = call StdlibProc_Kill($tmp, SIG_CONT);
+
+  call StdlibCore_Puts(&ShellBgMsg, len ShellBgMsg);
+  return;
+
+  None:
+  call StdlibCore_Puts(&ShellNoJobMsg, len ShellNoJobMsg);
+  return;
+end
+
+@ @<Reserve shell static data@>=
+byte ShellBgMsg "bg\n", 0;
+byte ShellStoppedMsg "Stopped\n", 0;
+byte ShellNoJobMsg "no job\n", 0;
+
+@ |ShellCmdCd| changes the shell's working directory to its argument, or to
+the root when it has none, since the shell keeps no home directory. A path
+that names no directory the shell may enter leaves the directory as it was
+and prints |!|, as the file tools do when they fail.
+
+@<Define shell procedures@>=
+def ShellCmdCd():
+  register $argc, $ptr, $len, $rc, $tmp;
+  $argc = [&ShellArgc].o;
+  $tmp = $argc cmp 2;
+  goto Root if $tmp is neg;
+  $tmp = &ShellArgvTable;
+  $ptr = [$tmp + 16].o;
+  $len = [$tmp + 24].o;
+  goto Change;
+  Root:
+  $ptr = &ShellRootPath;
+  $len = len ShellRootPath;
+  Change:
+  $rc = call StdlibProc_Chdir($ptr, $len);
+  goto Done if $rc is nonneg;
+  call StdlibCore_Puts(&ShellBuiltinFail, len ShellBuiltinFail);
+  Done:
+  return;
+end
+
+@ @<Reserve shell static data@>=
+byte ShellRootPath "/", 0;
+byte ShellBuiltinFail "!\n", 0;
+
+@ |ShellCmdIs| answers 1 when the command word, of |$len| bytes, is the word
+at |$word|, which ends in a zero byte, and 0 otherwise.
+
+@<Define shell procedures@>=
+def ShellCmdIs($word, $len) -> $eq:
+  register $i, $a, $b, $tmp, $token;
+  $token = [&ShellArgvTable].o;
+  $eq = 0;
+  $i = 0;
+  Loop:
+  $tmp = $word + $i;
+  $b = [$tmp].bu;
+  $tmp = $i cmp $len;
+  goto End if $tmp is nonneg;
+  goto Done if $b is zero;
+  $tmp = $token + $i;
+  $a = [$tmp].bu;
+  $tmp = $a cmp $b;
+  goto Done if $tmp is nonzero;
+  $i = $i + 1;
+  goto Loop;
+  End:
+  goto Done if $b is nonzero;
+  $eq = 1;
+  Done:
+  return $eq;
+end
+
+@ |ShellCmdMount| mounts a fresh RAMFS on the directory its argument names,
+or, when |$umount| is not 0, takes the mount there away. A missing argument
+or a refusal prints |!|.
+
+@<Define shell procedures@>=
+def ShellCmdMount($umount):
+  register $argc, $ptr, $len, $rc, $tmp;
+  $argc = [&ShellArgc].o;
+  $tmp = $argc cmp 2;
+  goto Fail if $tmp is neg;
+  $tmp = &ShellArgvTable;
+  $ptr = [$tmp + 16].o;
+  $len = [$tmp + 24].o;
+  goto Umount if $umount is nonzero;
+  $rc = call StdlibProc_Mount($ptr, $len);
+  goto Check;
+  Umount:
+  $rc = call StdlibProc_Umount($ptr, $len);
+  Check:
+  goto Done if $rc is nonneg;
+  Fail:
+  call StdlibCore_Puts(&ShellBuiltinFail, len ShellBuiltinFail);
+  Done:
+  return;
+end
+
+@ The main loop prints the banner once, then reads, parses and dispatches
+one line at a time until |q| or the end of input. A line longer than the
+line buffer runs nothing: the shell prints |?|, as the editor does for a line
+too long, and reads the next. Running the part that fitted could name a
+different file than the one typed.
+
+@<Define shell procedures@>=
+def ProgramMain():
+  register $count, $cmdLen, $tmp, $ran;
+  register $cmdPtr, $pathLen, $argv, $argc, $bg;
+
+  @<Announce the shell and set up its terminal group@>
+  @<Read and split one command line@>
+  @<Recognize a pipeline, a trailing |&| and the redirections@>
+  @<Recognize commands that run inside the shell@>
+  @<Spawn the named program@>
+  @<Run a builtin or a pipeline, refuse a long line, or quit@>
+end
+
+@ The shell remembers its group so that |fg| can restore it. The shell
+ignores Ctrl-C from the start; each child starts with the default
+disposition, so Ctrl-C can end the command.
+
+@<Announce the shell and set up its terminal group@>=
+  call StdlibCore_Puts(&ShellBanner, len ShellBanner);
+
+  $tmp = call StdlibProc_Getpgid(0);
+  [&ShellOwnPgid].o = $tmp;
+
+  $tmp = call StdlibProc_Signal(SIG_IGN);
+
+@ Before showing each prompt the shell reaps finished jobs. The line comes from
+|StdlibFile_ReadLine| with backspace and DEL erasing, since a terminal window
+passes those keys on unedited. An empty line needs no action, and an overlong
+line is discarded before it can run anything.
+
+@<Read and split one command line@>=
+Loop:
+  call ShellReapJobs();
+  call StdlibCore_Puts(&ShellPrompt, len ShellPrompt);
+  $count = call StdlibFile_ReadLine(STDIN_FD, &ShellLineBuf, SHELL_LINE_BUF_LEN, 1);
+  goto Exit if $count is neg;
+  goto Loop if $count is zero;
+  $tmp = $count cmp SHELL_LINE_BUF_LEN;
+  goto TooLong if $tmp is pos;
+
+  $cmdLen = call ShellParseLine($count);
+  goto TooLong if $cmdLen is neg;
+  goto Loop if $cmdLen is zero;
+
+@ A pipeline goes straight to |ShellSpawnPipe|. Otherwise the shell removes a
+trailing |&| before collecting redirections, so the redirection does not hide
+it.
+
+@<Recognize a pipeline, a trailing |&| and the redirections@>=
+  $ran = call ShellDetectPipe();
+  goto Pipe if $ran is nonzero;
+
+  $bg = call ShellDetectBackground();
+
+  call ShellDetectRedirect();
+
+@ A builtin is known by its command word alone, whatever follows it: |q| and
+|h|, |fg| and |bg| for the current job, |cd|, which must change the shell
+itself, and |mount| and |umount|, which change the tree every process sees.
+
+@<Recognize commands that run inside the shell@>=
+  $tmp = call ShellCmdIs(&ShellQuitWord, $cmdLen);
+  goto Exit if $tmp is nonzero;
+  $tmp = call ShellCmdIs(&ShellHelpWord, $cmdLen);
+  goto Help if $tmp is nonzero;
+  $tmp = call ShellCmdIs(&ShellFgWord, $cmdLen);
+  goto Fg if $tmp is nonzero;
+  $tmp = call ShellCmdIs(&ShellBgWord, $cmdLen);
+  goto BgCmd if $tmp is nonzero;
+  $tmp = call ShellCmdIs(&ShellCdWord, $cmdLen);
+  goto Cd if $tmp is nonzero;
+  $tmp = call ShellCmdIs(&ShellMountWord, $cmdLen);
+  goto Mount if $tmp is nonzero;
+  $tmp = call ShellCmdIs(&ShellUmountWord, $cmdLen);
+  goto Umount if $tmp is nonzero;
+
+@ @<Reserve shell static data@>=
+byte ShellQuitWord "q", 0;
+byte ShellHelpWord "h", 0;
+byte ShellFgWord "fg", 0;
+byte ShellBgWord "bg", 0;
+byte ShellCdWord "cd", 0;
+byte ShellMountWord "mount", 0;
+byte ShellUmountWord "umount", 0;
+
+@ The shell prefixes the command word with a slash. A trailing |&| chooses
+a background job. A failed exec prints |ShellFail| from the child.
+
+@<Spawn the named program@>=
+  $cmdPtr = [&ShellArgvTable].o;
+  $pathLen = call ShellBuildSlashPath($cmdPtr, $cmdLen, &ShellCmdPathBuf);
+  $argv = &ShellArgvTable;
+  $argc = [&ShellArgc].o;
+  goto SpawnFg if $bg is zero;
+  call ShellSpawnBackground(&ShellCmdPathBuf, $pathLen);
+  goto Loop;
+SpawnFg:
+  call ShellSpawn(&ShellCmdPathBuf, $pathLen, $argv, $argc);
+  goto Loop;
+
+@ The builtins and pipelines return to the prompt. The shell reports an
+overlong input as |?| and exits at end of input or on |q|.
+
+@<Run a builtin or a pipeline, refuse a long line, or quit@>=
+Cd:
+  call ShellCmdCd();
+  goto Loop;
+
+Mount:
+  call ShellCmdMount(0);
+  goto Loop;
+
+Umount:
+  call ShellCmdMount(1);
+  goto Loop;
+
+Fg:
+  call ShellCmdFg();
+  goto Loop;
+
+BgCmd:
+  call ShellCmdBg();
+  goto Loop;
+
+Help:
+  call StdlibCore_Puts(&ShellHelp, len ShellHelp);
+  goto Loop;
+
+TooLong:
+  call StdlibCore_Puts(&ShellTooLong, len ShellTooLong);
+  goto Loop;
+
+Pipe:
+  call ShellSpawnPipe();
+  goto Loop;
+
+Exit:
+  call StdlibCore_Exit(0);
+  return;

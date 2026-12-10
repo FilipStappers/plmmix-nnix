@@ -1,0 +1,110 @@
+@* nnix stdlib: core output and exit.
+
+Every program that does anything visible needs two system calls: one to
+write bytes to its output, and one to end. This module wraps them, as
+|Puts| and |Exit|, and declares what every other module of the library
+assumes: the kernel's error codes, and the one frame of data that the
+|syscall| statement works through. Every program that uses the library
+includes it first.
+
+@<Program@>=
+@<Declare core stdlib constants@>
+@<Declare the kernel's error codes@>
+data $DataBase:
+  @<Reserve core stdlib argument frame@>
+end
+@<stdlib-core procedures@>
+
+@<Declare core stdlib constants@>=
+const SYS_FWRITE = 6;
+const SYS_EXIT   = 16;
+const STDOUT_FD  = 1;
+
+@ A call that succeeds returns zero or more, and a call that fails returns a
+negated error code, so every caller tests the sign. The codes are the
+kernel's, with the numbers the kernel gives them where it introduces each one,
+repeated here so that a program can name the reason it expects. Every wrapper in the library
+hands back the kernel's answer unchanged unless its section says otherwise.
+
+One code can come from any call that waits. A call that parks its caller,
+such as a read of an empty pipe or of the console, a write into a full pipe,
+a |wait|, a |sleep|, an |accept| or a futex wait, ends at once if a signal
+arrives that will be delivered, and answers |ERR_INTR|; the handler runs
+before the program sees that answer. A program that wants the call done
+after all makes it again.
+
+@<Declare the kernel's error codes@>=
+const ERR_PERM = 1;         # not permitted; the generic refusal
+const ERR_NOENT = 2;        # no such file or directory, or unveil hides it
+const ERR_NOSPC = 3;        # no room: disk, inode table, directory or pool
+const ERR_BADF = 4;         # not an open descriptor of the kind needed
+const ERR_EXIST = 5;        # the name is already taken
+const ERR_NOTDIR = 6;       # a directory was needed
+const ERR_NOTEMPTY = 7;     # the directory still holds entries
+const ERR_ACCES = 8;        # permission bits or an unveiled mode refuse it
+const ERR_ISDIR = 9;        # a directory where a file was needed
+const ERR_BADNAME = 10;     # a name that is empty, too long or malformed
+const ERR_XDEV = 11;        # two paths on different mounts
+const ERR_IO = 12;          # the block device refused a read or a write
+const ERR_AGAIN = 13;       # it would block, or may work if tried again
+const ERR_INVAL = 14;       # an argument out of range or meaningless
+const ERR_FAULT = 15;       # memory the caller could not use itself
+const ERR_CHILD = 16;       # no child to wait for
+const ERR_SRCH = 17;        # no such process
+const ERR_NOSYS = 18;       # no such system call
+const ERR_MFILE = 19;       # no free descriptor or open-file description
+const ERR_NOMEM = 20;       # no free frame, or no room in the address space
+const ERR_RANGE = 21;       # the result does not fit the buffer
+const ERR_NOEXEC = 22;      # not a program the loader can run
+const ERR_PIPE = 23;        # no reader is left on the pipe
+const ERR_ADDRINUSE = 24;   # the port is taken, or none is free
+const ERR_CONNREFUSED = 25; # nothing listens on the port
+const ERR_NOTCONN = 26;     # the socket is not connected
+const ERR_SPIPE = 27;       # the descriptor has no position to seek
+const ERR_BUSY = 28;        # the mount is in use, or a mount stands there
+const ERR_INTR = 29;        # a signal ended the wait
+
+@ |SyscallStmtFrame| is the frame of every |syscall| statement with two or
+more arguments, reserved once for the whole program; it has four octas, the
+most that any call in the library takes, as |Chown|, |Link|, |Rename| and
+|ExecPathArgv| do. Each process has its own copy, in its own data segment,
+and one frame serves every call. A signal handler that makes a call is the
+exception: a signal can arrive between the stores that fill the frame and the
+|TRAP|, the handler's call rewrites the frame, and |sigreturn| restores the
+registers but not memory.
+
+@<Reserve core stdlib argument frame@>=
+octa SyscallStmtFrame 0, 0, 0, 0;
+
+@ |Puts| writes the |$len| bytes at |$ptr| to standard output, as the frame
+|{STDOUT_FD, $ptr, $len}|. A short write advances to the unwritten suffix.
+The result is the full count, or a negated error code if output stops
+before the end. A zero count for a nonempty suffix gives |ERR_IO|.
+
+@<stdlib-core procedures@>=
+def StdlibCore_Puts($ptr, $len) -> $result:
+  register $offset, $at, $left, $count, $tmp;
+  $offset = 0;
+  Loop:
+  $left = $len - $offset;
+  $at = $ptr + $offset;
+  $count = syscall SYS_FWRITE(STDOUT_FD, $at, $left);
+  $result = $count;
+  goto Done if $count is neg;
+  $offset = $offset + $count;
+  $result = $offset;
+  $tmp = $offset cmp $len;
+  goto Done if $tmp is zero;
+  goto Loop if $count is pos;
+  $result = -ERR_IO;
+  Done:
+  return $result;
+end
+
+@ |Exit| ends the process with the status |$status|, and does not return.
+
+@<stdlib-core procedures@>=
+def StdlibCore_Exit($status):
+  syscall SYS_EXIT($status);
+  return;
+end

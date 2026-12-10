@@ -1,0 +1,583 @@
+@* Buffer cache.
+
+A filesystem touches the same few blocks again and again: the ones that
+record which blocks are free and where each file lies, and the busiest files'
+own. Each transfer from the block backend costs thousands of instructions, so
+we keep copies of recently used blocks in memory, in a {\it buffer
+cache\/}@^buffer cache@>. The filesystem asks the cache for a block by number
+and receives the address of the block's bytes. It changes them in place and
+marks the block {\it dirty\/}, and the cache decides when a dirty block goes
+back to the device.
+
+The cache is a pool of 4096 {\it slots\/},@^slot (buffer cache)@>
+|BUFCACHE_SLOTS|, each a sixteen-byte header and one block of data. When
+every slot is in use and a new block is wanted, a {\it clock
+hand\/}@^clock eviction algorithm@> decides which slot gives up its block. The
+hand sweeps the pool, clearing each slot's {\it reference\/} bit as it passes
+and stopping at a slot whose bit was already clear. A slot used since the hand
+last went by survives one more sweep. This {\it second-chance\/} rule comes
+close to reusing the least recently used slot, at the price of one byte per
+slot.
+
+@ The header of a slot holds the block number in its first octa, then the
+dirty byte, the reference byte and the pin byte; the five bytes after the pin
+are unused. A slot whose pin byte is set is {\it pinned\/}, and the clock
+never takes it; the last sections of this chapter show why. The data begins at
+offset 16, so the slots lie 4112 bytes apart, |BUFCACHE_SLOT_STRIDE|. A free
+slot holds the block number $-1$, |BUFCACHE_SLOT_FREE|, which matches no valid
+block number. A slot is {\it stamped free\/} with that block number and its
+three flag bytes cleared. Slot 12, for example, has its header at
+|BufCacheSlotsAddr| + $12\times4112$ and its data 16 bytes higher.
+
+Procedures that return a slot's address return |BUFCACHE_ADDR_INVALID|, which
+is zero, when there is none, and their callers test for it as zero.
+
+@<Constants@>=
+const BUFCACHE_SLOTS = 4096;
+const BUFCACHE_SLOT_STRIDE = 4112;
+const BUFCACHE_SLOT_BLOCKNO_OFF = 0;
+const BUFCACHE_SLOT_DIRTY_OFF = 8;
+const BUFCACHE_SLOT_REF_OFF = 9;
+const BUFCACHE_SLOT_PIN_OFF = 10;
+const BUFCACHE_SLOT_DATA_OFF = 16;
+const BUFCACHE_SLOT_FREE = #FFFFFFFFFFFFFFFF;
+const BUFCACHE_ADDR_INVALID = 0;
+
+@<Point |$slot| at slot |$i|@>=
+$slot = $i * BUFCACHE_SLOT_STRIDE;
+$slot = $slot + BufCacheSlotsAddr;
+
+@<Stamp |$slot| free@>=
+[$slot + BUFCACHE_SLOT_BLOCKNO_OFF].o = BUFCACHE_SLOT_FREE;
+[$slot + BUFCACHE_SLOT_DIRTY_OFF].bu = 0;
+[$slot + BUFCACHE_SLOT_REF_OFF].bu = 0;
+[$slot + BUFCACHE_SLOT_PIN_OFF].bu = 0;
+
+@ The pool takes $4096\times4112$ bytes, about 16 megabytes, from
+|BufCacheSlotsAddr| up. A {\it hint table\/} remembers, for each block number
+modulo 1024, the slot where such a block was last found, so that most lookups
+need no search. It lies at |BufCacheHintAddr| and has 1024 entries,
+|BUFCACHE_HINT_ENTRIES|, of one wyde each. The entry for block |b| is entry
+|b & BUFCACHE_HINT_MASK|. It holds one more than the index of the slot that
+last held a block with that remainder, or zero for no hint. A byte would not
+do, since slot indices run up to 4095. The {\it sink\/} at |BufCacheSinkAddr|
+is a block-sized buffer that belongs to no block number; a request that fails
+gets it instead of a slot.
+
+The clock hand |BufCacheClockHand| is the index of the next slot the clock
+examines, |BufCacheUsedSlots| is the high-water mark of the next section, and
+|BufCacheError| is a flag the cache raises when a request fails.
+
+@<Constants@>=
+const BUFCACHE_HINT_ENTRIES = 1024;
+const BUFCACHE_HINT_MASK = 1023;
+
+@<Kernel data@>=
+loc BufCacheSlotsAddr;
+reserve BUFCACHE_SLOTS * BUFCACHE_SLOT_STRIDE;
+loc BufCacheHintAddr;
+reserve BUFCACHE_HINT_ENTRIES * 2;
+loc BufCacheSinkAddr;
+reserve BLOCK_SIZE;
+loc BufCacheCellsAddr;
+octa BufCacheClockHand 0;
+octa BufCacheUsedSlots 0;
+octa BufCacheError 0;
+
+@ Two rules govern this state. The first is the rule of the {\it high-water
+mark\/}@^high-water mark@>. Slots are taken into use in order of their index,
+so the slots in use since the cache was last emptied are always a prefix of
+the pool, slots 0 through |BufCacheUsedSlots - 1|. We call them the {\it
+admitted\/} slots. A slot past the mark is free, whatever its header still
+says, and nothing ever reads it: lookup, flush and the search for a victim all
+stop at the mark. With 12 slots admitted, slot 12 is the next one a miss takes
+and slots 12 through 4095 are never looked at. So the cache is emptied by
+setting the mark to zero, and its cost does not grow with the pool.
+
+The second is the rule of {\it failure\/}. A block can fail to arrive: its
+number can lie outside the device, every slot can be unavailable, or the
+device can refuse a read. Then the cache must not publish a slot under that
+block's number, since the slot's bytes would be whatever it held before. Nor
+may it return zero, because its callers index into what they get without
+looking. So a failed request returns the sink, filled with zeros, and sets
+|BufCacheError| to 1. Stores into the sink go nowhere, and the operations that
+look a block up later find no slot for it and do nothing. The flag is sticky:
+the cache sets it and never clears it. The filesystem clears it before an
+operation begins and checks it before the operation succeeds or makes its
+changes permanent, so that a failure anywhere along the way reaches the
+caller.
+
+@ |BufCacheInit| empties the cache. It puts the clock hand on slot 0 and the
+mark at zero, and by the rule of the high-water mark that frees every slot at
+once. The slots' data needs no clearing either, because a miss reads the block
+from the device into its slot before any caller sees it. It clears the hint
+table too, 256 stores whatever the size of the pool, though correctness does
+not need that, since every hint is checked before it is believed.
+
+@<Procedures@>=
+def BufCacheInit():
+  register $addr, $end, $tmp;
+  [&BufCacheClockHand].o = 0;
+  [&BufCacheUsedSlots].o = 0;
+  $addr = BufCacheHintAddr;
+  $end = BufCacheHintAddr + BUFCACHE_HINT_ENTRIES * 2;
+  Forget:
+  [$addr].o = 0;
+  $addr = $addr + 8;
+  $tmp = $addr cmp $end;
+  goto Forget if $tmp is nonzero;
+  return;
+end
+
+@ |BufCacheGet($blockNo)| returns the address of the data of block |$blockNo|
+in the cache. A block number outside the device fails at once. Otherwise we
+look the block up with |BufCacheLookupSlot|. On a {\it hit\/} we set the
+slot's reference bit and return its data. On a {\it miss\/} we ask
+|BufCacheChooseVictim| for a slot to reuse; the slot comes back unpinned,
+clean and ready to take a new block. We read the block into it and stamp the
+header with the block number, a clear dirty bit and a set reference bit. The
+caller gets the same kind of address either way.
+
+There are two more ways for a miss to fail. When no slot can be given up,
+|BufCacheChooseVictim| returns |BUFCACHE_ADDR_INVALID|. When the device refuses
+the read, it has transferred nothing, and the slot still holds the old block's
+bytes under the old block's number. That block is clean, since the victim was
+written back before it was handed out, so we lose nothing by dropping it: we
+mark the slot free, clean and unreferenced, and fail. Both cases end, by the
+rule of failure, at the sink.
+
+@<Procedures@>=
+def BufCacheGet($blockNo) -> $data:
+  register $slot, $err, $end, $tmp;
+
+  goto Fail if $blockNo is neg;
+  $tmp = $blockNo cmp NUM_BLOCKS;
+  goto Fail if $tmp is nonneg;
+
+  $slot = call BufCacheLookupSlot($blockNo);
+  goto Miss if $slot is zero;
+
+  $tmp = 1;
+  [$slot + BUFCACHE_SLOT_REF_OFF].bu = $tmp;
+  $data = $slot + BUFCACHE_SLOT_DATA_OFF;
+  return $data;
+
+  Miss:
+  $slot = call BufCacheChooseVictim();
+  goto Fail if $slot is zero;
+
+  $data = $slot + BUFCACHE_SLOT_DATA_OFF;
+  $err = call BlockBackendRead($blockNo, $data);
+  goto ReadFailed if $err is nonzero;
+
+  [$slot + BUFCACHE_SLOT_BLOCKNO_OFF].o = $blockNo;
+
+  $tmp = 0;
+  [$slot + BUFCACHE_SLOT_DIRTY_OFF].bu = $tmp;
+
+  $tmp = 1;
+  [$slot + BUFCACHE_SLOT_REF_OFF].bu = $tmp;
+
+  $data = $slot + BUFCACHE_SLOT_DATA_OFF;
+  return $data;
+
+  ReadFailed:
+  @<Stamp |$slot| free@>
+
+  @<Raise the error flag and hand back a zeroed sink@>
+end
+
+@ We zero the sink on every failure, so that no caller reads what an earlier
+failed caller stored into it. Failures are rare, and 512 stores are a small
+price.
+
+@<Raise the error flag and hand back a zeroed sink@>=
+Fail:
+$tmp = 1;
+[&BufCacheError].o = $tmp;
+$data = BufCacheSinkAddr;
+$end = $data + BLOCK_SIZE;
+SinkZero:
+$tmp = $data cmp $end;
+goto SinkDone if $tmp is zero;
+[$data].o = 0;
+$data = $data + 8;
+goto SinkZero;
+SinkDone:
+$data = BufCacheSinkAddr;
+return $data;
+
+@ |BufCacheLookupSlot($blockNo)| returns the address of the slot that holds the
+block, or |BUFCACHE_ADDR_INVALID| if no slot does. It tries the hint first. A
+hint is only a guess, so we check it against the slot's header, and a wrong
+guess costs a load or two before we fall back to a scan of the admitted slots.
+A scan that finds the block records the slot in the hint table for next time.
+
+Because every hint is checked before it is believed, nothing ever needs to
+correct one. When a slot is reused for another block, or two blocks share an
+entry, the old hint fails its check. Without the hint, the blocks fetched most
+often would each cost a scan of up to 4096 slots on every request.
+
+@<Procedures@>=
+def BufCacheLookupSlot($blockNo) -> $slot:
+  register $i, $tmp, $word, $hint, $idx, $used;
+
+  @<Take the hinted slot if it still holds this block@>
+  @<Scan the admitted slots for the block@>
+  @<Record the found slot in the hint table@>
+end
+
+@ The hint entry is the wyde at |BufCacheHintAddr + 2(b & 1023)|. If it is
+nonzero it names slot |hint - 1|, and we take that slot only if it is admitted
+and its header holds the block.
+
+@<Point |$hint| at the block's hint entry@>=
+$hint = $blockNo & BUFCACHE_HINT_MASK;
+$hint = $hint 2addu BufCacheHintAddr;
+
+@<Take the hinted slot if it still holds this block@>=
+@<Point |$hint| at the block's hint entry@>
+$idx = [$hint].wu;
+goto Scan if $idx is zero;
+
+$used = [&BufCacheUsedSlots].o;
+$tmp = $idx cmp $used;
+goto Scan if $tmp is pos;
+
+$i = $idx - 1;
+@<Point |$slot| at slot |$i|@>
+$word = [$slot + BUFCACHE_SLOT_BLOCKNO_OFF].o;
+$tmp = $word cmp $blockNo;
+goto Found if $tmp is zero;
+
+Scan:
+
+@ The scan compares the block number of each admitted slot, from slot 0 up to
+the mark, with the request. By the rule of the high-water mark no slot past the
+mark can hold the block, so a miss costs one pass over the admitted slots and
+no more.
+
+@<Scan the admitted slots for the block@>=
+$used = [&BufCacheUsedSlots].o;
+$i = 0;
+
+Loop:
+$tmp = $i cmp $used;
+goto Miss if $tmp is nonneg;
+
+@<Point |$slot| at slot |$i|@>
+$word = [$slot + BUFCACHE_SLOT_BLOCKNO_OFF].o;
+
+$tmp = $word cmp $blockNo;
+goto ScanFound if $tmp is zero;
+
+$i = $i + 1;
+goto Loop;
+
+Miss:
+$slot = BUFCACHE_ADDR_INVALID;
+return $slot;
+
+ScanFound:
+
+@ A scan that finds the block writes one more than the slot's index into the
+hint entry. A hit by the hint arrives at |Found| directly, with nothing to
+write.
+
+Only a scan writes a hint; a miss in |BufCacheGet| does not. Suppose we ask
+for block 5000 three times, with 12 slots admitted and none of them holding
+it. Its hint entry is $5000 \bmod 1024 = 904$, the wyde at |BufCacheHintAddr|
++ 1808. The first lookup finds the entry zero, scans slots 0 through 11 and
+misses, and |BufCacheGet| reads the block into slot 12, the next slot past the
+mark. The second lookup also finds the entry zero, scans, matches at slot 12
+and writes 13 into the entry. The third lookup reads the entry, goes straight
+to slot 12 and confirms the block number with one load. Block 6024 has the
+same entry, so a lookup of 6024 while the entry names slot 12 sees the wrong
+block number there and scans. If that scan finds block 6024, the entry then
+names its slot, and the next lookup of block 5000 scans again.
+
+@<Record the found slot in the hint table@>=
+@<Point |$hint| at the block's hint entry@>
+$idx = $i + 1;
+[$hint].wu = $idx;
+
+Found:
+return $slot;
+
+@ |BufCacheChooseVictim| returns a slot for a miss to fill. While the pool has
+slots past the mark it takes the first of them. Once all 4096 are admitted it
+runs the clock. The slot it returns is never pinned, and never dirty: a dirty
+candidate is written back first, and one that cannot be written back is passed
+over. If no slot qualifies, it returns |BUFCACHE_ADDR_INVALID| when the device
+refused a write-back on the way, and stops the kernel when every candidate was
+pinned.
+
+@<Procedures@>=
+def BufCacheChooseVictim() -> $slot:
+  register $i, $tmp, $ref, $used, $block, $dirty, $dataAddr, $pin, $skips, $ioFail, $err;
+
+  @<Claim a slot past the mark if the pool still has one@>
+  @<Walk the clock hand, clearing reference bits as it goes@>
+  @<Write the chosen slot back if dirty, then advance the hand@>
+  @<Skip a pinned or unwritable slot, and fail if none is left@>
+end
+
+@ The slot at the mark is free by the rule of the high-water mark, but its
+header may still hold what it held before the cache was last emptied: a block
+number, a dirty bit, a pin. None of that may carry over, since those bytes are
+owed to nobody. So we stamp the slot free, clean, unreferenced and unpinned,
+move the mark past it, and return it, with no write-back. The clock hand stays
+where it is.
+
+A slot freed inside the admitted prefix, by a failed read or by
+|BufCacheDiscard|, is not sought out here. Its reference bit is clear, so the
+clock takes it when the hand reaches it.
+
+@<Claim a slot past the mark if the pool still has one@>=
+$i = [&BufCacheUsedSlots].o;
+$tmp = $i cmp BUFCACHE_SLOTS;
+goto ClockScan if $tmp is nonneg;
+
+@<Point |$slot| at slot |$i|@>
+@<Stamp |$slot| free@>
+$used = $i + 1;
+[&BufCacheUsedSlots].o = $used;
+return $slot;
+
+@ The hand starts where the last search left it. At each slot it either finds
+the reference bit clear and offers the slot as the candidate, or clears the bit
+and moves on, wrapping from slot 4095 to slot 0. Nothing else runs while the
+hand moves, so a bit it clears stays clear, and after one full sweep every
+slot the hand reaches is a candidate.
+
+@<Walk the clock hand, clearing reference bits as it goes@>=
+ClockScan:
+$i = [&BufCacheClockHand].o;
+$skips = 0;
+$ioFail = 0;
+
+ClockLoop:
+@<Point |$slot| at slot |$i|@>
+$ref = [$slot + BUFCACHE_SLOT_REF_OFF].bu;
+goto ClockTake if $ref is zero;
+
+[$slot + BUFCACHE_SLOT_REF_OFF].bu = 0;
+$skips = 0;
+goto ClockNext;
+
+@ A candidate that is pinned is passed over, as the pin requires. A clean one
+is taken at once. A dirty one is written back to the device first, so that a
+miss never reads a block into a slot whose bytes were still owed to the device,
+and its dirty bit is cleared. If the device refuses the write, the slot keeps
+its block and its dirty bit, so the data is not lost, and it too is passed
+over. The slot we return leaves the hand one past it.
+
+@<Write the chosen slot back if dirty, then advance the hand@>=
+ClockTake:
+$pin = [$slot + BUFCACHE_SLOT_PIN_OFF].bu;
+goto SkipPinned if $pin is nonzero;
+
+$dirty = [$slot + BUFCACHE_SLOT_DIRTY_OFF].bu;
+goto AdvanceHand if $dirty is zero;
+
+$block = [$slot + BUFCACHE_SLOT_BLOCKNO_OFF].o;
+$dataAddr = $slot + BUFCACHE_SLOT_DATA_OFF;
+$err = call BlockBackendWrite($block, $dataAddr);
+goto SkipUnwritable if $err is nonzero;
+
+$dirty = 0;
+[$slot + BUFCACHE_SLOT_DIRTY_OFF].bu = $dirty;
+
+AdvanceHand:
+$i = $i + 1;
+$tmp = $i cmp BUFCACHE_SLOTS;
+goto AdvanceWrap if $tmp is zero;
+goto AdvanceStore;
+
+AdvanceWrap:
+$i = 0;
+
+AdvanceStore:
+[&BufCacheClockHand].o = $i;
+return $slot;
+
+@ The hand makes at most two sweeps, since after the first no reference bit
+is left to clear. A slot passed over sends the hand on to the next slot, and
+we count the slots passed over, pinned and unwritable alike. The count starts
+again whenever the hand clears a reference bit, since the slot it spared
+becomes a candidate when the hand comes round. So the count reaches
+|BUFCACHE_SLOTS| only when the hand has offered every slot in turn and passed
+over each one, and then the search ends. If any write-back failed on the way,
+the device is to blame. We leave the hand where it stopped and return
+|BUFCACHE_ADDR_INVALID|, and by the rule of failure the request ends at the
+sink.
+
+If only pins were passed over, every slot of the pool was pinned. The
+filesystem pins at most 576 blocks at a time ({\it The journal\/} sets that
+bound), far fewer than 4096, so this cannot happen unless the filesystem has
+lost count of its pins. Returning a pinned slot would let its block reach the
+device too early, so we stop instead: |NnfsTxnHalt| records
+|HALT_NNFS_PIN_EXHAUSTED| with the hand and |BUFCACHE_SLOTS| and halts the
+kernel.
+
+@<Skip a pinned or unwritable slot, and fail if none is left@>=
+SkipUnwritable:
+$ioFail = 1;
+
+SkipPinned:
+$skips = $skips + 1;
+$tmp = $skips cmp BUFCACHE_SLOTS;
+goto PinExhausted if $tmp is nonneg;
+
+ClockNext:
+$i = $i + 1;
+$tmp = $i cmp BUFCACHE_SLOTS;
+goto ClockLoop if $tmp is nonzero;
+$i = 0;
+goto ClockLoop;
+
+PinExhausted:
+goto NoVictim if $ioFail is nonzero;
+call NnfsTxnHalt(HALT_NNFS_PIN_EXHAUSTED, $i, BUFCACHE_SLOTS);
+
+NoVictim:
+[&BufCacheClockHand].o = $i;
+$slot = BUFCACHE_ADDR_INVALID;
+return $slot;
+
+@ Five small operations look a block up and change its slot's header. Four
+set or clear one flag byte, and |BufCacheDiscard| returns the slot to its free
+state. None of them sets the reference bit, and none of them fails: if the
+block is not in the cache they do nothing. Their callers have just fetched the
+block, so a block that is not there is one whose |BufCacheGet| failed and
+handed back the sink, and |BufCacheError| already says so.
+
+|BufCacheMarkDirty| sets the dirty bit of a block its caller has changed, and
+|BufCacheMarkClean| clears it. The filesystem calls |BufCacheMarkClean| when
+it has itself written a block to its place on the device, so that the cache
+does not write it again.
+
+@<Procedures@>=
+def BufCacheMarkDirty($blockNo):
+  register $slot;
+
+  $slot = call BufCacheLookupSlot($blockNo);
+  goto Done if $slot is zero;
+  [$slot + BUFCACHE_SLOT_DIRTY_OFF].bu = 1;
+
+  Done:
+  return;
+end
+
+def BufCacheMarkClean($blockNo):
+  register $slot;
+
+  $slot = call BufCacheLookupSlot($blockNo);
+  goto Done if $slot is zero;
+  [$slot + BUFCACHE_SLOT_DIRTY_OFF].bu = 0;
+
+  Done:
+  return;
+end
+
+@ The other three serve the filesystem's {\it journal\/}, which makes the
+changes of one operation reach the disk all together or not at all, even
+across a crash. The blocks that describe the files, and the new blocks an
+operation fills, join a {\it transaction\/}. The journal writes them to the
+device itself, in an order of its own, when the transaction {\it commits\/},
+and until then none of them may reach its place on the device. Eviction
+would break that rule by writing a dirty block back whenever its slot is
+reused. So a block is pinned@^pinned block@> by |BufCachePin| when it joins
+an open transaction, and unpinned by |BufCacheUnpin| once the transaction is
+done with it; a pinned slot is never a victim. {\it The journal\/} tells the
+rest.
+
+When a transaction is abandoned, the blocks it changed must go back to what
+the device holds, and the cheapest way to undo a change made in place is to
+forget it. |BufCacheDiscard| returns the block's slot to the free state, dirty
+bit, pin and all, so the next |BufCacheGet| reads the block afresh. That is
+sound only for a block whose device copy is current apart from the abandoned
+changes, and |BufCacheMarkClean| is how the journal keeps it so.
+
+@<Procedures@>=
+def BufCachePin($blockNo):
+  register $slot;
+
+  $slot = call BufCacheLookupSlot($blockNo);
+  goto Done if $slot is zero;
+  [$slot + BUFCACHE_SLOT_PIN_OFF].bu = 1;
+
+  Done:
+  return;
+end
+
+def BufCacheUnpin($blockNo):
+  register $slot;
+
+  $slot = call BufCacheLookupSlot($blockNo);
+  goto Done if $slot is zero;
+  [$slot + BUFCACHE_SLOT_PIN_OFF].bu = 0;
+
+  Done:
+  return;
+end
+
+def BufCacheDiscard($blockNo):
+  register $slot;
+
+  $slot = call BufCacheLookupSlot($blockNo);
+  goto Done if $slot is zero;
+
+  @<Stamp |$slot| free@>
+
+  Done:
+  return;
+end
+
+@ |BufCacheFlush| writes every dirty block back and clears its dirty bit. It
+walks the admitted slots only, by the rule of the high-water mark, and skips
+free and clean ones; a clean block stays in the cache for whoever wants it
+next. It need not look at the pin byte, since it is called only between
+operations of the filesystem, when no transaction is open. A write the device
+refuses leaves its slot dirty, so that a later flush can try again, and the
+walk goes on. The result is |BLOCK_ERR_OK| if every dirty block reached the
+device, and otherwise the error of the last refused write.
+
+@<Procedures@>=
+def BufCacheFlush() -> $err:
+  register $i, $slot, $block, $dirty, $data, $tmp, $used;
+
+  $err = BLOCK_ERR_OK;
+  $used = [&BufCacheUsedSlots].o;
+  $i = 0;
+
+  Loop:
+  $tmp = $i cmp $used;
+  goto Done if $tmp is nonneg;
+
+  @<Point |$slot| at slot |$i|@>
+  $block = [$slot + BUFCACHE_SLOT_BLOCKNO_OFF].o;
+  $tmp = $block cmp BUFCACHE_SLOT_FREE;
+  goto Advance if $tmp is zero;
+
+  $dirty = [$slot + BUFCACHE_SLOT_DIRTY_OFF].bu;
+  goto Advance if $dirty is zero;
+
+  $data = $slot + BUFCACHE_SLOT_DATA_OFF;
+  $tmp = call BlockBackendWrite($block, $data);
+  goto Refused if $tmp is nonzero;
+
+  $tmp = 0;
+  [$slot + BUFCACHE_SLOT_DIRTY_OFF].bu = $tmp;
+
+  Advance:
+  $i = $i + 1;
+  goto Loop;
+
+  Refused:
+  $err = $tmp;
+  goto Advance;
+
+  Done:
+  return $err;
+end

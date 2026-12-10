@@ -1,0 +1,600 @@
+@* gfx: drawing on the framebuffer.
+
+|gfx| is the drawing library of the pixel-mode track. The device of {\it GUI
+framebuffer and input devices\/} offers little: a process writes pixel bytes
+into |/dev/fb| at a position, and asks with |ioctl| to set a mode and to
+present the frame. Everything a drawing program wants beyond that,
+rectangles, blits and text, is here. It is built on |StdlibFile_OpenPath|,
+|StdlibFile_Write| and |StdlibFile_Ioctl| of |stdlib-file| and on
+|StdlibMem_Malloc| of |stdlib-mem|, so a program includes |stdlib-core|,
+|stdlib-file| and |stdlib-mem| before it. |gfx| includes |font8x16| itself.
+
+Screen drawing starts in a picture in memory, the {\it back buffer\/}, of
+|GFX_WIDTH| by |GFX_HEIGHT| pixels, one byte a pixel in RGB332: three bits
+of red, three of green and two of blue. The drawing routines update memory
+and leave transfer to |GfxPresent|. The library keeps the changed rows in
+one band, from |GfxDirtyY0| to |GfxDirtyY1|. A draw into the back buffer
+widens the band to cover its rows. |GfxPresent| writes the band to |/dev/fb|,
+presents the frame, and empties the band once the device accepts it.
+
+|GfxOpen| allocates the back buffer, opens |/dev/fb| and sets the mode of
+640 by 400 pixels at 8 bits a pixel. |GfxFillRect| fills a rectangle with one
+color, |GfxBlitRows| copies a block of packed pixel bytes, and |GfxBlitMask|
+draws a bitmap of one bit a pixel in one color. |GfxChar| and |GfxStr| draw
+characters in cells of 8 by 16 pixels, and |GfxGlyph| draws one into any
+buffer of pixels, not only the back buffer. |GfxPresent| shows what was
+drawn, and |GfxClose| releases the buffer and the descriptor. |GfxEvtType|,
+|GfxEvtCode|, |GfxEvtX| and |GfxEvtY| take apart an event read from
+|/dev/input|, the device's other half.
+
+The routines that draw into the back buffer clip to the screen. A caller
+may give them a rectangle that hangs off an edge or lies wholly outside, as
+when a window is dragged past the border. They draw the visible part.
+
+@<Program@>=
+include "font8x16.plw";
+@<Declare gfx constants@>
+data $DataBase:
+  @<Reserve gfx static data@>
+end
+@<gfx procedures@>
+
+@ The mode is fixed. The |ioctl| command |SETMODE|, which sets the mode, and
+the event types are those of {\it GUI framebuffer and input devices\/}.
+
+@<Declare gfx constants@>=
+const GFX_WIDTH  = 640;
+const GFX_HEIGHT = 400;
+const GFX_BPP = 8;
+const GFX_BACKBUF_BYTES = GFX_WIDTH * GFX_HEIGHT;
+
+const FB_IOCTL_SETMODE = 11;
+
+const EVT_TYPE_KEYDOWN    = 1;
+const EVT_TYPE_MOUSEMOVE  = 3;
+const EVT_TYPE_BUTTONDOWN = 4;
+const EVT_TYPE_BUTTONUP   = 5;
+
+@<Reserve gfx static data@>=
+byte GfxFbPath "/dev/fb", 0;
+octa GfxFd 0;
+octa GfxBackBuf 0;
+octa GfxDirtyY0 0;
+octa GfxDirtyY1 0;
+greg $GfxGlyphCell[FONT_GLYPH_BYTES * 8];
+
+@ The band is empty when |GfxDirtyY0| is greater than |GfxDirtyY1|.
+|GfxResetDirty| empties it by setting them to |GFX_HEIGHT| and $-1$, so that
+the first row added makes both equal to that row.
+
+@<gfx procedures@>=
+def GfxResetDirty():
+  register $y0, $y1;
+  $y0 = GFX_HEIGHT;
+  $y1 = -1;
+  [&GfxDirtyY0].o = $y0;
+  [&GfxDirtyY1].o = $y1;
+  return;
+end
+
+@ Clipping is the same question on either axis, so one routine answers it. An
+extent of |$len| starting at |$at| against |[0, $limit)| ends at the
+returned coordinate, exclusive, and the caller starts at |$at| or at 0 when
+|$at| is negative. An extent that shows nothing returns 0, so a loop running
+from that start up to that end does not run at all.
+
+The one trap is the sum. A positive start plus an enormous length wraps
+negative, which means the extent runs past the limit; a negative start plus any
+length cannot wrap, and a negative sum there means the extent ended before 0.
+
+@<gfx procedures@>=
+def GfxClipEnd($at, $len, $limit) -> $end:
+  register $tmp;
+
+  $end = 0;
+  goto Done if $len is nonpos;
+  $tmp = $at cmp $limit;
+  goto Done if $tmp is nonneg;
+
+  $end = $at + $len;
+  goto InRange if $end is nonneg;
+  $end = 0;
+  goto Done if $at is neg;
+  $end = $limit;
+  InRange:
+  $tmp = $end cmp $limit;
+  $end = $limit if $tmp is pos;
+  Done:
+  return $end;
+end
+
+@ |GfxExtendDirty| widens the band to cover the visible part of the rows
+from |$y| up to |$y+$h|, so that |GfxPresent| never writes from outside
+the back buffer. Rows that are all off the screen leave the band alone.
+
+@<gfx procedures@>=
+def GfxExtendDirty($y, $h):
+  register $y0, $y1, $curY0, $curY1, $tmp;
+
+  $y1 = call GfxClipEnd($y, $h, GFX_HEIGHT);
+  goto Done if $y1 is zero;
+  $y1 = $y1 - 1;
+  $y0 = $y;
+  $y0 = 0 if $y0 is neg;
+
+  $curY0 = [&GfxDirtyY0].o;
+  $tmp = $y0 cmp $curY0;
+  $curY0 = $y0 if $tmp is neg;
+  [&GfxDirtyY0].o = $curY0;
+
+  $curY1 = [&GfxDirtyY1].o;
+  $tmp = $y1 cmp $curY1;
+  $curY1 = $y1 if $tmp is pos;
+  [&GfxDirtyY1].o = $curY1;
+  Done:
+  return;
+end
+
+@ |GfxOpen| allocates the back buffer, opens the device, and sets the mode
+with the geometry word the device expects: the width shifted left 40
+bits, the height shifted left 16, and the bits per pixel. The allocation comes
+first because it touches no device, and the descriptor and buffer are stored
+only once all three steps have worked. A failure gives back what the earlier
+steps took and returns $-1$.
+
+@<gfx procedures@>=
+def GfxOpen() -> $fd:
+  register $arg, $tmp, $buf;
+
+  $fd = -1;
+  $buf = call StdlibMem_Malloc(GFX_BACKBUF_BYTES);
+  goto Done if $buf is zero;
+
+  $fd = call StdlibFile_OpenPath(&GfxFbPath, len GfxFbPath, OPEN_RW);
+  goto NoDevice if $fd is neg;
+
+  $arg = GFX_WIDTH;
+  $arg = $arg << 40;
+  $tmp = GFX_HEIGHT;
+  $tmp = $tmp << 16;
+  $arg = $arg + $tmp;
+  $arg = $arg + GFX_BPP;
+  $tmp = call StdlibFile_Ioctl($fd, FB_IOCTL_SETMODE, $arg);
+  goto NoMode if $tmp is nonzero;
+
+  [&GfxFd].o = $fd;
+  [&GfxBackBuf].o = $buf;
+  call GfxResetDirty();
+  Done:
+  return $fd;
+
+  NoMode:
+  call StdlibFile_Close($fd);
+  NoDevice:
+  call StdlibMem_Free($buf);
+  $fd = -1;
+  return $fd;
+end
+
+@ |GfxFillRect| fills |$w| by |$h| pixels at |($x, $y)| with the color
+|$color|, row by row, clipped to the screen. A row is filled eight pixels to
+a store wherever it can be: single bytes up to the first address that is a
+multiple of 8, then whole octabytes of the color repeated eight times, then
+single bytes for what is left. MMIX's octa store clears the low three bits of
+its address, so an octabyte may only be stored at such an address. The
+window server fills the whole desktop with this routine every time it redraws
+the screen.
+
+@<gfx procedures@>=
+def GfxFillRect($x, $y, $w, $h, $color):
+  register $row, $col0, $rowLimit, $colLimit, $buf, $width, $base, $addr, $end, $octas, $tmp;
+
+  $buf = [&GfxBackBuf].o;
+  $width = GFX_WIDTH;
+
+  $octas = $color & #FF;
+  $octas = $octas * #0101010101010101;
+
+  $rowLimit = call GfxClipEnd($y, $h, GFX_HEIGHT);
+  $colLimit = call GfxClipEnd($x, $w, GFX_WIDTH);
+  $col0 = $x;
+  $col0 = 0 if $col0 is neg;
+  $row = $y;
+  $row = 0 if $row is neg;
+  RowLoop:
+  $tmp = $row cmp $rowLimit;
+  goto Done if $tmp is nonneg;
+
+  $base = $row * $width;
+  $base = $base + $buf;
+  $addr = $base + $col0;
+  $end = $base + $colLimit;
+
+  Head:
+  $tmp = $addr cmp $end;
+  goto ColDone if $tmp is nonneg;
+  $tmp = $addr & 7;
+  goto Body if $tmp is zero;
+  [$addr].bu = $color;
+  $addr = $addr + 1;
+  goto Head;
+
+  Body:
+  $tmp = $end - $addr;
+  $tmp = $tmp cmp 8;
+  goto Tail if $tmp is neg;
+  [$addr].o = $octas;
+  $addr = $addr + 8;
+  goto Body;
+
+  Tail:
+  $tmp = $addr cmp $end;
+  goto ColDone if $tmp is nonneg;
+  [$addr].bu = $color;
+  $addr = $addr + 1;
+  goto Tail;
+  ColDone:
+
+  $row = $row + 1;
+  goto RowLoop;
+  Done:
+  call GfxExtendDirty($y, $h);
+  return;
+end
+
+@ |GfxBlitRows| copies |$w| by |$h| pixel bytes from |$src|, where each
+row is exactly |$w| bytes, into the back buffer at |($x, $y)|, clipped
+to the screen. Both loops count in screen coordinates, and the source address
+is worked back from them, so a clipped row still takes its pixels from the
+right column of the source.
+
+A row whose source and destination addresses agree modulo 8 is copied as
+|GfxFillRect| fills: bytes up to the first multiple of 8, then octabytes, then
+the remaining bytes. Any other row is copied a byte at a time.
+
+@<gfx procedures@>=
+def GfxBlitRows($x, $y, $w, $h, $src):
+  register $row, $rowEnd, $col, $col0, $colEnd, $buf, $width, $base, $srcRow, $tmp, $addr, $srcAddr, $byte, $lim;
+
+  $buf = [&GfxBackBuf].o;
+  $width = GFX_WIDTH;
+
+  $rowEnd = call GfxClipEnd($y, $h, GFX_HEIGHT);
+  $colEnd = call GfxClipEnd($x, $w, GFX_WIDTH);
+  $col0 = $x;
+  $col0 = 0 if $col0 is neg;
+  $row = $y;
+  $row = 0 if $row is neg;
+  RowLoop:
+  $tmp = $row cmp $rowEnd;
+  goto RowDone if $tmp is nonneg;
+
+  $base = $row * $width;
+  $base = $base + $buf;
+
+  $tmp = $row - $y;
+  $tmp = $tmp * $w;
+  $srcRow = $src + $tmp;
+  $srcRow = $srcRow - $x;
+
+  $col = $col0;
+  $tmp = $srcRow ^ $base;
+  $tmp = $tmp & 7;
+  goto ColLoop if $tmp is nonzero;
+
+  Head:
+  $tmp = $col cmp $colEnd;
+  goto ColDone if $tmp is nonneg;
+  $addr = $base + $col;
+  $tmp = $addr & 7;
+  goto Body if $tmp is zero;
+  $srcAddr = $srcRow + $col;
+  $byte = [$srcAddr].bu;
+  [$addr].bu = $byte;
+  $col = $col + 1;
+  goto Head;
+
+  Body:
+  $lim = $colEnd - 7;
+  OctaLoop:
+  $tmp = $col cmp $lim;
+  goto ColLoop if $tmp is nonneg;
+  $srcAddr = $srcRow + $col;
+  $byte = [$srcAddr].o;
+  $addr = $base + $col;
+  [$addr].o = $byte;
+  $col = $col + 8;
+  goto OctaLoop;
+
+  ColLoop:
+  $tmp = $col cmp $colEnd;
+  goto ColDone if $tmp is nonneg;
+  $srcAddr = $srcRow + $col;
+  $byte = [$srcAddr].bu;
+  $addr = $base + $col;
+  [$addr].bu = $byte;
+  $col = $col + 1;
+  goto ColLoop;
+  ColDone:
+
+  $row = $row + 1;
+  goto RowLoop;
+  RowDone:
+  call GfxExtendDirty($y, $h);
+  return;
+end
+
+@ |GfxBlitMask| draws a bitmap of one bit a pixel, |$w| by |$h| pixels
+read from |$src|, at |($x, $y)|: in the color |$fg| where a bit is set,
+and leaving the back buffer as it was where a bit is clear. Source rows are
+|$stride| bytes apart, so a caller may draw part of a wider bitmap. Within a
+row the most significant bit of a byte is the leftmost pixel, as in
+|font8x16|.
+
+It is |GfxGlyph| with any bitmap in place of a glyph and no background. A
+wordmark is a shape, not a rectangle, so it is drawn over whatever the
+buffer already holds; and at one bit a pixel the mark of |nnixlogo|, 512 by
+160 pixels, takes 10~KB, where a byte a pixel would take 80~KB.
+
+@<gfx procedures@>=
+def GfxBlitMask($x, $y, $w, $h, $src, $stride, $fg):
+  register $row, $rowEnd, $col, $col0, $colEnd, $buf, $width, $base, $srcRow, $tmp;
+  register $addr, $byte, $shift, $bit, $srcCol;
+
+  $buf = [&GfxBackBuf].o;
+  $width = GFX_WIDTH;
+
+  $rowEnd = call GfxClipEnd($y, $h, GFX_HEIGHT);
+  $colEnd = call GfxClipEnd($x, $w, GFX_WIDTH);
+  $col0 = $x;
+  $col0 = 0 if $col0 is neg;
+  $row = $y;
+  $row = 0 if $row is neg;
+  RowLoop:
+  $tmp = $row cmp $rowEnd;
+  goto RowDone if $tmp is nonneg;
+
+  $base = $row * $width;
+  $base = $base + $buf;
+
+  $tmp = $row - $y;
+  $tmp = $tmp * $stride;
+  $srcRow = $src + $tmp;
+
+  $col = $col0;
+  ColLoop:
+  $tmp = $col cmp $colEnd;
+  goto ColDone if $tmp is nonneg;
+
+  $srcCol = $col - $x;
+  $tmp = $srcCol >> 3;
+  $tmp = $srcRow + $tmp;
+  $byte = [$tmp].bu;
+
+  $tmp = $srcCol & 7;
+  $shift = 7;
+  $shift = $shift - $tmp;
+  $bit = $byte >> $shift;
+  $bit = $bit & 1;
+  goto Skip if $bit is zero;
+
+  $addr = $base + $col;
+  [$addr].bu = $fg;
+  Skip:
+
+  $col = $col + 1;
+  goto ColLoop;
+  ColDone:
+
+  $row = $row + 1;
+  goto RowLoop;
+  RowDone:
+  call GfxExtendDirty($y, $h);
+  return;
+end
+
+@ |GfxGlyph| draws the glyph of the byte |$ch| as 8 by 16 pixels into the
+buffer at |$dst|, whose rows lie |$stride| bytes apart: |$fg| where a bit of
+the font is set and |$bg| elsewhere. Bit~7 of a row's byte is the cell's
+column~0. Nothing is clipped, so the whole cell must lie inside the buffer.
+A terminal that sends its pixels to the window server draws its cells with
+it into a message of its own.
+
+@<gfx procedures@>=
+def GfxGlyph($dst, $stride, $ch, $fg, $bg):
+  register $fontAddr, $row, $rowByte, $col, $bit, $color, $addr, $tmp;
+
+  $fontAddr = FONT_GLYPH_BYTES;
+  $fontAddr = $ch * $fontAddr;
+  $tmp = &Font8x16Data;
+  $fontAddr = $fontAddr + $tmp;
+
+  $row = 0;
+  RowLoop:
+  $tmp = $row cmp FONT_GLYPH_BYTES;
+  goto Done if $tmp is nonneg;
+  $tmp = $fontAddr + $row;
+  $rowByte = [$tmp].bu;
+
+  $col = 0;
+  ColLoop:
+  $tmp = $col cmp 8;
+  goto ColDone if $tmp is nonneg;
+  $bit = 7 - $col;
+  $bit = $rowByte >> $bit;
+  $bit = $bit & 1;
+  $color = $bg;
+  $color = $fg if $bit is nonzero;
+  $addr = $dst + $col;
+  [$addr].bu = $color;
+  $col = $col + 1;
+  goto ColLoop;
+  ColDone:
+
+  $dst = $dst + $stride;
+  $row = $row + 1;
+  goto RowLoop;
+  Done:
+  return;
+end
+
+@ |GfxChar| draws the glyph of |$ch| in the cell at |($x, $y)| of the
+back buffer. A cell wholly on the screen, the usual case, is drawn in place
+by |GfxGlyph|. A cell that hangs off an edge is drawn into |$GfxGlyphCell|
+first and copied by |GfxBlitRows|, which clips it.
+
+@<gfx procedures@>=
+def GfxChar($x, $y, $ch, $fg, $bg):
+  register $dst, $tmp;
+
+  goto Clipped if $x is neg;
+  goto Clipped if $y is neg;
+  $tmp = $x cmp GFX_CELL_X_MAX;
+  goto Clipped if $tmp is pos;
+  $tmp = $y cmp GFX_CELL_Y_MAX;
+  goto Clipped if $tmp is pos;
+
+  $dst = GFX_WIDTH;
+  $dst = $y * $dst;
+  $dst = $dst + $x;
+  $tmp = [&GfxBackBuf].o;
+  $dst = $dst + $tmp;
+  call GfxGlyph($dst, GFX_WIDTH, $ch, $fg, $bg);
+  call GfxExtendDirty($y, FONT_GLYPH_BYTES);
+  return;
+
+  Clipped:
+  call GfxGlyph($GfxGlyphCell, 8, $ch, $fg, $bg);
+  call GfxBlitRows($x, $y, 8, FONT_GLYPH_BYTES, $GfxGlyphCell);
+  return;
+end
+
+@ A cell lies wholly on the screen when its top left corner is at most
+|GFX_CELL_X_MAX| across and |GFX_CELL_Y_MAX| down.
+
+@<Declare gfx constants@>=
+const GFX_CELL_X_MAX = GFX_WIDTH - 8;
+const GFX_CELL_Y_MAX = GFX_HEIGHT - FONT_GLYPH_BYTES;
+
+@ |GfxStr| draws |$len| bytes from |$ptr| as a row of cells from
+|($x, $y)|, each 8 pixels to the right of the one before.
+
+@<gfx procedures@>=
+def GfxStr($x, $y, $ptr, $len, $fg, $bg):
+  register $i, $tmp, $ch, $x2, $addr;
+
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $len;
+  goto Done if $tmp is nonneg;
+
+  $addr = $ptr + $i;
+  $ch = [$addr].bu;
+  $tmp = $i * 8;
+  $x2 = $x + $tmp;
+  call GfxChar($x2, $y, $ch, $fg, $bg);
+
+  $i = $i + 1;
+  goto Loop;
+  Done:
+  return;
+end
+
+@ The back buffer and the device's aperture lay out their rows alike,
+|GFX_WIDTH| bytes apart, so the band of changed rows is one range of bytes in
+both. |GfxPresent| moves the descriptor's position to the band's first row
+with |SETPOS|, then uses one |write| for the whole band. Those two system
+calls transfer the changes. A third call, |PRESENT|, displays the frame,
+and if it succeeds, the library empties the band. When the band is empty,
+|GfxPresent| calls only |PRESENT|. A failed seek, short write or device error
+returns $-1$ and leaves the band pending so the caller can try again.
+
+@<gfx procedures@>=
+def GfxPresent() -> $rc:
+  register $y0, $y1, $tmp, $buf, $width, $fd, $off, $base, $span, $bytes;
+  $rc = -1;
+
+  $y0 = [&GfxDirtyY0].o;
+  $y1 = [&GfxDirtyY1].o;
+  $tmp = $y0 cmp $y1;
+  goto SkipWrite if $tmp is pos;
+
+  $fd = [&GfxFd].o;
+  $buf = [&GfxBackBuf].o;
+  $width = GFX_WIDTH;
+
+  $off = $y0 * $width;
+  $tmp = call StdlibFile_Ioctl($fd, FB_IOCTL_SETPOS, $off);
+  goto Done if $tmp is nonzero;
+
+  $span = $y1 - $y0;
+  $span = $span + 1;
+  $bytes = $span * $width;
+  $base = $off + $buf;
+  $tmp = call StdlibFile_Write($fd, $base, $bytes);
+  $tmp = $tmp cmp $bytes;
+  goto Done if $tmp is nonzero;
+
+  SkipWrite:
+  $fd = [&GfxFd].o;
+  $tmp = call StdlibFile_Ioctl($fd, FB_IOCTL_PRESENT, 0);
+  goto Done if $tmp is nonzero;
+  call GfxResetDirty();
+  $rc = 0;
+  Done:
+  return $rc;
+end
+
+@ @<Declare gfx constants@>=
+const FB_IOCTL_PRESENT = 12;
+const FB_IOCTL_SETPOS  = 13;
+
+@ An event of |/dev/input| is one octabyte: its type in bits 56 to~63, a
+16-bit code in bits 40 to~55, and the pointer's |x| and |y|, 16 bits each,
+in bits 24 to~39 and 8 to~23. A key press carries its character in the code,
+a button press or release its button number, and every pointer event the
+position. Each field has a procedure that extracts it.
+
+@<gfx procedures@>=
+def GfxEvtType($ev) -> $type:
+  $type = $ev >> 56;
+  $type = $type & #FF;
+  return $type;
+end
+
+def GfxEvtCode($ev) -> $code:
+  register $mask;
+  $mask = #FFFF;
+  $code = $ev >> 40;
+  $code = $code & $mask;
+  return $code;
+end
+
+def GfxEvtX($ev) -> $x:
+  register $mask;
+  $mask = #FFFF;
+  $x = $ev >> 24;
+  $x = $x & $mask;
+  return $x;
+end
+
+def GfxEvtY($ev) -> $y:
+  register $mask;
+  $mask = #FFFF;
+  $y = $ev >> 8;
+  $y = $y & $mask;
+  return $y;
+end
+
+@ |GfxClose| gives the back buffer to the heap allocator and closes the
+framebuffer descriptor when the caller finishes drawing.
+
+@<gfx procedures@>=
+def GfxClose():
+  register $fd, $buf;
+  $fd = [&GfxFd].o;
+  $buf = [&GfxBackBuf].o;
+  call StdlibMem_Free($buf);
+  call StdlibFile_Close($fd);
+  return;
+end

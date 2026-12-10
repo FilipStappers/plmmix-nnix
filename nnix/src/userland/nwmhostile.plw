@@ -1,0 +1,201 @@
+@* nwmhostile — a client that asks for what it may not have.
+
+The |nwm-hostile| smoke's client. It makes one window and paints it, then sends
+message after message that must be refused: window ids that do not exist, sizes
+past the limits, blits with negative or wrapping geometry, rectangles crossing
+the window's edge, and lengths that do not match. None of it may leave a mark.
+Then it makes a second window and paints that, which shows that |nwm| is still
+in step and that the bad creates used up no slot, and tries a third, which the
+two-window limit refuses. The frame check reads the result.
+
+@<Program@>=
+@<Declare nwmhostile constants@>
+data $DataBase:
+  @<Reserve nwmhostile static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-socket.plw";
+include "nwm-protocol.plw";
+@<Define nwmhostile procedures@>
+
+@ The refused paint is |NH_BAD| and the good one |NH_GOOD|, so a pixel in the
+frame says which it came from. The buffer holds a header and the largest blit
+sent here, 65 by 65 pixels, which is over the limit of one message.
+
+@<Declare nwmhostile constants@>=
+const SYS_HALT = 0;
+const NH_SIZE = 16;
+const NH_PIXELS = NH_SIZE * NH_SIZE;
+const NH_GOOD = #E0;
+const NH_SECOND = #1C;
+const NH_BAD = #03;
+const NH_BUF_BYTES = 4400;
+const NH_PAYLOAD = 24;
+const NH_PIXELS_OFF = 56;
+const NH_HUGE_BLIT = 4225;
+const NH_NO_ID = 3;
+const NH_FAR_ID = 99;
+
+@<Reserve nwmhostile static data@>=
+octa NhPad 0;
+greg $NhBuf[NH_BUF_BYTES];
+
+@ |NhSend| fills in the header for a payload already in place and writes the
+frame. |NhCreate|, |NhTitle| and |NhBlit| put a payload in place first.
+
+@<Define nwmhostile procedures@>=
+def NhSend($fd, $op, $win, $len):
+  register $total;
+  [$NhBuf + NWM_HDR_OP_OFF].o = $op;
+  [$NhBuf + NWM_HDR_WINID_OFF].o = $win;
+  [$NhBuf + NWM_HDR_LEN_OFF].o = $len;
+  $total = $len + NWM_HEADER_BYTES;
+  call NwmWriteFull($fd, $NhBuf, $total);
+  return;
+end
+
+def NhCreate($fd, $ncW, $ncH):
+  [$NhBuf + NH_PAYLOAD].o = $ncW;
+  [$NhBuf + 32].o = $ncH;
+  call NhSend($fd, WIN_CREATE, 0, 16);
+  return;
+end
+
+def NhBlit($fd, $win, $nbX, $nbY, $nbW, $nbH, $bytes):
+  register $len;
+  [$NhBuf + NH_PAYLOAD].o = $nbX;
+  [$NhBuf + 32].o = $nbY;
+  [$NhBuf + 40].o = $nbW;
+  [$NhBuf + 48].o = $nbH;
+  $len = $bytes + 32;
+  call NhSend($fd, WIN_BLIT, $win, $len);
+  return;
+end
+
+@ A title frame whose stated text length is |$text| and whose payload holds
+|$bytes| bytes after that length.
+
+@<Define nwmhostile procedures@>=
+def NhTitle($fd, $win, $text, $bytes):
+  register $len;
+  [$NhBuf + NH_PAYLOAD].o = $text;
+  $len = $bytes + 8;
+  call NhSend($fd, WIN_TITLE, $win, $len);
+  return;
+end
+
+def NhPaint($val, $npN):
+  register $i, $tmp, $addr;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $npN;
+  goto Done if $tmp is nonneg;
+  $addr = $NhBuf + NH_PIXELS_OFF;
+  $addr = $addr + $i;
+  [$addr].bu = $val;
+  $i = $i + 1;
+  goto Loop;
+  Done:
+  return;
+end
+
+@ No such window: ids 0 and 3, a far one, and a negative one, on each op that
+takes an id.
+
+@<Define nwmhostile procedures@>=
+def NhBadIds($fd):
+  register $m1;
+  $m1 = -1;
+  call NhTitle($fd, 0, 2, 2);
+  call NhTitle($fd, NH_NO_ID, 2, 2);
+  call NhTitle($fd, $m1, 2, 2);
+  call NhBlit($fd, 0, 0, 0, 1, 1, 1);
+  call NhBlit($fd, NH_NO_ID, 0, 0, 1, 1, 1);
+  call NhBlit($fd, $m1, 0, 0, 1, 1, 1);
+  call NhSend($fd, WIN_DESTROY, 0, 0);
+  call NhSend($fd, WIN_DESTROY, NH_NO_ID, 0);
+  call NhSend($fd, WIN_DESTROY, NH_FAR_ID, 0);
+  call NhSend($fd, WIN_DESTROY, $m1, 0);
+  return;
+end
+
+@ Sizes no window may have, on both axes.
+
+@<Define nwmhostile procedures@>=
+def NhBadCreates($fd):
+  register $m1, $big;
+  $m1 = -1;
+  $big = 1;
+  $big = $big << 32;
+  call NhCreate($fd, 321, 1);
+  call NhCreate($fd, 1, 193);
+  call NhCreate($fd, 0, NH_SIZE);
+  call NhCreate($fd, NH_SIZE, 0);
+  call NhCreate($fd, $m1, $m1);
+  call NhCreate($fd, $big, $big);
+  return;
+end
+
+@ Blits on the real window that must each be refused whole: negative origins
+and sizes, a product that wraps to nothing, rectangles crossing the right and
+bottom edges, one larger than a message may carry, and lengths that do not
+match the geometry.
+
+@<Define nwmhostile procedures@>=
+def NhBadBlits($fd):
+  register $m1, $big, $far;
+  $m1 = -1;
+  $big = 1;
+  $big = $big << 32;
+  $far = 1;
+  $far = $far << 62;
+
+  call NhBlit($fd, 1, $m1, 0, 2, 1, 2);
+  call NhBlit($fd, 1, 0, $m1, 1, 2, 2);
+  call NhBlit($fd, 1, 0, 0, $m1, $m1, 1);
+  call NhBlit($fd, 1, 0, 0, $big, $big, 0);
+  call NhBlit($fd, 1, 15, 0, 2, 1, 2);
+  call NhBlit($fd, 1, 0, 15, 1, 2, 2);
+  call NhBlit($fd, 1, $far, 0, 1, 1, 1);
+  call NhBlit($fd, 1, 0, $far, 1, 1, 1);
+  call NhBlit($fd, 1, 0, 0, 65, 65, NH_HUGE_BLIT);
+  call NhBlit($fd, 1, 0, 0, 2, 2, 1);
+  call NhBlit($fd, 1, 0, 0, 1, 1, 2);
+  call NhTitle($fd, 1, 1000, 8);
+  call NhTitle($fd, 1, $m1, 8);
+  return;
+end
+
+@ @<Define nwmhostile procedures@>=
+def ProgramMain():
+  register $fd, $tmp;
+
+  $fd = call StdlibSocket_Socket();
+  $tmp = call StdlibSocket_Connect($fd, NWM_PORT);
+
+  call NhCreate($fd, NH_SIZE, NH_SIZE);
+  call NhPaint(NH_GOOD, NH_PIXELS);
+  call NhBlit($fd, 1, 0, 0, NH_SIZE, NH_SIZE, NH_PIXELS);
+
+  call NhPaint(NH_BAD, NH_HUGE_BLIT);
+  call NhBadIds($fd);
+  call NhBadCreates($fd);
+  call NhBadBlits($fd);
+
+  call NhCreate($fd, NH_SIZE, NH_SIZE);
+  call NhPaint(NH_SECOND, NH_PIXELS);
+  call NhBlit($fd, 2, 0, 0, NH_SIZE, NH_SIZE, NH_PIXELS);
+
+  call NhCreate($fd, NH_SIZE, NH_SIZE);
+  call NhPaint(NH_BAD, NH_PIXELS);
+  call NhBlit($fd, NH_NO_ID, 0, 0, NH_SIZE, NH_SIZE, NH_PIXELS);
+
+  call StdlibFile_Close($fd);
+  call StdlibCore_Exit(0);
+  return;
+end

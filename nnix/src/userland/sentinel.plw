@@ -1,0 +1,42 @@
+@* sentinel — a program whose register looks like a test's.
+
+The |hook-sentinel| smoke's program. The test harness tells a trap meant for
+it from any other by the value of |rBB|, and at an interrupt |rBB| is whatever
+the interrupted program left in |$255|. So a program that happens to hold a
+value the harness is watching for must get no special treatment: it spins with
+that value in |$255| across many timer ticks and must still reach its end.
+
+@<Program@>=
+@<Declare sentinel constants@>
+data $DataBase:
+  byte SnOk "sentinel ok", 10, 0;
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+@<Define sentinel procedures@>
+
+@ The value is the one the harness's timer check looks for. The rounds take
+far longer than the timer's quantum of a thousand cycles.
+
+@<Declare sentinel constants@>=
+const SYS_HALT = 0;
+const SN_VALUE = 20;
+const SN_ROUNDS = 20000;
+
+@ @<Define sentinel procedures@>=
+def ProgramMain():
+  register $i;
+
+  $i = SN_ROUNDS;
+  Spin:
+  $255 = SN_VALUE;
+  $i = $i - 1;
+  goto Spin if $i is pos;
+
+  call StdlibCore_Puts(&SnOk, len SnOk);
+  call StdlibCore_Exit(0);
+  return;
+end

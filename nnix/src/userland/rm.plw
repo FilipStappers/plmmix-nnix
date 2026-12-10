@@ -1,0 +1,9 @@
+@ |rm| removes the name with |Unlink|. The file itself goes when its last name
+and its last open descriptor are gone.
+
+@<Program@>=
+include "nametools.plw";
+def NameCall($path, $len) -> $rc:
+  $rc = call StdlibPath_Unlink($path, $len);
+  return $rc;
+end

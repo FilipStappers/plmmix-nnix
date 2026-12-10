@@ -1,0 +1,9 @@
+@ |rmdir| removes the directory with |Rmdir|; the kernel refuses a directory
+that still holds entries.
+
+@<Program@>=
+include "nametools.plw";
+def NameCall($path, $len) -> $rc:
+  $rc = call StdlibPath_Rmdir($path, $len);
+  return $rc;
+end

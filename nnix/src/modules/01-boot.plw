@@ -1,0 +1,316 @@
+@* Boot entry sequence.
+
+When the simulator has loaded the kernel image into memory, it starts it at
+|main|. Nothing about the machine is the kernel's yet. The special registers
+that route traps, translate addresses and mask interrupts hold nothing the
+kernel has put there, no device is armed, and no process exists:
+|CurrentPid| is $-1$. Much of the kernel's state needs no work, because the
+loaded image already holds it. Every frame of the pool reads free, every
+process slot past pid~1 reads |PS_FREE|, and every table whose empty state is
+all zeros is empty.
+
+Boot does the rest, in an order set by what each piece needs from the pieces
+before it. It installs the special registers, so that a trap lands in the
+kernel's handlers and a virtual address is translated through pid~0's page
+table. It arms the terminal and the input device, when the simulator provides
+them, and prints a banner. It looks for a disk; a machine without one has
+nothing to boot, and stops in the halt loop. It brings up the storage stack on
+the disk: the buffer cache, the descriptor and mount tables, the mounted
+volume, and the three standard descriptors. Last, it makes pid~0 the running
+process, loads |/init| into it with exec, and starts it. From then on the
+kernel runs only when a trap brings it in.
+
+@ Boot, like the trap handlers, does its work in |$t| and the three scratch
+registers |$state_addr|, |$trap_word| and |$trap_tmp|, and in one register of
+its own: |$boot_msg|, which is |$1|.
+
+@<Register aliases@>=
+register $boot_msg = $1;
+
+@ The code at |main| installs the registers, arms the devices and prints the
+banner, and then jumps to |BootFromDisk| for the rest.
+
+@<Boot entry sequence@>=
+main:
+  BootEntry:
+  @<Smoke hook: disarm the hooks at boot@>
+  @<Install the kernel's special registers@>
+  @<Arm the terminal and the input device, if present@>
+  @<Print the boot banner@>
+  goto BootFromDisk;
+end
+
+@ First the special registers become the kernel's. |rV| gets
+|BOOT_RV|, the translation of pid~0: the static page table at
+|VM_SEGROOTS_PHYS| as its root, address-space number~0, and the two-level
+layout of {\it Page tables\/}. |rTT| and |rT| get |DYN_TRAP_VECTOR| and
+|FORCED_TRAP_VECTOR|, the two vector words of {\it Traps and system
+calls\/}, so that the first fault, interrupt or |TRAP| lands in a handler.
+|rK| gets |BOOT_MASKED|, which is zero, so that no interrupt is taken while
+boot works. |rI| gets |BOOT_INTERVAL|, about a billion cycles and far more
+than a boot takes. The interval counter runs whether or not its interrupt is
+masked, and when it reaches zero it leaves the timer bit in rQ. Were that to
+happen during boot, the first program would start with a tick already
+pending. The start of the first program sets |rI| to |QUANTUM|.
+
+@<Constants@>=
+@<Smoke hook: the boot result constant@>
+const BOOT_INTERVAL = #40000000;
+
+@<Install the kernel's special registers@>=
+  $t = BOOT_RV;
+  $rV = $t;
+
+  $t = DYN_TRAP_VECTOR;
+  $rTT = $t;
+
+  $t = FORCED_TRAP_VECTOR;
+  $rT = $t;
+
+  $t = BOOT_MASKED;
+  $rK = $t;
+
+  $t = BOOT_INTERVAL;
+  $rI = $t;
+
+@ Next boot looks for the two devices that the stock simulator lacks.
+|DeviceProbe| answers 1 when the custom terminal device is present, and the
+answer is kept in |TtyProbeOk|. A present terminal is armed with
+|TtyArmRxInterrupt|, so that each keystroke raises |TTY_RX_BIT| in rQ. Boot
+also sets |TtyConsoleActive|, so that |ConsoleWriteByte| sends the console's
+output to the terminal's data register instead of to |ConsoleAddr|. The input
+device of {\it GUI framebuffer and input devices\/} is found and armed in the
+same way, with |DeviceProbe| and |InputArmInterrupt|. An absent device is
+left alone. Arming a device does not unmask it: its bit in rK stays clear until
+a process runs under |USER_UNMASK|, or the kernel idles waiting for one.
+
+@<Arm the terminal and the input device, if present@>=
+  $t = call DeviceProbe(TtyProbeAddr, TTY_PROBE_MAGIC);
+  $state_addr = &TtyProbeOk;
+  [$state_addr].o = $t;
+  goto SkipTtyArm if $t is zero;
+  call TtyArmRxInterrupt();
+  $state_addr = &TtyConsoleActive;
+  $t = 1;
+  [$state_addr].o = $t;
+  SkipTtyArm:
+
+  $t = call DeviceProbe(InputProbeAddr, INPUT_PROBE_MAGIC);
+  goto SkipInputArm if $t is zero;
+  call InputArmInterrupt();
+  SkipInputArm:
+
+@ The banner |BootMsg|, padded to 32 bytes, goes out through |ConsolePutStr|,
+which reaches the terminal when boot found one. Without a terminal the
+bytes go to |ConsoleAddr|, which shows them only in the simulator's trace, and
+the console log keeps a copy either way.
+
+@<Kernel data@>=
+loc BootMsgAddr;
+byte BootMsg "nnix\n", 0;
+reserve 26;
+
+@ @<Print the boot banner@>=
+  $boot_msg = &BootMsg;
+  call ConsolePutStr($boot_msg);
+
+  @<Smoke hook: mark the banner printed@>
+
+@ The code after |main| holds the three places that control reaches by a
+jump: the halt loop, the sleeper idle, and |BootFromDisk|, the rest of the
+boot. None of them falls into the next.
+
+The halt loop is where the kernel stops for good. A boot without a disk comes
+here, and so does the scheduler when no process is ready, none is asleep or
+has an alarm armed, and no device can wake a waiting reader. It is a jump to
+itself, entered with every interrupt masked, so nothing brings the machine out
+of it.
+
+|BootFromDisk| does the rest of the boot. Its last call starts the first
+program and does not return. The code after it is |BootFail|, where a mount
+or an exec that failed sends the boot.
+
+@<Boot entry sequence@>=
+code:
+  KernelHaltLoop:
+  goto KernelHaltLoop;
+
+  @<Idle until a sleeper or a device waiter can run@>
+  BootFromDisk:
+  @<Smoke hook: disarm the hooks for a disk boot@>
+  @<Go to the halt loop unless a disk is attached@>
+  @<Bring up the storage stack on the disk@>
+  @<Put the path of the first program in the kernel window@>
+  @<Make pid 0 the running process@>
+  @<Load the first program into pid 0 and start it@>
+
+  @<Record why the boot failed, and halt@>
+
+  @<Smoke hook: the boot entry without the console@>
+end
+
+@ |BootFromDisk| first decides whether there is anything to boot. The programs
+the system starts with are files of an NNFS volume on the disk device, so a
+machine without that device has no program to run. |DeviceProbe| looks for the
+device. On its answer 0 boot goes to the halt loop.
+
+@<Go to the halt loop unless a disk is attached@>=
+  $t = call DeviceProbe(DiskMmioProbeAddr, DISK_MMIO_MAGIC);
+  goto KernelHaltLoop if $t is zero;
+
+@ Then comes the storage stack over the disk. |BufCacheInit|
+empties the buffer cache, so that the mount starts from a cache that holds no
+block. |FsInit| prepares pid~0's descriptors, the mount table with rows for
+the root, |/dev| and |/tmp|, and an empty RAMFS. The pipe and socket pools
+start zeroed in the data image. |FsMount| then mounts the NNFS volume.
+|NnfsMount| checks the superblock, adopts the layout and recovers the volume
+if it was left in use, and |FsFreeOrphans| frees the files the last run left
+without a name.
+
+A mount that fails answers a nonzero error code. Without a volume there is no
+|/init| to load, so boot goes to |BootFail| with |HALT_BOOT_NO_MOUNT| and
+that code.
+
+Last, |FsSeedStdioFds| opens descriptors 0, 1 and 2 on the console. It fills
+the slice of the current process, and while |CurrentPid| is $-1$ that is
+pid~0's slice; every later process inherits the three through fork.
+
+@<Constants@>=
+const HALT_BOOT_NO_MOUNT = #DE08;
+const HALT_BOOT_NO_INIT = #DE09;
+
+@<Bring up the storage stack on the disk@>=
+  call BufCacheInit();
+  call FsInit();
+  $trap_tmp = call FsMount();
+  $trap_word = HALT_BOOT_NO_MOUNT;
+  goto BootFail if $trap_tmp is nonzero;
+  call FsSeedStdioFds();
+
+@ Exec takes the path of the program from memory, as a system call takes it
+from its caller's. Boot has no caller, so it writes the five bytes ``/init''
+and three zero bytes into one octa of the kernel window,
+|BootInitPathAddr|. That octa lies just past the 96 bytes of the exec
+header buffer |NnixmoHeaderBufAddr|, so reading the header of |/init| leaves
+the path alone.
+
+@<Put the path of the first program in the kernel window@>=
+  $state_addr = BootInitPathAddr;
+  $t = #2F696E6974000000;   # the bytes of /init, then zeros
+  [$state_addr].o = $t;
+
+@ Then pid~0 becomes the running process. |ProcessInitScheduler|
+resets the counters and the run queue, sets |CurrentPid| to $-1$, stamps
+pids~0 and~1 |PS_FREE|, with the root as working directory and the
+superuser's identity, and gives pid~0 the static page table, the one |rV|
+already names. Boot then sets |CurrentPid| to 0 and pid~0's state to
+|PS_RUNNING|.
+
+This must come before the exec, because exec acts on the running process. It
+checks that process's permission to execute the file, installs the program in
+that process's address space, and records the BSS range in its PCB. The
+program's registers go into exec's register frame, which is pid~0's bootstrap
+frame.
+
+@<Make pid 0 the running process@>=
+  call ProcessInitScheduler();
+  $state_addr = &CurrentPid;
+  $t = 0;
+  [$state_addr].o = $t;
+  $state_addr = call ProcessPcbAddr(0);
+  $t = PS_RUNNING;
+  [$state_addr + PCB_STATE_OFF].o = $t;
+
+@ Last, boot starts the first program. |ExecStageNnixmoByPath| loads |/init|
+from the volume into pid~0 and answers its entry point. |ProcessSetUserEntry|
+records the entry point in |UserEntryPc| and |USER_UNMASK| as the resume mask.
+|ProcessStartUser| gives the program its register-stack page, exchanges the
+kernel's registers for the program's, sets |rI| to |QUANTUM|, and resumes at
+the entry point, with the timer and both input devices unmasked. It does not
+return. The first program is then running, and |/init| goes on to start the
+shell.
+
+An exec that fails leaves pid~0 as it was and answers a negative error code.
+There is then no program to start, and boot goes to |BootFail| with
+|HALT_BOOT_NO_INIT| and that code.
+
+@<Load the first program into pid 0 and start it@>=
+  $t = BootInitPathAddr;
+  $trap_tmp = call ExecStageNnixmoByPath($t, 5);   # 5 is the length of /init
+  $trap_word = HALT_BOOT_NO_INIT;
+  goto BootFail if $trap_tmp is neg;
+  call ProcessSetUserEntry($trap_tmp, USER_UNMASK);
+  call ProcessStartUser();
+
+@ A boot that cannot go on says why before it stops. |BootFail| is entered
+with the reason in |$trap_word| and the failed call's answer in |$trap_tmp|.
+It leaves them in |HaltReason| and |HaltDetailA| and goes to the halt
+loop.
+
+@<Record why the boot failed, and halt@>=
+  BootFail:
+  $state_addr = &HaltDetailA;
+  [$state_addr].o = $trap_tmp;
+  $state_addr = &HaltReason;
+  [$state_addr].o = $trap_word;
+  goto KernelHaltLoop;
+
+@ The halt loop cannot serve a process that is asleep. With every interrupt
+masked the timer never fires, |TickCount| stands still, and a deadline never
+comes. So when no process is ready but one sleeps until a tick, has an alarm
+armed, or waits on a console or input device that can still deliver,
+|ProcessSwitchToNextReady| jumps to |KernelSleeperIdle| instead.
+
+There the kernel sets |KernelSleeperIdling|, unmasks the timer and both input
+devices with |IDLE_UNMASK|, sets |rI| to |QUANTUM|, and spins. Each timer
+interrupt advances the clock and wakes the sleepers whose time has come, and a
+device interrupt wakes its reader. Finding |KernelSleeperIdling| set, the
+dynamic-trap handler switches to a woken process instead of resuming the spin,
+and the switch clears the flag. With nobody ready, the handler goes back to the
+choice between this idle and the halt loop.
+
+The idle also clears |UserWideContextActive|. The spin has no register window
+of its own, so a trap that interrupts it takes the handler's flat entry,
+without the entry dance. The switch that ends the idle sets the flag again
+when the process it resumes has a window of its own.
+
+@<Constants@>=
+const IDLE_UNMASK = #340;   # TIMER_BIT | TTY_RX_BIT | INPUT_EVT_BIT
+
+@<Idle until a sleeper or a device waiter can run@>=
+  KernelSleeperIdle:
+  $state_addr = &UserWideContextActive;
+  $t = 0;
+  [$state_addr].o = $t;
+  $state_addr = &KernelSleeperIdling;
+  $t = 1;
+  [$state_addr].o = $t;
+  $t = IDLE_UNMASK;
+  $rK = $t;
+  $t = QUANTUM;
+  $rI = $t;
+  KernelSleeperIdleSpin:
+  goto KernelSleeperIdleSpin;
+
+@* Putting the kernel together.
+
+Every piece of the kernel is now in view, and the whole program is short to
+write down. Its constants come first, so that every line after them can use
+their names. The data follows, from |KDataBase|: each chapter's cells and
+tables, each at its fixed address, and last the compiled images of a few user
+programs, which the kernel image carries as data. Then come the register
+names that boot and the trap handlers share, and the code. The code begins
+with the two trap vectors that boot points |rTT| and |rT| at, and with
+|main|, where the simulator starts the kernel; the procedures of every
+chapter follow.
+
+@<Program@>=
+@<Constants@>
+data = KDataBase:
+  @<Kernel data@>
+  @<Userland image data@>
+end
+@<Register aliases@>
+@<Trap vector stubs@>
+@<Boot entry sequence@>
+@<Procedures@>

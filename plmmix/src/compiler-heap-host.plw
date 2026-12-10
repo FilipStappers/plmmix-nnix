@@ -1,0 +1,33 @@
+@* The heap arena.  The arena from which |Alloc| carves the compiler's big
+buffers is a fixed |greg| array of |HEAP_ARENA_BYTES|, about 31~MB, in the
+data segment.  The simulator takes memory pages only when they are first
+written, so the size costs nothing until a buffer is used, and the
+compiler's output depends only on its logic, not on where its buffers live.
+
+@<Heap arena storage@>=
+greg $FixedArena[HEAP_ARENA_BYTES];
+
+@ |HeapInit| points the bump cursor |$heap_next| at the arena and sets the
+limit |$heap_limit| to its end.  The main program calls it before it claims
+the first buffer.
+
+@<Procedures@>=
+def HeapInit():
+  register $a;
+  $heap_next = $FixedArena;
+  $a = $FixedArena + HEAP_ARENA_BYTES;
+  $heap_limit = $a;
+  return;
+end
+
+@ |HeapGrow| is called by |Alloc| when a request would cross |$heap_limit|.
+The arena is fixed, so it stops the compiler with |ErrHeapFull|.
+|HEAP_ARENA_BYTES| covers every buffer the main program claims, so this
+never happens; it guards against a stray overrun, which is reported rather
+than written past the end of the arena.
+
+@<Procedures@>=
+def HeapGrow($needEnd):
+  call ErrHalt(&ErrHeapFull);
+  return;
+end

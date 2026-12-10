@@ -1,0 +1,654 @@
+@* nterm: a terminal emulator in a window.
+
+|nterm| gives the shell a terminal on the framebuffer. It connects to |nwm|
+at |NWM_PORT|, asks for a window of |NTERM_COLS| by |NTERM_ROWS| character
+cells, each 8 by 16 pixels, and titles it |nterm|. Then it starts |/shell|
+with two pipes of {\it Anonymous pipes\/} for its standard input and output.
+The shell is the shell of the tools Part, unchanged: it reads descriptor~0
+and writes descriptor~1, and does not know that a window is on the other
+end.
+
+One loop then serves both sides. |nterm| drops special-key codes above 255
+and writes byte-valued keys to the shell's input. It echoes each accepted
+byte in the window, since a pipe has no echo. Ctrl-D, the byte |EOT|, closes
+the shell's input so that the shell reads end of input. |nterm| draws the
+shell's output too. It acts on newline, carriage return and backspace,
+and draws every other byte as a glyph. Escape sequences go through this
+same byte-by-byte path.
+
+@<Program@>=
+const SYS_HALT = 0;
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-bytes.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-mem.plw";
+include "lib/stdlib-proc.plw";
+include "lib/stdlib-socket.plw";
+include "gfx.plw";
+include "nwm-protocol.plw";
+@<Declare nterm constants@>
+data $DataBase:
+  @<Reserve nterm static data@>
+end
+@<Define nterm procedures@>
+
+@ The only payload |nterm| keeps is the 8-byte event of a |WIN_EVENT|, so
+its receive record is |NTERM_RX_BYTES|. The grid of 40 by 12 cells, 320 by
+192 pixels, is the largest window |nwm| holds. A blit carries at most
+|NTERM_DRAW_CELLS| cells of one row.
+
+@<Declare nterm constants@>=
+const NTERM_RX_BYTES = NWM_RX_OVERHEAD + NWM_EVENT_BYTES;
+
+const NTERM_COLS = 40;
+const NTERM_ROWS = 12;
+const NTERM_CELL_W = 8;
+const NTERM_CELL_H = 16;
+const NTERM_GRID_BYTES = NTERM_COLS * NTERM_ROWS;
+const NTERM_GLYPH_BYTES = NTERM_CELL_W * NTERM_CELL_H;
+const NTERM_DRAW_CELLS = 8;
+const NTERM_DRAW_BYTES = NTERM_DRAW_CELLS * NTERM_GLYPH_BYTES;
+
+const NTERM_FG = #FF;
+const NTERM_BG = #00;
+
+@ |NtGrid| holds the character in each cell in row order. The cursor gives
+the cell for the next character.
+
+@<Reserve nterm static data@>=
+byte NtTitleText "nterm";
+greg $NtRx[NTERM_RX_BYTES];
+greg $NtCreateMsg[NWM_HEADER_BYTES + NWM_CREATE_BYTES];
+greg $NtBlitBuf[NWM_HEADER_BYTES + NWM_BLIT_HEAD_BYTES + NTERM_DRAW_BYTES];
+greg $NtOutByte[8];
+greg $NtPendingByte[8];
+greg $NtStdinFds[16];
+greg $NtStdoutFds[16];
+greg $NtGrid[NTERM_GRID_BYTES];
+greg $NtTitleMsg[NWM_HEADER_BYTES + NWM_TITLE_HEAD_BYTES + len NtTitleText];
+
+byte NtShellPath "/shell", 0;
+byte NtStartErr "nterm: cannot start", 10, 0;
+octa NtCursorRow 0;
+octa NtCursorCol 0;
+octa NtInputLength 0;
+octa NtInputPending 0;
+octa NtPendingCode 0;
+octa NtInputClosed 0;
+octa NtDrawRow 0;
+octa NtDrawCol 0;
+octa NtDrawCount 0;
+
+@ |NtermDrawCell| queues a cell already stored in the grid. Adjacent cells
+on the same row join the same blit. A gap, row change, or full batch sends
+the old span first, and the main loop sends the last span before sleeping.
+
+@<Define nterm procedures@>=
+def NtermDrawCell($fd, $winId, $row, $col):
+  register $count, $next, $tmp;
+  $count = [&NtDrawCount].o;
+  goto NewSpan if $count is zero;
+  $tmp = $count cmp NTERM_DRAW_CELLS;
+  goto Flush if $tmp is nonneg;
+  $tmp = [&NtDrawRow].o;
+  $tmp = $tmp cmp $row;
+  goto Flush if $tmp is nonzero;
+  $next = [&NtDrawCol].o;
+  $next = $next + $count;
+  $tmp = $next cmp $col;
+  goto Flush if $tmp is nonzero;
+  $count = $count + 1;
+  [&NtDrawCount].o = $count;
+  return;
+
+  Flush:
+  call NtermFlushDraw($fd, $winId);
+  NewSpan:
+  [&NtDrawRow].o = $row;
+  [&NtDrawCol].o = $col;
+  [&NtDrawCount].o = 1;
+  return;
+end
+
+@ |NtermFlushDraw| reads the pending cells from the grid and sends one
+|WIN_BLIT|. |GfxGlyph| draws each cell straight into the payload, whose
+raster rows are |$width| bytes wide.
+
+@<Define nterm procedures@>=
+def NtermFlushDraw($fd, $winId):
+  register $count, $row, $col, $width, $cell, $ch, $geo, $pixels, $dst, $tmp, $size;
+  $count = [&NtDrawCount].o;
+  goto Done if $count is zero;
+  $row = [&NtDrawRow].o;
+  $col = [&NtDrawCol].o;
+  $width = $count * NTERM_CELL_W;
+  $geo = $NtBlitBuf + NWM_HEADER_BYTES;
+  $pixels = $geo + NWM_BLIT_HEAD_BYTES;
+  $cell = 0;
+  CellLoop:
+  $tmp = $cell cmp $count;
+  goto Send if $tmp is nonneg;
+  $tmp = $row * NTERM_COLS;
+  $tmp = $tmp + $col;
+  $tmp = $tmp + $cell;
+  $ch = [$NtGrid + $tmp].bu;
+  $tmp = $cell * NTERM_CELL_W;
+  $dst = $pixels + $tmp;
+  call GfxGlyph($dst, $width, $ch, NTERM_FG, NTERM_BG);
+  $cell = $cell + 1;
+  goto CellLoop;
+
+  Send:
+  $tmp = $col * NTERM_CELL_W;
+  [$geo + NWM_BLIT_X_OFF].o = $tmp;
+  $tmp = $row * NTERM_CELL_H;
+  [$geo + NWM_BLIT_Y_OFF].o = $tmp;
+  [$geo + NWM_BLIT_W_OFF].o = $width;
+  [$geo + NWM_BLIT_H_OFF].o = NTERM_CELL_H;
+  $size = $width * NTERM_CELL_H;
+  $size = $size + NWM_BLIT_HEAD_BYTES;
+  call NwmSend($fd, WIN_BLIT, $winId, $NtBlitBuf, $size);
+  [&NtDrawCount].o = 0;
+  Done:
+  return;
+end
+
+@ |NtermRedrawAll| draws every cell of the grid again. Only a scroll needs
+it; everything else draws one cell.
+
+@<Define nterm procedures@>=
+def NtermRedrawAll($fd, $winId):
+  register $row, $col, $tmp;
+
+  $row = 0;
+  RowLoop:
+  $tmp = $row cmp NTERM_ROWS;
+  goto RowDone if $tmp is nonneg;
+  $col = 0;
+  ColLoop:
+  $tmp = $col cmp NTERM_COLS;
+  goto ColDone if $tmp is nonneg;
+  call NtermDrawCell($fd, $winId, $row, $col);
+  $col = $col + 1;
+  goto ColLoop;
+  ColDone:
+  $row = $row + 1;
+  goto RowLoop;
+  RowDone:
+  return;
+end
+
+@ |NtermScroll| moves every row of the grid up one, fills the last row with
+spaces, and redraws the whole window. The rows lie one after another in
+|NtGrid|, so the move is one |StdlibBytes_Copy| of every row but the first, a
+row's length down; that copy goes lowest address first, which is safe when
+the destination lies below the source.
+
+@<Define nterm procedures@>=
+def NtermScroll($fd, $winId):
+  register $src, $dst;
+
+  call NtermFlushDraw($fd, $winId);
+  $src = $NtGrid + NTERM_COLS;
+  call StdlibBytes_Copy($NtGrid, $src, NTERM_LAST_ROW * NTERM_COLS);
+  $dst = NTERM_LAST_ROW * NTERM_COLS;
+  $dst = $dst + $NtGrid;
+  call StdlibBytes_Fill($dst, NTERM_CH_SPACE, NTERM_COLS);
+  call NtermRedrawAll($fd, $winId);
+  return;
+end
+
+@ @<Declare nterm constants@>=
+const NTERM_LAST_ROW = NTERM_ROWS - 1;
+const NTERM_CH_SPACE = 32;
+
+@ |NtermAdvanceLine| moves the cursor down a row, or scrolls when it is on the
+last row.
+
+@<Define nterm procedures@>=
+def NtermAdvanceLine($fd, $winId):
+  register $row, $tmp;
+  $row = [&NtCursorRow].o;
+  $tmp = $row cmp NTERM_LAST_ROW;
+  goto Scroll if $tmp is nonneg;
+  $row = $row + 1;
+  [&NtCursorRow].o = $row;
+  return;
+  Scroll:
+  call NtermScroll($fd, $winId);
+  return;
+end
+
+@ |NtermPutChar| prints one byte. A newline moves the cursor to the next line
+and back to column~0, as a Unix terminal driver does on output, so that a
+program that ends its lines with a bare newline prints them one under
+another. A carriage return goes back to column~0 alone, and a backspace moves
+the cursor one column left without erasing. Any other byte is stored in the
+grid and drawn, and the cursor moves right, to the next line after the last
+column.
+
+@<Define nterm procedures@>=
+def NtermPutChar($fd, $winId, $ch):
+  register $row, $col, $tmp, $addr;
+
+  $tmp = $ch cmp NTERM_CH_LF;
+  goto Newline if $tmp is zero;
+  $tmp = $ch cmp NTERM_CH_CR;
+  goto Cr if $tmp is zero;
+  $tmp = $ch cmp NTERM_CH_BS;
+  goto Bs if $tmp is zero;
+  goto Printable;
+
+  Newline:
+  $tmp = 0;
+  [&NtCursorCol].o = $tmp;
+  call NtermAdvanceLine($fd, $winId);
+  return;
+
+  Cr:
+  $tmp = 0;
+  [&NtCursorCol].o = $tmp;
+  return;
+
+  Bs:
+  $col = [&NtCursorCol].o;
+  goto Done if $col is zero;
+  $col = $col - 1;
+  [&NtCursorCol].o = $col;
+  Done:
+  return;
+
+  Printable:
+  $row = [&NtCursorRow].o;
+  $col = [&NtCursorCol].o;
+  $tmp = $row * NTERM_COLS;
+  $tmp = $tmp + $col;
+  $addr = $NtGrid + $tmp;
+  [$addr].bu = $ch;
+  call NtermDrawCell($fd, $winId, $row, $col);
+
+  $col = $col + 1;
+  $tmp = $col cmp NTERM_COLS;
+  goto Wrap if $tmp is nonneg;
+  [&NtCursorCol].o = $col;
+  return;
+
+  Wrap:
+  $tmp = 0;
+  [&NtCursorCol].o = $tmp;
+  call NtermAdvanceLine($fd, $winId);
+  return;
+end
+
+@ @<Declare nterm constants@>=
+const NTERM_CH_LF = 10;
+const NTERM_CH_CR = 13;
+const NTERM_CH_BS = 8;
+
+@ |NtermInitGrid| fills the grid with spaces and puts the cursor in the top
+left cell. Nothing is drawn: |nwm| clears a new window to color 0, which is
+|NTERM_BG|, and a cell is drawn when something is written to it.
+
+@<Define nterm procedures@>=
+def NtermInitGrid():
+  register $tmp;
+  call StdlibBytes_Fill($NtGrid, NTERM_CH_SPACE, NTERM_GRID_BYTES);
+  $tmp = 0;
+  [&NtCursorRow].o = $tmp;
+  [&NtCursorCol].o = $tmp;
+  [&NtInputLength].o = $tmp;
+  [&NtInputPending].o = $tmp;
+  [&NtInputClosed].o = $tmp;
+  return;
+end
+
+@ |NtermHandleEvent| decodes the event in a whole |WIN_EVENT| frame with the
+procedures of |gfx|. A key press whose code is a byte goes to the shell; a
+special key, whose code is above 255, is dropped. One byte is held until the
+nonblocking shell pipe accepts it, and only then is it echoed. While it is
+held the main loop reads no events, so the keys back up in the socket and
+none is lost. An |EOT| closes the input once the bytes before it have been
+accepted.
+
+@<Define nterm procedures@>=
+def NtermHandleEvent($fd, $winId, $shellInFd):
+  register $ev, $type, $code, $tmp;
+
+  $ev = [$NtRx + NWM_RX_PAYLOAD_OFF].o;
+
+  $type = call GfxEvtType($ev);
+  $tmp = $type cmp EVT_TYPE_KEYDOWN;
+  goto Done if $tmp is nonzero;
+  $code = call GfxEvtCode($ev);
+  $tmp = $code cmp 255;
+  goto Done if $tmp is pos;
+  $tmp = [&NtInputClosed].o;
+  goto Done if $tmp is nonzero;
+  $tmp = [&NtInputPending].o;
+  goto Done if $tmp is nonzero;
+  [&NtPendingCode].o = $code;
+  [&NtInputPending].o = 1;
+  $tmp = call NtermFlushInput($fd, $winId, $shellInFd);
+  Done:
+  return;
+end
+
+@ |NtermFlushInput| writes the pending key to the shell's input. A write
+that would block keeps the byte for the next pass and echoes nothing; an
+accepted byte is echoed. An |EOT|, or a pipe that is closed or fails, closes
+the shell's input once, and no more keys go to it, while the main loop still
+drains the shell's output. The pending byte has storage of its own, apart
+from the buffer that output is read into.
+
+@<Define nterm procedures@>=
+def NtermFlushInput($fd, $winId, $shellInFd) -> $worked:
+  register $code, $tmp, $written;
+  $worked = 0;
+  $tmp = [&NtInputPending].o;
+  goto Done if $tmp is zero;
+  $code = [&NtPendingCode].o;
+
+  $tmp = $code cmp NTERM_EOT;
+  goto Eot if $tmp is zero;
+
+  [$NtPendingByte].bu = $code;
+  $written = call StdlibFile_Write($shellInFd, $NtPendingByte, 1);
+  $tmp = $written cmp 1;
+  goto Accepted if $tmp is zero;
+  $tmp = -ERR_AGAIN;
+  $tmp = $written cmp $tmp;
+  goto Done if $tmp is zero;
+  goto Eot;
+
+  Accepted:
+  [&NtInputPending].o = 0;
+  call NtermEchoKey($fd, $winId, $code);
+  $worked = 1;
+  goto Done;
+
+  Eot:
+  [&NtInputPending].o = 0;
+  [&NtInputClosed].o = 1;
+  call StdlibFile_Close($shellInFd);
+  $worked = 1;
+  Done:
+  return $worked;
+end
+
+@ @<Declare nterm constants@>=
+const NTERM_EOT = 4;
+
+@ |NtermEchoKey| draws a key the shell's input has accepted. A backspace or
+DEL erases the last character typed on the current line and clears its cell,
+and does nothing at the start of the line; a newline starts a new line. The
+erase is on the screen only. The byte itself goes down the pipe, and the
+program at the other end decides what it means: the shell's |ReadLine| drops
+the last byte it gathered.
+
+@<Define nterm procedures@>=
+def NtermEchoKey($fd, $winId, $code):
+  register $tmp, $len, $row, $col, $addr;
+  $len = [&NtInputLength].o;
+  $tmp = $code cmp NTERM_CH_BS;
+  goto Erase if $tmp is zero;
+  $tmp = $code cmp NTERM_CH_DEL;
+  goto Erase if $tmp is zero;
+  $tmp = $code cmp NTERM_CH_LF;
+  goto Newline if $tmp is zero;
+  $len = $len + 1;
+  [&NtInputLength].o = $len;
+  call NtermPutChar($fd, $winId, $code);
+  return;
+  Newline:
+  [&NtInputLength].o = 0;
+  call NtermPutChar($fd, $winId, $code);
+  return;
+  Erase:
+  goto Done if $len is zero;
+  $len = $len - 1;
+  [&NtInputLength].o = $len;
+  $row = [&NtCursorRow].o;
+  $col = [&NtCursorCol].o;
+  goto PreviousRow if $col is zero;
+  $col = $col - 1;
+  goto Clear;
+  PreviousRow:
+  goto Done if $row is zero;
+  $row = $row - 1;
+  $col = NTERM_COLS - 1;
+  Clear:
+  [&NtCursorRow].o = $row;
+  [&NtCursorCol].o = $col;
+  $addr = $row * NTERM_COLS;
+  $addr = $addr + $col;
+  $addr = $addr + $NtGrid;
+  [$addr].bu = NTERM_CH_SPACE;
+  call NtermDrawCell($fd, $winId, $row, $col);
+  Done:
+  return;
+end
+
+@ @<Declare nterm constants@>=
+const NTERM_CH_DEL = 127;
+
+@ Each pass of |NtermMainLoop| polls the socket for a whole frame, acts on a
+|WIN_EVENT| with an 8-byte payload and passes over any other, then reads one
+byte of the shell's output. It returns when that read answers end of file,
+0 rather than the negated |ERR_AGAIN| of an empty pipe, for then the shell
+has exited. If |nwm| goes away first there is no terminal left: |nterm|
+closes the shell's input, as Ctrl-D does, and returns.
+
+@<Define nterm procedures@>=
+def NtermMainLoop($sockFd, $shellInFd, $shellOutFd, $winId):
+  register $got, $op, $n, $byte, $tmp, $worked;
+
+  Loop:
+  $worked = call NtermFlushInput($sockFd, $winId, $shellInFd);
+  $tmp = [&NtInputPending].o;
+  goto SkipEvent if $tmp is nonzero;
+
+  $got = call NwmPollFrame($sockFd, $NtRx, NWM_EVENT_BYTES);
+  goto SockClosed if $got is zero;
+  $tmp = $got cmp NWM_FRAME_READY;
+  goto SkipEvent if $tmp is nonzero;
+  $worked = 1;
+  $op = [$NtRx + NWM_RX_OP_OFF].o;
+  $tmp = $op cmp WIN_EVENT;
+  goto SkipEvent if $tmp is nonzero;
+  $tmp = [$NtRx + NWM_RX_LEN_OFF].o;
+  $tmp = $tmp cmp NWM_EVENT_BYTES;
+  goto SkipEvent if $tmp is nonzero;
+  call NtermHandleEvent($sockFd, $winId, $shellInFd);
+  SkipEvent:
+
+  $n = call StdlibFile_Read($shellOutFd, $NtOutByte, 1);
+  $tmp = $n cmp 1;
+  goto NotData if $tmp is nonzero;
+  $byte = [$NtOutByte].bu;
+  call NtermPutChar($sockFd, $winId, $byte);
+  goto Loop;
+
+  NotData:
+  goto CheckIdle if $n is nonzero;
+  call NtermFlushDraw($sockFd, $winId);
+  return;
+
+  SockClosed:
+  call StdlibFile_Close($shellInFd);
+  return;
+
+  @<Wait for shell output, a socket event or space in the pipe@>
+end
+
+@ When neither side had anything, going straight round the loop would spin,
+and |nwm|, which forwards the next key, and the shell, which writes the next
+output, would get the processor only when the timer took it from |nterm|. So
+|nterm| waits in |poll| for shell output and either another socket event or,
+while an input byte is pending, writable space in the shell pipe. End of
+input counts as readable, so a shell that exits, or a server that goes away,
+ends the wait as well.
+
+@<Wait for shell output, a socket event or space in the pipe@>=
+CheckIdle:
+  goto Loop if $worked is nonzero;
+  call NtermFlushDraw($sockFd, $winId);
+  $tmp = [&NtInputPending].o;
+  goto PollSocket if $tmp is zero;
+  call StdlibFile_PollEntry(&NtPollSet, 0, $shellInFd, POLLOUT);
+  goto PollOutput;
+  PollSocket:
+  call StdlibFile_PollEntry(&NtPollSet, 0, $sockFd, POLLIN);
+  PollOutput:
+  call StdlibFile_PollEntry(&NtPollSet, 1, $shellOutFd, POLLIN);
+  call StdlibFile_Poll(&NtPollSet, 2, -1);
+  goto Loop;
+
+@ |NtPollSet| holds the two entries of that |poll|.
+
+@<Reserve nterm static data@>=
+octa NtPollSet 0, 0, 0, 0, 0, 0;
+
+@ |NtermSendCreate| asks for a window of |NTERM_WIN_W| by |NTERM_WIN_H|
+pixels. It is the only create the client makes, so the window's id is~1.
+
+@<Define nterm procedures@>=
+def NtermSendCreate($fd):
+  register $payload, $tmp;
+  $payload = $NtCreateMsg + NWM_HEADER_BYTES;
+  $tmp = NTERM_WIN_W;
+  [$payload + NWM_CREATE_W_OFF].o = $tmp;
+  $tmp = NTERM_WIN_H;
+  [$payload + NWM_CREATE_H_OFF].o = $tmp;
+  call NwmSend($fd, WIN_CREATE, 0, $NtCreateMsg, NWM_CREATE_BYTES);
+  return;
+end
+
+@ @<Declare nterm constants@>=
+const NTERM_WIN_W = NTERM_COLS * NTERM_CELL_W;
+const NTERM_WIN_H = NTERM_ROWS * NTERM_CELL_H;
+
+@ |NtermSendTitle| names window~1 |nterm|.
+
+@<Define nterm procedures@>=
+def NtermSendTitle($fd):
+  register $payload, $tmp;
+  $payload = $NtTitleMsg + NWM_HEADER_BYTES;
+  $tmp = len NtTitleText;
+  [$payload + NWM_TITLE_LEN_OFF].o = $tmp;
+  $tmp = $payload + NWM_TITLE_HEAD_BYTES;
+  call StdlibBytes_Copy($tmp, &NtTitleText, len NtTitleText);
+  call NwmSend($fd, WIN_TITLE, 1, $NtTitleMsg, NWM_TITLE_HEAD_BYTES + len NtTitleText);
+  return;
+end
+
+@ |NtermCloseSpare| closes a pipe descriptor in the shell's child once both
+|Dup2| calls are done, unless it is descriptor~0 or~1. Those two are bound by
+then. A pipe end that already had one of their numbers, because the slot was
+free at the |pipe| call, is either the end bound there or was replaced by the
+second |Dup2|, and closing it would take the shell's input or output away.
+The input pipe is made first and takes the lowest free slots, so the first
+|Dup2| never closes the end that the second one binds.
+
+@<Define nterm procedures@>=
+def NtermCloseSpare($fd):
+  register $tmp;
+  $tmp = $fd cmp STDOUT_FD;
+  call StdlibFile_Close($fd) if $tmp is pos;
+  return;
+end
+
+@ |ProgramMain| connects, creates and titles the window, clears the grid, and
+makes the two pipes. Then it forks the shell. The child closes the socket,
+which is the terminal's alone, puts the read end of one pipe on
+descriptor~0 and the write end of the other on descriptor~1 with
+|StdlibFile_Dup2|, as |shell| does for a pipeline, closes the spare pipe
+descriptors with |NtermCloseSpare|, and execs |/shell|. The parent closes the two ends the child
+uses, makes its own two nonblocking, and runs the loop until the shell's
+output ends. Then it reaps the shell, closes the socket, and exits.
+
+The socket is nonblocking too, because |NwmPollFrame| can answer ``nothing
+ready yet'' only on a nonblocking descriptor. On a blocking one the read would
+wait for |nwm|'s next key, and the shell's output would stay undrawn
+meanwhile.
+
+Closing the socket ends |nwm|'s session, so |nterm| leaves without a
+|WIN_DESTROY|, which would only redraw the desktop once more without the
+window.
+
+Each step before the loop can fail: no server on the port, no descriptors
+left for a pipe, no process slot for the shell. There is then no terminal to
+run, so |nterm| says so and exits with status~1.
+
+@<Define nterm procedures@>=
+def ProgramMain():
+  register $sockFd, $forkRc, $tmp, $shellInWfd, $shellOutRfd;
+
+  $sockFd = call StdlibSocket_Socket();
+  goto Failed if $sockFd is neg;
+  $tmp = call StdlibSocket_Connect($sockFd, NWM_PORT);
+  goto Failed if $tmp is nonzero;
+  call StdlibFile_Fcntl($sockFd, F_SETFL, O_NONBLOCK);
+
+  call NtermSendCreate($sockFd);
+  call NtermSendTitle($sockFd);
+  call NtermInitGrid();
+
+  $tmp = call StdlibFile_Pipe(&NtStdinFds);
+  goto Failed if $tmp is nonzero;
+  $tmp = call StdlibFile_Pipe(&NtStdoutFds);
+  goto Failed if $tmp is nonzero;
+
+  $forkRc = call StdlibProc_Fork();
+  goto Failed if $forkRc is neg;
+  goto Child if $forkRc is zero;
+
+  $tmp = [&NtStdinFds + 0].o;
+  call StdlibFile_Close($tmp);
+  $tmp = [&NtStdoutFds + 8].o;
+  call StdlibFile_Close($tmp);
+
+  $shellInWfd = [&NtStdinFds + 8].o;
+  $shellOutRfd = [&NtStdoutFds + 0].o;
+  call StdlibFile_Fcntl($shellInWfd, F_SETFL, O_NONBLOCK);
+  call StdlibFile_Fcntl($shellOutRfd, F_SETFL, O_NONBLOCK);
+
+  call NtermMainLoop($sockFd, $shellInWfd, $shellOutRfd, 1);
+
+  call StdlibFile_Close($shellOutRfd);
+  $tmp = call StdlibProc_Wait();
+  call StdlibFile_Close($sockFd);
+  call StdlibCore_Exit(0);
+  return;
+
+  Child:
+  call StdlibFile_Close($sockFd);
+  $tmp = [&NtStdinFds + 0].o;
+  call StdlibFile_Dup2($tmp, STDIN_FD);
+  $tmp = [&NtStdoutFds + 8].o;
+  call StdlibFile_Dup2($tmp, STDOUT_FD);
+
+  $tmp = [&NtStdinFds + 0].o;
+  call NtermCloseSpare($tmp);
+  $tmp = [&NtStdinFds + 8].o;
+  call NtermCloseSpare($tmp);
+  $tmp = [&NtStdoutFds + 0].o;
+  call NtermCloseSpare($tmp);
+  $tmp = [&NtStdoutFds + 8].o;
+  call NtermCloseSpare($tmp);
+
+  $tmp = call StdlibProc_ExecPath(&NtShellPath, len NtShellPath);
+  call StdlibCore_Exit(1);
+  return;
+
+  Failed:
+  call StdlibCore_Puts(&NtStartErr, len NtStartErr);
+  call StdlibCore_Exit(1);
+  return;
+end
+
+@ @<Declare nterm constants@>=
+const STDIN_FD  = 0;

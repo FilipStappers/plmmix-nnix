@@ -1,0 +1,36 @@
+@* 1. Euclidean GCD.
+
+We compute gcd(a,b) of two unsigned octabytes by the classic Euclidean
+algorithm: repeatedly replace (a,b) with (b, a mod b) until the second
+argument is zero.  The MMIX division instruction leaves the remainder in
+the special register rR.
+
+The program computes gcd(1071, 462) = 21 and stops with the result in
+\verb|$255|, which the simulator reports as its exit status.
+
+@<Program@>=
+@<Procedure gcd@>
+main:
+  $3 = 1071;
+  $4 = 462;
+  $5 = call gcd($3, $4);
+  $255 = $5;
+  trap 0, HALT, 0;
+end
+
+@ The procedure itself:
+
+@<Procedure gcd@>=
+def gcd($0, $1):
+  @<GCD loop body@>
+  return $0;
+end
+
+@ The loop body replaces (a,b) with (b, a mod b) on each iteration.
+
+@<GCD loop body@>=
+while $1 != 0:
+  $2 = $0 /u $1;  # DIVU — quotient in $2, remainder in rR
+  $0 = $1;
+  $1 = rR;        # GET remainder
+end

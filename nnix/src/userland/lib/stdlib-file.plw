@@ -1,0 +1,316 @@
+@* nnix stdlib: file operations.
+
+This module wraps the calls that work on descriptors: opening and creating a
+file by path, reading and writing, closing and duplicating, making a pipe,
+the terminal's mode and a descriptor's flags, waiting for descriptors to be
+ready, and emptying a file. Every
+wrapper hands back the kernel's answer, a count, a descriptor or zero, or a
+negated error code. Two procedures build on the others: |ReadLine| gathers
+one line of input, and |Replace| gives a name an empty file whether or not
+it existed.
+
+@<Program@>=
+@<Declare file stdlib constants@>
+data $DataBase:
+  @<Reserve file stdlib data@>
+end
+@<stdlib-file procedures@>
+
+@ |OpenPath| opens the file a path names for |$access|, which is |OPEN_R|,
+|OPEN_W| or |OPEN_RW|, the kernel's read and write permission bits, and
+returns the lowest free descriptor. The descriptor
+serves that access and no other. The open fails with |ERR_ACCES| when the
+file does not grant it, and with |ERR_MFILE| when no descriptor is free.
+
+@<stdlib-file procedures@>=
+def StdlibFile_OpenPath($path, $len, $access) -> $fd:
+  $fd = syscall SYS_OPENPATH($path, $len, $access);
+  return $fd;
+end
+
+@ |OpenPath| is system call 21. Read access is bit 4 and write access bit 2.
+
+@<Declare file stdlib constants@>=
+const SYS_OPENPATH   = 21;
+const OPEN_R  = 4;
+const OPEN_W  = 2;
+const OPEN_RW = 6;
+
+@ |CreatePath| makes an empty file and returns zero; it opens nothing. A
+name that is taken fails with |ERR_EXIST|.
+
+@<stdlib-file procedures@>=
+def StdlibFile_CreatePath($path, $len) -> $rc:
+  $rc = syscall SYS_CREATEPATH($path, $len);
+  return $rc;
+end
+
+@ @<Declare file stdlib constants@>=
+const SYS_CREATEPATH = 32;
+
+@ |Read| reads up to |$len| bytes from |$fd| into |$buf|. A short count
+can be a successful read. A zero count on a nonempty request can signal
+end of file.
+
+@<stdlib-file procedures@>=
+def StdlibFile_Read($fd, $buf, $len) -> $count:
+  $count = syscall SYS_FREAD($fd, $buf, $len);
+  return $count;
+end
+
+@ |Read| is system call 5. |Write| is call 6, |SYS_FWRITE|, which the core
+module names for |Puts|.
+
+@<Declare file stdlib constants@>=
+const SYS_FREAD      = 5;
+
+@ |Write| passes a buffer of |$len| bytes to |$fd| and returns the number
+written or a negated error code. A caller can retry the unwritten suffix
+after a short write.
+
+@<stdlib-file procedures@>=
+def StdlibFile_Write($fd, $buf, $len) -> $count:
+  $count = syscall SYS_FWRITE($fd, $buf, $len);
+  return $count;
+end
+
+@ |Close| releases |$fd| and reports the result of the close.
+
+@<stdlib-file procedures@>=
+def StdlibFile_Close($fd) -> $rc:
+  $rc = syscall SYS_CLOSE($fd);
+  return $rc;
+end
+
+@ @<Declare file stdlib constants@>=
+const SYS_CLOSE      = 4;
+
+@ Duplication always takes the lowest free descriptor, which is what makes it
+useful: a forked child closes standard input, and the next duplicate lands
+there of its own accord. When the source is a pipe end, the kernel raises that
+end's reference count, so the pipe survives until both copies are closed.
+
+@<stdlib-file procedures@>=
+def StdlibFile_Dup($oldFd) -> $newFd:
+  $newFd = syscall SYS_DUP($oldFd);
+  return $newFd;
+end
+
+@ @<Declare file stdlib constants@>=
+const SYS_DUP        = 33;
+
+@ |Dup2| copies a descriptor to the destination the caller names.
+If the source and destination numbers are equal, the kernel returns the
+open descriptor as it is. For different numbers, it closes an open
+destination before making the copy.
+
+@<stdlib-file procedures@>=
+def StdlibFile_Dup2($oldFd, $newFd) -> $ret:
+  $ret = syscall SYS_DUP2($oldFd, $newFd);
+  return $ret;
+end
+
+@ @<Declare file stdlib constants@>=
+const SYS_DUP2       = 44;
+
+@ |Ioctl| reaches the terminal's line discipline, in either direction:
+|TTY_IOCTL_GETMODE| hands back the current mode word, and |TTY_IOCTL_SETMODE|
+installs the one in the third argument. The mode word has three bits: echo,
+line editing (|TTY_MODE_ICANON|) and the signal keys. |TTY_MODE_COOKED| sets
+all three and |TTY_MODE_RAW| none. A full-screen program installs
+|TTY_MODE_RAW| to receive every keystroke unechoed and unedited, and owes
+the shell a |TTY_MODE_COOKED| on the way out. A framebuffer descriptor has
+commands of its own, and any other kind has none.
+
+@<stdlib-file procedures@>=
+def StdlibFile_Ioctl($fd, $cmd, $arg) -> $ret:
+  $ret = syscall SYS_IOCTL($fd, $cmd, $arg);
+  return $ret;
+end
+
+@ @<Declare file stdlib constants@>=
+const SYS_IOCTL      = 49;
+const TTY_IOCTL_GETMODE = 0;
+const TTY_IOCTL_SETMODE = 1;
+const TTY_MODE_ECHO     = 1;
+const TTY_MODE_ICANON   = 2;
+const TTY_MODE_ISIG     = 4;
+const TTY_MODE_COOKED   = 7;
+const TTY_MODE_RAW      = 0;
+
+@ |Pipe| makes a pipe and stores its read and write descriptors in the two
+octabytes at |$outAddr|, returning zero. The kernel takes that address from
+the first octabyte of a frame, while the |syscall| statement passes a single
+argument in |$255|; so |Pipe| adds a second argument, which the kernel
+ignores, and gets a frame.
+
+@<stdlib-file procedures@>=
+def StdlibFile_Pipe($outAddr) -> $rc:
+  $rc = syscall SYS_PIPE($outAddr, 0);
+  return $rc;
+end
+
+@ @<Declare file stdlib constants@>=
+const SYS_PIPE       = 12;
+
+@ |Fcntl| reads and sets a descriptor's flags. The flag word is the kernel's
+own, so |O_NONBLOCK| is its nonblocking bit. |F_SETFL| with |O_NONBLOCK|
+makes reads and writes that would wait fail with |ERR_AGAIN| instead. The
+bit lives in the open-file description, which a file, a pipe or a socket has
+and the console does not, so on the console the call fails with |ERR_INVAL|.
+
+@<stdlib-file procedures@>=
+def StdlibFile_Fcntl($fd, $cmd, $arg) -> $ret:
+  $ret = syscall SYS_FCNTL($fd, $cmd, $arg);
+  return $ret;
+end
+
+@ |Fcntl| is system call 51; |F_GETFL| reads the flag word and |F_SETFL|
+sets it.
+
+@<Declare file stdlib constants@>=
+const SYS_FCNTL      = 51;
+const F_GETFL    = 3;
+const F_SETFL    = 4;
+const O_NONBLOCK = 1;
+
+@ |Poll| looks at the |$n| entries of the poll set at |$set| and answers how
+many are ready. Each entry is |POLL_ENTRY_BYTES| long, three octabytes: the
+descriptor at |POLL_FD_OFF|, the events wanted at |POLL_EVENTS_OFF|, and at
+|POLL_REVENTS_OFF| the events found, which the call writes. The events are
+|POLLIN|, readable without waiting, and |POLLOUT|, writable without waiting.
+End of input counts as readable. An invalid descriptor contributes no ready
+events. A |$timeout| of 0 answers at once. A negative one waits until some
+entry is ready, so it can wait indefinitely if no valid descriptor can
+become ready for a requested event. A positive timeout fails with
+|ERR_INVAL|. The set must be octabyte-aligned and hold at most |FS_MAX_FDS|
+entries (256).
+
+@<stdlib-file procedures@>=
+def StdlibFile_Poll($set, $n, $timeout) -> $ready:
+  $ready = syscall SYS_POLL($set, $n, $timeout);
+  return $ready;
+end
+
+@ @<Declare file stdlib constants@>=
+const SYS_POLL       = 50;
+const POLLIN  = 1;
+const POLLOUT = 4;
+const POLL_FD_OFF      = 0;
+const POLL_EVENTS_OFF  = 8;
+const POLL_REVENTS_OFF = 16;
+const POLL_ENTRY_BYTES = 24;
+
+@ |PollEntry| fills entry |$i| of the set at |$set| with the descriptor |$fd|
+and the events |$events|. It leaves the events-found field for |Poll| to fill.
+
+@<stdlib-file procedures@>=
+def StdlibFile_PollEntry($set, $i, $fd, $events):
+  register $entry;
+  $entry = $i * POLL_ENTRY_BYTES;
+  $entry = $entry + $set;
+  [$entry + POLL_FD_OFF].o = $fd;
+  [$entry + POLL_EVENTS_OFF].o = $events;
+  return;
+end
+
+@ |Truncate| empties the file open on |$fd|, which must have been opened with
+write access, and returns zero.
+
+@<stdlib-file procedures@>=
+def StdlibFile_Truncate($fd) -> $rc:
+  $rc = syscall SYS_TRUNCATE($fd);
+  return $rc;
+end
+
+@ @<Declare file stdlib constants@>=
+const SYS_TRUNCATE   = 71;
+
+@ |ReadLine| reads one line from |$fd| into the |$cap| bytes at |$buf|, a
+byte to a read, since a read of the console answers one byte at most. Each
+byte lands in |StdlibFileLineByte| first. The linefeed ends the line and is
+not stored. Bytes past the capacity are read and dropped, so that an
+over-long line cannot spill into the next one, and the length given for such
+a line is one more than the capacity, which no line that fits can have.
+
+The answer is the line's length, $-1$ at the end of input with no bytes
+gathered, or $-2$ when a read fails. After a nonnegative answer,
+|StdlibFileLineByte| holds a linefeed if the line ended at one. A negative
+answer can leave the byte from a previous call in place. With |$erase|
+nonzero, backspace and DEL remove the last byte gathered, as on a terminal.
+Neither moves before the start of the line, and an over-long line stays
+over-long.
+
+@<Declare file stdlib constants@>=
+const FILE_CH_BS  = 8;
+const FILE_CH_LF  = #0A;
+const FILE_CH_DEL = 127;
+
+@<Reserve file stdlib data@>=
+octa StdlibFileLineByte 0;
+
+@<stdlib-file procedures@>=
+def StdlibFile_ReadLine($fd, $buf, $cap, $erase) -> $count:
+  register $n, $byte, $addr, $tmp;
+  $count = 0;
+  Loop:
+  $n = call StdlibFile_Read($fd, &StdlibFileLineByte, 1);
+  goto Failed if $n is neg;
+  goto Eof if $n is zero;
+  $byte = [&StdlibFileLineByte].bu;
+  $tmp = $byte cmp FILE_CH_LF;
+  goto Done if $tmp is zero;
+  goto Store if $erase is zero;
+  $tmp = $byte cmp FILE_CH_BS;
+  goto Erase if $tmp is zero;
+  $tmp = $byte cmp FILE_CH_DEL;
+  goto Erase if $tmp is zero;
+  Store:
+  $tmp = $count cmp $cap;
+  goto Over if $tmp is nonneg;
+  $addr = $buf + $count;
+  [$addr].bu = $byte;
+  $count = $count + 1;
+  goto Loop;
+  Over:
+  $count = $cap + 1;
+  goto Loop;
+  Erase:
+  goto Loop if $count is zero;
+  $tmp = $count cmp $cap;
+  goto Loop if $tmp is pos;
+  $count = $count - 1;
+  goto Loop;
+  Failed:
+  $count = -2;
+  return $count;
+  Eof:
+  goto Done if $count is nonzero;
+  $count = -1;
+  Done:
+  return $count;
+end
+
+@ Creating a file that is already there fails. A program that writes a new
+version over an old one, as the shell does for |>| and the editor for a save,
+wants the name to hold an empty file either way, and |Replace| gives it one.
+It tries a plain create first, which is all a new name needs; if the create
+fails it opens the file and empties it. It is the old file made empty, so hard
+links, owner and mode all stay, and a descriptor open on it sees it empty too.
+A name that cannot be written, a directory for one, fails. |Replace| returns
+zero or a negated error code.
+
+@<stdlib-file procedures@>=
+def StdlibFile_Replace($path, $len) -> $rc:
+  register $fd;
+
+  $rc = call StdlibFile_CreatePath($path, $len);
+  goto Done if $rc is zero;
+  $rc = call StdlibFile_OpenPath($path, $len, OPEN_W);
+  goto Done if $rc is neg;
+  $fd = $rc;
+  $rc = call StdlibFile_Truncate($fd);
+  call StdlibFile_Close($fd);
+  Done:
+  return $rc;
+end

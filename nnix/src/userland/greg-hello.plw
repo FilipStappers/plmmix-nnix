@@ -1,0 +1,67 @@
+@* greg-hello: a program with static data.
+
+|greg-hello| writes the line |GREG!| to the console and exits with status~0,
+through the same |fwrite| as |fwrite-hello|. What differs is where the
+message comes from. |fwrite-hello| built its bytes with stores; here they are
+part of the image, laid down by a |byte| declaration, and the program needs
+only their address. Taking the address of a data label, |&HelloMsg|, reads a
+global register that holds it. The image's GREG list gives that register its
+value, and the loader of {\it Exec loader\/} sets it before the program
+starts at |main|.
+
+Everything still lies in the one page of code: |main| at |#0100|, the
+message at |#0180|, and the argument frame, which the program writes at run
+time, at |#1F08|.
+
+@<Program@>=
+@<Declare greg-hello constants@>
+code:
+  @<Place greg-hello data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+@<Define greg-hello procedures@>
+
+@<Declare greg-hello constants@>=
+const SYS_HALT   = 0;
+const SYS_FWRITE = 6;
+const SYS_EXIT   = 16;
+const STDOUT_FD  = 1;
+const FRM_ADDR   = #1F08;
+
+@ The message is placed by an explicit |loc|. The placement stands in a
+|code:| block ahead of |main|, so that |HelloMsg| is declared before the
+|&HelloMsg| that uses it, and its closing |loc #0100| returns the code to
+where |main| must start.
+
+@<Place greg-hello data@>=
+loc #0180;
+byte HelloMsg "GREG!", #0A, 0;
+loc #0100;
+
+@ |ProgramMain| writes the frame |{1, &HelloMsg, 6}|, traps |fwrite|, and
+exits with status~0.
+
+@<Define greg-hello procedures@>=
+def ProgramMain():
+  register $sp, $tmp;
+
+  $sp = FRM_ADDR;
+  $tmp = STDOUT_FD;
+  [$sp].o = $tmp;
+  $sp = $sp + 8;
+  $tmp = &HelloMsg;
+  [$sp].o = $tmp;
+  $sp = $sp + 8;
+  $tmp = len HelloMsg;
+  [$sp].o = $tmp;
+
+  $255 = FRM_ADDR;
+  trap 1, 0, SYS_FWRITE;
+
+  $255 = 0;
+  trap 1, 0, SYS_EXIT;
+  return;
+end

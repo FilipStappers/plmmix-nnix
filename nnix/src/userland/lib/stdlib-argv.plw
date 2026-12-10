@@ -1,0 +1,53 @@
+@* nnix stdlib: argument vector access.
+
+A program finds its arguments on the argument page that exec maps for it at
+the fixed address |ARGV_BASE|, as {\it The argument page\/} describes. The
+first octabyte is the count |argc|. A table follows with a pair of octabytes
+for each argument |i|: the address of its bytes, at |ARGV_BASE + 8 + 16i|,
+and their length, at |ARGV_BASE + 16 + 16i|. The bytes come after the table,
+with no terminator, because every call that takes a name, as
+|SYS_OPENPATH| does, takes a pointer and a length.
+
+This module reads the page and makes no system call. |Argc| returns the
+count, |Argv| the address of argument |i|, and |ArgvLen| its length. None of
+them checks |i| against |argc|. A program started without an argument
+vector, as |ExecPath| starts one, has no argument page at all, and must not
+call them.
+
+@<Program@>=
+@<Declare argv stdlib constants@>
+@<stdlib-argv procedures@>
+
+@ |ARGV_BASE| is |#400000|, four megabytes into the program's segment. The
+loader puts every page of the image below it, and the heap begins above it,
+at |#500000|; the register stack lives in another segment. The kernel names
+the same address |USER_ARGV_BASE|, and the two must agree.
+
+@<Declare argv stdlib constants@>=
+const ARGV_BASE = #400000;
+
+@<stdlib-argv procedures@>=
+def StdlibArgv_Argc() -> $argc:
+  register $addr;
+  $addr = ARGV_BASE;
+  $argc = [$addr].o;
+  return $argc;
+end
+
+@<stdlib-argv procedures@>=
+def StdlibArgv_Argv($i) -> $ptr:
+  register $addr;
+  $addr = $i << 4;
+  $addr = $addr + ARGV_BASE;
+  $ptr = [$addr + 8].o;
+  return $ptr;
+end
+
+@<stdlib-argv procedures@>=
+def StdlibArgv_ArgvLen($i) -> $len:
+  register $addr;
+  $addr = $i << 4;
+  $addr = $addr + ARGV_BASE;
+  $len = [$addr + 16].o;
+  return $len;
+end

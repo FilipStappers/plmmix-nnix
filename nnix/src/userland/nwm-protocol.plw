@@ -1,0 +1,203 @@
+@* nwm-protocol: the messages of the window system.
+
+The window server |nwm| and its clients talk over one connection of
+{\it Loopback sockets\/}, and every message on it begins with a header of
+24 bytes, three octabytes: the operation, the id of the window it concerns,
+and the length of the payload that follows. A client's |WIN_CREATE| leaves
+the window id 0, and its other messages name the window they act on. The
+server takes the lowest free slot and uses its number plus one as the id.
+On a fresh server, two successive successful creates get ids~1 and~2.
+Destroying a window makes its slot available again. The server sends no
+reply to a create, and a rejected request consumes no slot. The one message
+that goes the other way is |WIN_EVENT|, which carries an input event with
+window id 0.
+
+|NwmPollFrame| gathers one whole message from a nonblocking descriptor,
+however the bytes arrive, keeping its place in a record the caller owns, so
+that a reader acts only on a complete message. A reader that is ahead of
+the writer finds ``not ready'', never a false end of input: both directions
+of a connection exist once |connect| returns. |NwmWriteFull| writes a whole
+message, and waits for room in a full socket even when the descriptor is
+nonblocking. |NwmSend| fills in a header and sends it with its payload.
+
+@<Program@>=
+@<Declare nwm protocol constants@>
+@<Window protocol procedures@>
+
+@ The port that |nwm| listens on must be below the 1024 ports of the socket
+table. Every field is an octabyte. A |WIN_CREATE| carries the width and
+height of the window; a |WIN_TITLE| the title's length and then its bytes;
+a |WIN_BLIT| a rectangle |x|, |y|, width and height within the window and
+then its pixels; a |WIN_EVENT| one input event as |/dev/input| gives it.
+The four client operations come first, and |WIN_EVENT| is the server's.
+
+A receive record holds the count of bytes of the frame seen so far, a sink
+of one octabyte, and then the header and the start of the payload. The sink
+comes before the header so that the header stays octa-aligned.
+
+@<Declare nwm protocol constants@>=
+const NWM_PORT = 900;
+const NWM_HEADER_BYTES = 24;
+const NWM_HDR_OP_OFF = 0;
+const NWM_HDR_WINID_OFF = 8;
+const NWM_HDR_LEN_OFF = 16;
+
+const NWM_CREATE_BYTES = 16;
+const NWM_CREATE_W_OFF = 0;
+const NWM_CREATE_H_OFF = 8;
+const NWM_TITLE_HEAD_BYTES = 8;
+const NWM_TITLE_LEN_OFF = 0;
+const NWM_BLIT_HEAD_BYTES = 32;
+const NWM_BLIT_X_OFF = 0;
+const NWM_BLIT_Y_OFF = 8;
+const NWM_BLIT_W_OFF = 16;
+const NWM_BLIT_H_OFF = 24;
+const NWM_EVENT_BYTES = 8;
+
+const WIN_CREATE  = 1;
+const WIN_TITLE   = 2;
+const WIN_BLIT    = 3;
+const WIN_DESTROY = 4;
+const WIN_EVENT   = 5;
+
+const NWM_RX_HAVE_OFF = 0;
+const NWM_RX_SINK_OFF = 8;
+const NWM_RX_HDR_OFF = 16;
+const NWM_RX_OP_OFF = 16;
+const NWM_RX_WINID_OFF = 24;
+const NWM_RX_LEN_OFF = 32;
+const NWM_RX_PAYLOAD_OFF = 40;
+const NWM_RX_OVERHEAD = 40;
+const NWM_FRAME_READY = 1;
+
+@ A byte stream has no message boundaries, and a nonblocking read stops
+wherever the writer happens to have got to, so a frame must be gathered across
+as many calls as it takes. The state lives in a receive record the caller
+reserves, |NWM_RX_OVERHEAD| bytes plus the payload capacity it wants.
+
+The header's |len| is what frames the stream. Whatever the op, known or not,
+the frame ends |len| bytes after the header, so an unknown message or an
+oversized one is passed over by count and the next header is found exactly.
+Payload bytes beyond the caller's capacity go to the sink, so a frame longer
+than the record is consumed in full and only its first |$cap| bytes are kept.
+A negative |len|, or one so large the total wraps, cannot be framed at all,
+and a stream that sends one is treated as closed.
+
+|NwmPollFrame| reads until the frame is complete or the descriptor has nothing
+more. Each read is bounded by the end of the header, the frame, or the space
+available in the record. It returns |NWM_FRAME_READY| with the frame in the
+record, to be read before the next call; 0 at the end of the input, when an
+unfinished frame is dropped; or the read's |-ERR_AGAIN| when no more bytes are
+ready yet.
+
+@<Window protocol procedures@>=
+def NwmPollFrame($fd, $rx, $cap) -> $result:
+  register $have, $need, $len, $dst, $tmp, $want, $space;
+
+  $have = [$rx + NWM_RX_HAVE_OFF].o;
+  Loop:
+  $need = NWM_HEADER_BYTES;
+  $tmp = $have cmp $need;
+  goto Read if $tmp is neg;
+
+  $len = [$rx + NWM_RX_LEN_OFF].o;
+  $result = 0;
+  goto Done if $len is neg;
+  $need = $need + $len;
+  goto Done if $need is neg;
+  $tmp = $have cmp $need;
+  goto Read if $tmp is neg;
+
+  $have = 0;
+  [$rx + NWM_RX_HAVE_OFF].o = $have;
+  $result = NWM_FRAME_READY;
+  return $result;
+
+  Read:
+  $want = $need - $have;
+  $dst = $rx + NWM_RX_SINK_OFF;
+  $tmp = $have - NWM_HEADER_BYTES;
+  goto Header if $tmp is neg;
+  $space = $cap - $tmp;
+  goto Sink if $space is nonpos;
+  $tmp = $want cmp $space;
+  $want = $space if $tmp is pos;
+  Header:
+  $dst = $rx + NWM_RX_HDR_OFF;
+  $dst = $dst + $have;
+  goto Receive;
+  Sink:
+  $tmp = $want cmp 8;
+  $want = 8 if $tmp is pos;
+  Receive:
+  $result = call StdlibFile_Read($fd, $dst, $want);
+  goto Stop if $result is nonpos;
+  $have = $have + $result;
+  goto Loop;
+
+  Stop:
+  [$rx + NWM_RX_HAVE_OFF].o = $have;
+  Done:
+  return $result;
+end
+
+@ |NwmWriteFull| writes |$n| bytes from |$buf| to |$fd|. After a short
+write it advances to the unwritten suffix.
+
+|nwm| and |nterm| mark their sockets |O_NONBLOCK| for reading, and a
+nonblocking write to a full socket fails with |ERR_AGAIN| rather than wait.
+A message must not lose its tail that way, so a would-block write is retried
+with the flag cleared, which waits for room as a blocking write does, and
+the flag is then put back. A blocking write that fails, or a retry that
+does, means the peer is gone, and the count so far is returned.
+
+@<Window protocol procedures@>=
+def NwmWriteFull($fd, $buf, $n) -> $count:
+  register $i, $tmp, $addr, $put, $left, $flags;
+
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $n;
+  goto Done if $tmp is nonneg;
+
+  $addr = $buf + $i;
+  $left = $n - $i;
+  $put = call StdlibFile_Write($fd, $addr, $left);
+  goto Next if $put is pos;
+  $tmp = $put + ERR_AGAIN;
+  goto Done if $tmp is nonzero;
+  $flags = call StdlibFile_Fcntl($fd, F_GETFL, 0);
+  goto Done if $flags is nonpos;
+  call StdlibFile_Fcntl($fd, F_SETFL, 0);
+  $put = call StdlibFile_Write($fd, $addr, $left);
+  call StdlibFile_Fcntl($fd, F_SETFL, $flags);
+  goto Done if $put is nonpos;
+
+  Next:
+  $i = $i + $put;
+  goto Loop;
+  Done:
+  $count = $i;
+  return $count;
+end
+
+@ |NwmSend| sends one message: the operation |$op| for window |$win| with a
+payload of |$len| bytes. The caller keeps the message in one buffer, |$msg|,
+with the payload at offset |NWM_HEADER_BYTES| and the header's place free in
+front of it. |NwmSend| fills in the three fields and writes header and
+payload with one |NwmWriteFull|. It answers 0 when the whole message went
+out, and $-1$ otherwise.
+
+@<Window protocol procedures@>=
+def NwmSend($fd, $op, $win, $msg, $len) -> $rc:
+  register $total, $tmp;
+  [$msg + NWM_HDR_OP_OFF].o = $op;
+  [$msg + NWM_HDR_WINID_OFF].o = $win;
+  [$msg + NWM_HDR_LEN_OFF].o = $len;
+  $total = $len + NWM_HEADER_BYTES;
+  $tmp = call NwmWriteFull($fd, $msg, $total);
+  $rc = 0;
+  $tmp = $tmp cmp $total;
+  $rc = -1 if $tmp is nonzero;
+  return $rc;
+end

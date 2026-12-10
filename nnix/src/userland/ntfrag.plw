@@ -1,0 +1,164 @@
+@* ntfrag — a window server that talks slowly to nterm.
+
+The |nterm-fragment| smoke's |/init|. It stands where |nwm| would, starts
+|nterm| as |/nwmclient|, and sends it an op nobody knows with a payload,
+keydowns for |x| and |y|, and a Ctrl-D, every byte in a write of its own.
+Between bytes it yields and takes whatever |nterm| has sent, counting the
+glyph cells its |WIN_BLIT| frames carry. |nterm| joins adjacent cells of a
+row into one blit, whose payload holds the rectangle's four octabytes and
+then one 8 by 16 glyph per cell, so the header's |len| alone gives the count.
+The cells are the same whatever order the keys and the shell's output
+interleave in: the shell's banner and prompts, the local echo of the two
+keys, and the shell's complaint about the command |xy| that the Ctrl-D ends.
+A terminal that lost its place in the stream draws a different number of
+them, and the exit status is 0 only for the right one.
+
+@<Program@>=
+@<Declare ntfrag constants@>
+data $DataBase:
+  @<Reserve ntfrag static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-proc.plw";
+include "lib/stdlib-socket.plw";
+include "nwm-protocol.plw";
+@<Define ntfrag procedures@>
+
+@ Keydown events have the same layout as the ones |nwm| forwards. Only the
+header of what comes back matters, so the receive record keeps no payload.
+
+@<Declare ntfrag constants@>=
+const SYS_HALT = 0;
+const NF_BACKLOG = 4;
+const NF_RX_BYTES = 40;
+const NF_FRAME_BYTES = 64;
+const NF_UNKNOWN_OP = 99;
+const NF_UNKNOWN_LEN = 16;
+const NF_EVENT_LEN = 8;
+const NF_PAYLOAD = 24;
+const NF_BLIT_RECT_BYTES = 32;
+const NF_GLYPH_BYTES = 128;
+const NF_EXPECTED_CELLS = 41;
+const NF_KEY_X = #0100780000000000;
+const NF_KEY_Y = #0100790000000000;
+const NF_KEY_EOT = #0100040000000000;
+
+@<Reserve ntfrag static data@>=
+greg $NfTx[NF_FRAME_BYTES];
+greg $NfRx[NF_RX_BYTES];
+byte NfClientPath "/nwmclient", 0;
+octa NfCells 0;
+
+@ Take every frame that is ready, counting the cells of
+its blits. The result is what the last
+poll returned, so a caller can see the end of input.
+
+@<Define ntfrag procedures@>=
+def NfDrain($fd) -> $got:
+  register $op, $tmp, $cells;
+  Loop:
+  $got = call NwmPollFrame($fd, $NfRx, 0);
+  $tmp = $got cmp NWM_FRAME_READY;
+  goto Done if $tmp is nonzero;
+  $op = [$NfRx + NWM_RX_OP_OFF].o;
+  $tmp = $op cmp WIN_BLIT;
+  goto Loop if $tmp is nonzero;
+  $cells = [$NfRx + NWM_RX_LEN_OFF].o;
+  $cells = $cells - NF_BLIT_RECT_BYTES;
+  $cells = $cells / NF_GLYPH_BYTES;
+  $tmp = [&NfCells].o;
+  $tmp = $tmp + $cells;
+  [&NfCells].o = $tmp;
+  goto Loop;
+  Done:
+  return $got;
+end
+
+@ @<Define ntfrag procedures@>=
+def NfSendSlow($fd, $ssN):
+  register $i, $tmp, $addr;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $ssN;
+  goto Done if $tmp is nonneg;
+  $addr = $NfTx + $i;
+  call StdlibFile_Write($fd, $addr, 1);
+  call StdlibProc_SchedYield();
+  call NfDrain($fd);
+  $i = $i + 1;
+  goto Loop;
+  Done:
+  return;
+end
+
+def NfFrame($fd, $op, $len):
+  register $tmp;
+  [$NfTx + NWM_HDR_OP_OFF].o = $op;
+  $tmp = 0;
+  [$NfTx + NWM_HDR_WINID_OFF].o = $tmp;
+  [$NfTx + NWM_HDR_LEN_OFF].o = $len;
+  $tmp = $len + NWM_HEADER_BYTES;
+  call NfSendSlow($fd, $tmp);
+  return;
+end
+
+def NfKey($fd, $ev):
+  [$NfTx + NF_PAYLOAD].o = $ev;
+  call NfFrame($fd, WIN_EVENT, NF_EVENT_LEN);
+  return;
+end
+
+@ @<Define ntfrag procedures@>=
+def ProgramMain():
+  register $listen, $fd, $tmp;
+
+  $listen = call StdlibSocket_Socket();
+  $tmp = call StdlibSocket_Bind($listen, NWM_PORT);
+  $tmp = call StdlibSocket_Listen($listen, NF_BACKLOG);
+
+  $tmp = call StdlibProc_Fork();
+  goto Child if $tmp is zero;
+
+  $fd = call StdlibSocket_Accept($listen);
+  call StdlibFile_Fcntl($fd, F_SETFL, O_NONBLOCK);
+
+  $tmp = WIN_DESTROY;
+  [$NfTx + NF_PAYLOAD].o = $tmp;
+  [$NfTx + 32].o = $tmp;
+  call NfFrame($fd, NF_UNKNOWN_OP, NF_UNKNOWN_LEN);
+
+  $tmp = NF_KEY_X;
+  call NfKey($fd, $tmp);
+  $tmp = NF_KEY_Y;
+  call NfKey($fd, $tmp);
+  $tmp = NF_KEY_EOT;
+  call NfKey($fd, $tmp);
+
+  WaitEnd:
+  $tmp = call NfDrain($fd);
+  goto Finished if $tmp is zero;
+  call StdlibProc_SchedYield();
+  goto WaitEnd;
+
+  Finished:
+  $tmp = call StdlibProc_Wait();
+  $tmp = [&NfCells].o;
+  $tmp = $tmp cmp NF_EXPECTED_CELLS;
+  goto Wrong if $tmp is nonzero;
+  call StdlibCore_Exit(0);
+  return;
+
+  Wrong:
+  call StdlibCore_Exit(1);
+  return;
+
+  Child:
+  $tmp = call StdlibProc_ExecPath(&NfClientPath, len NfClientPath);
+  call StdlibCore_Exit(1);
+  return;
+end

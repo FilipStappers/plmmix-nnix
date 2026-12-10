@@ -1,0 +1,1285 @@
+@* Files and directories.
+
+A program asks for the bytes of a file by its name and by their offset, but
+NNFS keeps only inodes and blocks. An inode reaches its data through a direct
+pointer and three indirect roots, and has no name. This chapter adds the two
+maps that make a filesystem of them. The first takes a file and a byte
+offset to the disk block that holds the byte.
+The second takes a directory and a name to an inode, through the {\it
+directory entries\/}@^directory entry@> kept in the directory's own blocks. A
+directory is stored as a file, so the second map is built on the first. Paths,
+mounts and permissions come in {\it The name tree\/}.
+
+@ One rule governs every procedure that follows. Every block of the file
+system is read and written through the buffer cache, and a call that reaches
+the cache may evict a slot and fill it with another block. That holds for
+|BufCacheGet| itself, for |NnfsAllocBlock|, |NnfsFreeBlock| and
+|NnfsAllocInode|, and for every procedure here that calls them. An address
+inside a cache slot is therefore good only until the next such call. So the
+code keeps block numbers and inode numbers, which no call can change, and
+fetches a block's address again after every call that may have moved it. This
+is the {\it re-fetch rule\/}@^re-fetch rule@>.
+
+The cache has one more property the code relies on. A block the device would
+not deliver comes back as the {\it sink\/}, a block of zeros that belongs to
+no block number, and the cache raises |BufCacheError|. Zeros read as empty
+everywhere below: no pointers, no entries, no link. Where taking the sink for
+an empty block would lead to freeing something, the code checks
+|BufCacheError| first.
+
+@* Descriptors.
+
+Inside the kernel a file is an inode number. A running program holds no files,
+directories or names. It holds {\it file descriptors\/}@^file descriptor@>,
+small integers that each stand for something it has opened. Every read and
+write goes through one, to a file, a directory, a device, a pipe or a socket
+alike. Once a file is open its path is forgotten. What remains is a {\it
+kind\/}, which says which code reads and writes it; an {\it object\/}, which
+says which file, pipe or socket; and an {\it open-file
+description\/}@^open-file description@>, which holds the offset and what the
+open allowed. The descriptors themselves belong to {\it Open files\/}. This
+chapter and the name tree need only the kinds and the open-file descriptions,
+which follow here. Pipes and sockets hand out descriptors of their own,
+through |FsFdClaimOpen| of {\it Open files\/}.
+
+@ There are thirteen kinds, and a descriptor of each kind reads and writes as
+the table shows. ``Refused'' means the call fails with |ERR_BADF|, for a
+descriptor not of the kind needed; ``waits'' means it parks until it can go
+on.
+\medskip
+\halign{\quad #\hfil&\quad #\hfil&\quad #\hfil&\quad #\hfil&\quad #\hfil\cr
+kind&names&object&reading gives&writing does\cr
+0&a file&inode&its bytes&its bytes\cr
+0&a directory&inode&|ERR_ISDIR|&refused\cr
+1&a pipe's read end&pipe&a byte, or waits&refused\cr
+2&a pipe's write end&pipe&refused&bytes, or waits\cr
+3&console input&0&a byte, or waits&refused\cr
+4&console output&0&refused&to the console\cr
+5&|/dev/null|&0&end of file&discarded\cr
+6&|/dev/zero|&0&fills with zeros&discarded\cr
+7&a RAMFS file&slot&its bytes&its bytes\cr
+8&a RAMFS directory&mount&|ERR_ISDIR|&refused\cr
+9&|/dev/fb|&0&end of file&pixels\cr
+10&|/dev/input|&0&an event, or waits&refused\cr
+11&a socket&socket&from its pipe&to its pipe\cr
+12&|/dev/console|&0&a byte, or waits&to the console\cr}
+\medskip
+\noindent
+|ERR_ISDIR| says a directory stood where a file was needed.
+A directory is also read entry by entry, through |FsReadDirFd|, and a RAMFS
+directory only that way. RAMFS, a small filesystem kept in memory, comes in
+{\it The name tree\/}; its files are named by their slots and its directories
+by their mounts.
+
+@<Constants@>=
+const FD_KIND_FILE = 0;
+const FD_KIND_PIPE_RD = 1;
+const FD_KIND_PIPE_WR = 2;
+const FD_KIND_CONSOLE_IN = 3;
+const FD_KIND_CONSOLE_OUT = 4;
+const FD_KIND_NULL = 5;
+const FD_KIND_ZERO = 6;
+const FD_KIND_RAMFS = 7;
+const FD_KIND_RAMFS_DIR = 8;
+const FD_KIND_FB = 9;
+const FD_KIND_INPUT = 10;
+const FD_KIND_SOCKET = 11;
+const FD_KIND_CONSOLE = 12;
+const FD_KIND_COUNT = 13;
+const ERR_BADF = 4;         # not an open descriptor of the kind needed
+const ERR_ISDIR = 9;        # a directory where a file was needed
+
+@ Opening creates an open-file description, and the description, not the
+descriptor, holds the offset. A fork, or a |dup| or |dup2| call, copies the
+descriptor and shares the description, so a read through one copy moves the
+position that every copy sees. A shell that gives its output file to two
+commands in turn relies on that: the second writes after the first. Opening
+the same file a second time makes a description of its own, with its own
+offset.
+
+A description is six octas. |OPEN_REFS_OFF| counts the descriptors that name
+it, and 0 marks a free entry. |OPEN_OFFSET_OFF| is the offset. |OPEN_KIND_OFF|
+and |OPEN_OBJECT_OFF| repeat the kind and object of the descriptor that opened
+it. |OPEN_ACCESS_OFF| holds the access the open granted: reading, writing or
+both. The permission bits are checked once, at open, and later changes to the
+file's mode do not affect a description already open. |OPEN_FLAGS_OFF| holds
+the non-blocking flag, which every copy shares. The other flag, which closes
+a descriptor when its process execs a new program, stays with the descriptor,
+since each copy has its own.
+
+All processes share one table of 1024 descriptions, |FS_MAX_OPEN|, in its own
+region of the kernel address map. |FsOpenHigh| is one past the highest entry
+ever handed out. Every entry at or above it is free, so no scan of the table
+looks beyond it.
+
+@<Constants@>=
+const FS_MAX_OPEN = 1024;
+const OPEN_REFS_OFF = 0;
+const OPEN_OFFSET_OFF = 8;
+const OPEN_KIND_OFF = 16;
+const OPEN_OBJECT_OFF = 24;
+const OPEN_ACCESS_OFF = 32;
+const OPEN_FLAGS_OFF = 40;
+const OPEN_ENTRY_SIZE = 48;
+
+@<Open-file description table@>=
+loc FsOpenTableAddr;
+reserve FS_MAX_OPEN * OPEN_ENTRY_SIZE;
+octa FsOpenHigh 0;
+
+@ An open file outlives its last name. Unlinking it removes the name and
+drops the link count, but the inode and its blocks, or the RAMFS slot, stay
+allocated while any description is open on them. Otherwise the next file
+created could take them over, and an old descriptor would read and write the
+newcomer. |FsOpenCount| answers how many descriptions are open on a kind and
+object, and every path that lets a file go asks it first.
+
+@<Procedures@>=
+def FsOpenCount($kind, $object) -> $count:
+  register $open, $end, $tmp;
+
+  $count = 0;
+  $open = FsOpenTableAddr;
+  $end = [&FsOpenHigh].o;
+  $end = $end * OPEN_ENTRY_SIZE;
+  $end = $end + FsOpenTableAddr;
+  Loop:
+  $tmp = $open cmp $end;
+  goto Done if $tmp is zero;
+  $tmp = [$open + OPEN_REFS_OFF].o;
+  goto Next if $tmp is zero;
+  $tmp = [$open + OPEN_KIND_OFF].o;
+  $tmp = $tmp cmp $kind;
+  goto Next if $tmp is nonzero;
+  $tmp = [$open + OPEN_OBJECT_OFF].o;
+  $tmp = $tmp cmp $object;
+  goto Next if $tmp is nonzero;
+  $count = $count + 1;
+  Next:
+  $open = $open + OPEN_ENTRY_SIZE;
+  goto Loop;
+  Done:
+  return $count;
+end
+
+@* Mapping an offset to a block.
+
+Every read or write of a file needs the disk block that holds a given byte.
+The map from a file offset to a disk block goes by the {\it logical block
+index\/}@^logical block index@>, the offset divided by the block size. Each
+index has one place in the tree of pointers rooted in the inode, and the four
+{\it reaches\/} of {\it NNFS on the disk\/} divide the indices among them:
+\medskip
+\halign{\quad #\hfil&\quad #\hfil\cr
+index $i$&where the block's number is kept\cr
+0&|direct[0]| in the inode\cr
+1 to 512&slot $i-1$ of the single-indirect block\cr
+513 to 262656&the double-indirect block, two 512-way digits of $i-513$\cr
+262657 and up&the triple-indirect block, three 512-way digits of
+$i-262657$\cr}
+\medskip
+\noindent
+An index past the triple-indirect reach maps to nothing; its offset lies at
+or beyond |NNFS_MAX_FILE_SIZE|.
+
+A pointer of zero names no block. For a reader that is a {\it hole\/}@^hole@>:
+the map answers 0 and the read path supplies zeros, so the holes of a sparse
+file take no blocks at all. For a writer the map fills the hole as it goes: a
+pointer block on the first write into its region, and the data block on the
+first write into that block. Either kind of block comes zeroed, so a block the
+map fills reads as the hole did until it is written. A walk that fails part of
+the way, because the disk is full, may leave fresh pointer blocks that name
+nothing, and |FsPruneEmptyPtrs| below takes them out again.
+
+@ A block is $2^{12}$ bytes, so the logical block index is the offset shifted
+right by 12 bits, |NNFS_BLOCK_SIZE_SHIFT|. A reach is counted in blocks: 512
+for the single-indirect block, |NNFS_BLOCK_PTRS_PER_BLOCK|, and $512^2$ and
+$512^3$ for the deeper ones, |NNFS_DBL_PTRS_PER_BLOCK| and
+|NNFS_TPL_PTRS_PER_BLOCK|. Within a reach the index splits into 512-way
+digits by shifts and masks. The low nine bits, |NNFS_PTRS_PER_BLOCK_MASK|,
+pick a slot of the last pointer block. In the triple-indirect reach
+|NNFS_DBL_PTRS_PER_BLOCK_SHIFT| and its mask split off the outer digit from
+the double-indirect index below it. The largest file has
+$(1+512+512^2+512^3)\times4096$ bytes, which is |NNFS_MAX_FILE_SIZE|.
+
+@<Constants@>=
+const NNFS_BLOCK_SIZE_SHIFT = 12;
+const NNFS_BLOCK_PTRS_PER_BLOCK = 512;
+const NNFS_PTRS_PER_BLOCK_SHIFT = 9;
+const NNFS_PTRS_PER_BLOCK_MASK = 511;
+const NNFS_DBL_PTRS_PER_BLOCK = 262144;
+const NNFS_DBL_PTRS_PER_BLOCK_SHIFT = 18;
+const NNFS_DBL_PTRS_PER_BLOCK_MASK = 262143;
+const NNFS_TPL_PTRS_PER_BLOCK = 134217728;
+const NNFS_MAX_FILE_SIZE = 550831656960;
+
+@ Three helpers do the work of one level. A block from |NnfsAllocBlock| holds
+whatever its last owner left in it, and the map zeroes every block it fills
+in. A pointer block must hold zeros before anything links it in, or its 512
+slots would name whatever blocks its last owner had. A data block must hold
+zeros because a write may start partway into it, and the bytes in front of
+the write lie inside the file and are read back; they must read as zeros, not
+as a removed file's data. |FsAllocZeroBlock| allocates a block, stores zero in
+each of its octas through the cache, and joins it to the open transaction.
+|$alloc| says what the block is for. A pointer block is metadata, asked for
+with |FS_ALLOC_META|, and joins the journalled list through
+|NnfsTxnMarkDirty|; so does a directory's block, whose walk passes
+|FS_ALLOC_META| down to it. A data block, |$alloc| of 1, joins the ordered list
+through |NnfsTxnMarkOrdered|. A writer that is about to fill a data block from
+its first byte to its last says so with |FS_ALLOC_WHOLE|, and the zeroing is
+skipped, since every zero would be overwritten at once. The result is the
+block's number, or 0 when the disk is full.
+
+@<Constants@>=
+const FS_ALLOC_WHOLE = 2;
+const FS_ALLOC_META = 3;
+
+@<Procedures@>=
+def FsAllocZeroBlock($alloc) -> $block:
+  register $buf, $end, $tmp;
+
+  $block = call NnfsAllocBlock();
+  goto Done if $block is zero;
+
+  $buf = call BufCacheGet($block);
+  $tmp = $alloc cmp FS_ALLOC_WHOLE;
+  goto Join if $tmp is zero;
+  $end = $buf + BLOCK_SIZE;
+  Zero:
+  [$buf].o = 0;
+  $buf = $buf + 8;
+  $tmp = $buf cmp $end;
+  goto Zero if $tmp is nonzero;
+
+  Join:
+  $tmp = $alloc cmp FS_ALLOC_META;
+  goto Meta if $tmp is zero;
+  call NnfsTxnMarkOrdered($block);
+  goto Done;
+  Meta:
+  call NnfsTxnMarkDirty($block);
+
+  Done:
+  return $block;
+end
+
+@ |FsResolveSlot($ptrBlock, $slot, $alloc, $fill)| reads slot |$slot| of
+the pointer block |$ptrBlock| and returns the block it names. A reader,
+|$alloc| of 0, takes an empty slot as it is and gets 0. A writer fills it
+with a block from |FsAllocZeroBlock|, asked for with |$fill|, and stores the
+number in the slot; the allocation reaches the cache, so the pointer block's
+address is fetched again before the store, by the re-fetch rule. The caller
+chooses |$fill|: |$alloc| itself for a slot that names a data block, and
+|FS_ALLOC_META| for a slot that names another pointer block, as the outer
+slots of a double- or triple-indirect block do. The result is 0 when the disk
+is full.
+
+|FsResolveInodeSlot($inum, $field, $alloc, $fill)| does the same for the
+pointer in field |$field| of inode |$inum|, the direct pointer or one of the
+three indirect roots.
+
+@<Procedures@>=
+def FsResolveSlot($ptrBlock, $slot, $alloc, $fill) -> $block:
+  register $addr;
+
+  $addr = call BufCacheGet($ptrBlock);
+  $addr = $slot 8addu $addr;
+  $block = [$addr].o;
+  goto Done if $block is nonzero;
+  goto Done if $alloc is zero;
+
+  $block = call FsAllocZeroBlock($fill);
+  goto Done if $block is zero;
+  $addr = call BufCacheGet($ptrBlock);
+  $addr = $slot 8addu $addr;
+  [$addr].o = $block;
+  call NnfsTxnMarkDirty($ptrBlock);
+  Done:
+  return $block;
+end
+
+def FsResolveInodeSlot($inum, $field, $alloc, $fill) -> $block:
+  register $addr;
+
+  $addr = call NnfsInodeAddr($inum);
+  $block = [$addr + $field].o;
+  goto Done if $block is nonzero;
+  goto Done if $alloc is zero;
+
+  $block = call FsAllocZeroBlock($fill);
+  goto Done if $block is zero;
+  $addr = call NnfsInodeAddr($inum);
+  [$addr + $field].o = $block;
+  call NnfsInodeMarkDirty($inum);
+  Done:
+  return $block;
+end
+
+@ |FsResolveBlock| maps byte |$offset| of inode |$inum| to the number of
+the block that holds it. When |$alloc| is nonzero it allocates what is
+missing, and |$alloc| goes down to |FsAllocZeroBlock| to say what the block
+at the bottom is for. It takes the inode by number, not by address,
+because nearly every step reaches the cache, and fetches the record again each
+time it needs a field.
+
+The body is the dispatch on the index. Index 0 jumps to the direct pointer.
+Each later test first subtracts the reach before it, so that |$idx| ends as
+an index within its own reach, and the single-indirect case, the commonest
+past the first block, falls straight through. Every way out without a block
+meets at |ReturnZero|, where a writer's unfinished walk is pruned.
+
+@<Procedures@>=
+def FsResolveBlock($inum, $offset, $alloc) -> $block:
+  register $idx, $indirect, $tmp, $outer, $double, $middle, $inner, $triple;
+
+  $idx = $offset >> NNFS_BLOCK_SIZE_SHIFT;
+  goto Direct if $idx is zero;
+  $idx = $idx - 1;
+  $tmp = $idx cmp NNFS_BLOCK_PTRS_PER_BLOCK;
+  goto DoubleArm if $tmp is nonneg;
+  @<Resolve through the single-indirect block@>
+
+  Direct:
+  @<Resolve the direct pointer@>
+
+  DoubleArm:
+  $idx = $idx - NNFS_BLOCK_PTRS_PER_BLOCK;
+  $tmp = $idx cmp NNFS_DBL_PTRS_PER_BLOCK;
+  goto TripleArm if $tmp is nonneg;
+  @<Resolve through the double-indirect block@>
+
+  TripleArm:
+  $idx = $idx - NNFS_DBL_PTRS_PER_BLOCK;
+  $tmp = $idx cmp NNFS_TPL_PTRS_PER_BLOCK;
+  goto ReturnZero if $tmp is nonneg;
+  @<Resolve through the triple-indirect block@>
+
+  ReturnZero:
+  goto Zero if $alloc is zero;
+  call FsPruneEmptyPtrs($inum, $offset);
+  Zero:
+  $block = 0;
+  Return:
+  return $block;
+end
+
+@ The three indirect reaches have one shape. |FsResolveInodeSlot| reads the
+root from the inode, and a writer that finds it empty gets a zeroed pointer
+block linked in. Then |FsResolveSlot| descends from the root to the data
+block, one call per level. The single-indirect reach has a single level, its
+root, whose slot |$idx| names the data block.
+
+@<Resolve through the single-indirect block@>=
+$indirect = call FsResolveInodeSlot($inum, NNFS_INODE_INDIRECT_OFF, $alloc, FS_ALLOC_META);
+goto ReturnZero if $indirect is zero;
+$block = call FsResolveSlot($indirect, $idx, $alloc, $alloc);
+goto ReturnZero if $block is zero;
+goto Return;
+
+@ The direct pointer names the data block itself, so an empty one is filled
+as a data slot is.
+
+@<Resolve the direct pointer@>=
+$block = call FsResolveInodeSlot($inum, NNFS_INODE_DIRECT0_OFF, $alloc, $alloc);
+goto ReturnZero if $block is zero;
+goto Return;
+
+@ In the double-indirect reach the index splits into two 512-way digits. The
+outer one picks a slot of the root, which names a single-indirect block; the
+inner one picks the slot of that block which names the data block.
+
+@<Resolve through the double-indirect block@>=
+$outer = $idx >> NNFS_PTRS_PER_BLOCK_SHIFT;
+$idx = $idx & NNFS_PTRS_PER_BLOCK_MASK;
+$double = call FsResolveInodeSlot($inum, NNFS_INODE_DOUBLE_INDIRECT_OFF, $alloc, FS_ALLOC_META);
+goto ReturnZero if $double is zero;
+$indirect = call FsResolveSlot($double, $outer, $alloc, FS_ALLOC_META);
+goto ReturnZero if $indirect is zero;
+$block = call FsResolveSlot($indirect, $idx, $alloc, $alloc);
+goto ReturnZero if $block is zero;
+goto Return;
+
+@ In the triple-indirect reach there are three digits. The outer one picks a
+slot of the root, naming a double-indirect block; the middle one a slot of
+that, naming a single-indirect block; the inner one the slot naming the data
+block.
+
+@<Resolve through the triple-indirect block@>=
+$outer = $idx >> NNFS_DBL_PTRS_PER_BLOCK_SHIFT;
+$inner = $idx & NNFS_DBL_PTRS_PER_BLOCK_MASK;
+$middle = $inner >> NNFS_PTRS_PER_BLOCK_SHIFT;
+$inner = $inner & NNFS_PTRS_PER_BLOCK_MASK;
+$triple = call FsResolveInodeSlot($inum, NNFS_INODE_TRIPLE_INDIRECT_OFF, $alloc, FS_ALLOC_META);
+goto ReturnZero if $triple is zero;
+$double = call FsResolveSlot($triple, $outer, $alloc, FS_ALLOC_META);
+goto ReturnZero if $double is zero;
+$indirect = call FsResolveSlot($double, $middle, $alloc, FS_ALLOC_META);
+goto ReturnZero if $indirect is zero;
+$block = call FsResolveSlot($indirect, $inner, $alloc, $alloc);
+goto ReturnZero if $block is zero;
+goto Return;
+
+@ A writer's walk that fails part of the way may already have linked in
+pointer blocks for the levels above, each fresh and empty, and the file would
+then hold blocks that name nothing until it is emptied or removed. So the
+failure path, |FsPruneEmptyPtrs|, walks the same chain again from the bottom,
+and returns to the free pool every pointer block on it that names nothing,
+clearing the slot or inode field that named it. A pointer block that was
+already there and empty goes the same way, which costs nothing, since an empty
+pointer block stands only for holes.
+
+When the cache has failed, a block it could not deliver reads as the sink and
+would look empty however full it is, so then nothing is pruned. The
+transaction the walk runs in is abandoned instead, and its abort undoes the
+walk.
+
+@<Procedures@>=
+def FsPruneEmptyPtrs($inum, $offset):
+  register $idx, $tmp, $top, $mid, $outer, $middle, $addr;
+
+  $tmp = [&BufCacheError].o;
+  goto Done if $tmp is nonzero;
+  $idx = $offset >> NNFS_BLOCK_SIZE_SHIFT;
+  goto Done if $idx is zero;
+  $idx = $idx - 1;
+  $tmp = $idx cmp NNFS_BLOCK_PTRS_PER_BLOCK;
+  goto Double if $tmp is nonneg;
+  call FsPruneInodePtr($inum, NNFS_INODE_INDIRECT_OFF);
+  goto Done;
+
+  Double:
+  $idx = $idx - NNFS_BLOCK_PTRS_PER_BLOCK;
+  $tmp = $idx cmp NNFS_DBL_PTRS_PER_BLOCK;
+  goto Triple if $tmp is nonneg;
+  $outer = $idx >> NNFS_PTRS_PER_BLOCK_SHIFT;
+  $addr = call NnfsInodeAddr($inum);
+  $top = [$addr + NNFS_INODE_DOUBLE_INDIRECT_OFF].o;
+  goto Done if $top is zero;
+  call FsPrunePtrSlot($top, $outer);
+  call FsPruneInodePtr($inum, NNFS_INODE_DOUBLE_INDIRECT_OFF);
+  goto Done;
+
+  Triple:
+  $idx = $idx - NNFS_DBL_PTRS_PER_BLOCK;
+  $tmp = $idx cmp NNFS_TPL_PTRS_PER_BLOCK;
+  goto Done if $tmp is nonneg;
+  $outer = $idx >> NNFS_DBL_PTRS_PER_BLOCK_SHIFT;
+  $middle = $idx & NNFS_DBL_PTRS_PER_BLOCK_MASK;
+  $middle = $middle >> NNFS_PTRS_PER_BLOCK_SHIFT;
+  $addr = call NnfsInodeAddr($inum);
+  $top = [$addr + NNFS_INODE_TRIPLE_INDIRECT_OFF].o;
+  goto Done if $top is zero;
+  $addr = call BufCacheGet($top);
+  $addr = $outer 8addu $addr;
+  $mid = [$addr].o;
+  goto TopLevels if $mid is zero;
+  call FsPrunePtrSlot($mid, $middle);
+  TopLevels:
+  call FsPrunePtrSlot($top, $outer);
+  call FsPruneInodePtr($inum, NNFS_INODE_TRIPLE_INDIRECT_OFF);
+
+  Done:
+  return;
+end
+
+@ The two pruning steps differ only in where the pointer lives: in slot
+|$slot| of the pointer block |$parent| for |FsPrunePtrSlot|, in field
+|$field| of the inode for |FsPruneInodePtr|. Either one frees the block the
+pointer names only when |FsPtrBlockEmpty| finds every slot of it zero, and
+clears the pointer through a fresh fetch, by the re-fetch rule. That fetch
+could fail too, so the cache's error flag is checked once more before the
+store.
+
+@<Procedures@>=
+def FsPrunePtrSlot($parent, $slot):
+  register $addr, $child, $tmp;
+
+  $addr = call BufCacheGet($parent);
+  $addr = $slot 8addu $addr;
+  $child = [$addr].o;
+  goto Done if $child is zero;
+  $tmp = call FsPtrBlockEmpty($child);
+  goto Done if $tmp is zero;
+  $addr = call BufCacheGet($parent);
+  $tmp = [&BufCacheError].o;
+  goto Done if $tmp is nonzero;
+  $addr = $slot 8addu $addr;
+  [$addr].o = 0;
+  call NnfsTxnMarkDirty($parent);
+  $tmp = call NnfsFreeBlock($child);
+  Done:
+  return;
+end
+
+def FsPruneInodePtr($inum, $field):
+  register $addr, $child, $tmp;
+
+  $addr = call NnfsInodeAddr($inum);
+  $addr = $addr + $field;
+  $child = [$addr].o;
+  goto Done if $child is zero;
+  $tmp = call FsPtrBlockEmpty($child);
+  goto Done if $tmp is zero;
+  $addr = call NnfsInodeAddr($inum);
+  $tmp = [&BufCacheError].o;
+  goto Done if $tmp is nonzero;
+  $addr = $addr + $field;
+  [$addr].o = 0;
+  call NnfsInodeMarkDirty($inum);
+  $tmp = call NnfsFreeBlock($child);
+  Done:
+  return;
+end
+
+@ |FsPtrBlockEmpty| answers 1 when every octa of block |$block| is zero,
+and 0 when one is not or when the block could not be read.
+
+@<Procedures@>=
+def FsPtrBlockEmpty($block) -> $empty:
+  register $addr, $end, $tmp;
+
+  $empty = 0;
+  $addr = call BufCacheGet($block);
+  $tmp = [&BufCacheError].o;
+  goto Done if $tmp is nonzero;
+  $end = $addr + BLOCK_SIZE;
+  Loop:
+  $tmp = $addr cmp $end;
+  goto Empty if $tmp is zero;
+  $tmp = [$addr].o;
+  goto Done if $tmp is nonzero;
+  $addr = $addr + 8;
+  goto Loop;
+  Empty:
+  $empty = 1;
+  Done:
+  return $empty;
+end
+
+@* Directories.
+
+An inode has no name, so names are kept apart from the files they name, in
+directories. A directory@^directory@> is an inode of mode |FS_MODE_DIR|, as a
+regular file is one of mode |FS_MODE_FILE|, and its data blocks hold an array
+of entries. An entry is an eight-byte inode number followed by a 256-byte
+name field, 264 bytes in all, so a 4096-byte block holds fifteen entries and
+leaves 136 bytes unused. A name is 1 to 255 bytes long, |FS_NAME_MAX|, and is
+followed in the field by a NUL; the bytes past the NUL mean nothing. An
+entry whose inode number is 0 is a free slot, since inode 0 is never
+allocated. The root directory is inode 1, |FS_ROOT_INUM|. A directory's size
+field counts the entries it holds, not bytes, and no directory holds entries
+for |.| or |..|. The layout is part of the on-disk format, and the host tool
+that builds a disk image writes the same one.
+
+@<Constants@>=
+const FS_NAME_MAX = 255;
+const FS_DIR_ENTRY_SIZE = 264;
+const FS_DIR_ENTRY_INUM_OFF = 0;
+const FS_DIR_ENTRY_NAME_OFF = 8;
+const FS_DIR_ENTRIES_PER_BLOCK = 15;
+const FS_ROOT_INUM = 1;
+const FS_MODE_FILE = 0;
+const FS_MODE_DIR = 1;
+
+@ Every scan of a directory goes block by block, through
+|FsDirResolveBlock|: block |$blockIdx| of directory |$inum|, or 0 past
+the last. It is |FsResolveBlock| at the offset of that block. A block the
+directory grows by is asked for with |FS_ALLOC_META|, since entries are
+metadata and go in the journal. It comes zeroed, and so reads as fifteen free
+slots before anyone scans it; a block already present comes back untouched.
+
+Directories grow only through |FsDirAddEntry| below, which asks for block
+$k+1$ only when blocks 0 to $k$ are full. A directory's blocks therefore have
+no holes, and every scan stops at the first missing one.
+
+@<Procedures@>=
+def FsDirResolveBlock($inum, $blockIdx, $alloc) -> $blk:
+  register $offset;
+
+  $offset = $blockIdx << NNFS_BLOCK_SIZE_SHIFT;
+  $blk = call FsResolveBlock($inum, $offset, $alloc);
+  return $blk;
+end
+
+@ Within a block, entry |$i| lies |$i| times |FS_DIR_ENTRY_SIZE| above the
+block's first byte. |FsDirEntry| answers its address for the block whose
+bytes are at |$buf|.
+
+@<Procedures@>=
+def FsDirEntry($buf, $i) -> $entry:
+  $entry = $i * FS_DIR_ENTRY_SIZE;
+  $entry = $entry + $buf;
+  return $entry;
+end
+
+@ |FsIsDir| answers 1 when inode |$inum| is a directory and 0 when it is a
+file. An inode the cache could not deliver reads as the sink, of mode 0, and
+answers 0.
+
+@<Procedures@>=
+def FsIsDir($inum) -> $isDir:
+  register $addr, $tmp;
+
+  $isDir = 0;
+  $addr = call NnfsInodeAddr($inum);
+  $tmp = [$addr + NNFS_INODE_MODE_OFF].o;
+  $tmp = $tmp cmp FS_MODE_DIR;
+  goto Done if $tmp is nonzero;
+  $isDir = 1;
+  Done:
+  return $isDir;
+end
+
+@ Names are compared by |FsNameEq|. It matches the |$len| bytes at
+|$name|, a name as a caller passes it, without a terminator, against the entry
+name at |$entry|, which must end there too: the byte at |$entry + $len| must
+be the NUL, so that |hello| does not match |hello2|. It answers 1 for a match
+and 0 otherwise, and touches nothing but the two names.
+
+@<Procedures@>=
+def FsNameEq($name, $entry, $len) -> $result:
+  register $i, $tmp, $byteA, $byteB, $addr;
+
+  $i = 0;
+
+  Loop:
+  $tmp = $i cmp $len;
+  goto Trailing if $tmp is zero;
+
+  $addr = $name + $i;
+  $byteA = [$addr].bu;
+  $addr = $entry + $i;
+  $byteB = [$addr].bu;
+  $tmp = $byteA cmp $byteB;
+  goto NoMatch if $tmp is nonzero;
+
+  $i = $i + 1;
+  goto Loop;
+
+  Trailing:
+  $addr = $entry + $len;
+  $byteB = [$addr].bu;
+  goto NoMatch if $byteB is nonzero;
+
+  $result = 1;
+  return $result;
+
+  NoMatch:
+  $result = 0;
+  return $result;
+end
+
+@ Every call that makes a name, on any of the filesystems, first asks
+|FsNameOk| whether the |$len| bytes at |$addr| may be one: a file or a
+directory being created, the new name of a link, the new name of a rename. It
+answers $-$|ERR_BADNAME| for an empty name, for a name longer than
+|FS_NAME_MAX|, for |.| and |..|, and for a name that holds a separator or a
+NUL, and 0 for any other. A separator would make the name read back as two
+components of a path, and a NUL would end the stored name early. Every other
+byte, a control character included, may stand in a name.
+
+@<Procedures@>=
+def FsNameOk($addr, $len) -> $err:
+  register $i, $byte, $tmp;
+
+  $err = -ERR_BADNAME;
+  $tmp = $len cmp 1;
+  goto Done if $tmp is neg;
+  $tmp = $len cmp FS_NAME_MAX;
+  goto Done if $tmp is pos;
+  $i = 0;
+  @<Refuse the names |.| and |..|@>
+
+  Scan:
+  $tmp = $i cmp $len;
+  goto Ok if $tmp is nonneg;
+  $tmp = $addr + $i;
+  $byte = [$tmp].bu;
+  goto Done if $byte is zero;
+  $tmp = $byte cmp FS_PATH_SEP;
+  goto Done if $tmp is zero;
+  $i = $i + 1;
+  goto Scan;
+
+  Ok:
+  $err = 0;
+  Done:
+  return $err;
+end
+
+@ |ERR_BADNAME| is the code for a name that is empty, too long or malformed.
+
+@<Constants@>=
+const ERR_BADNAME = 10;     # a name that is empty, too long or malformed
+
+@ A name of one or two bytes that are all dots is one of the two.
+
+@<Refuse the names |.| and |..|@>=
+  $tmp = $len cmp 2;
+  goto Scan if $tmp is pos;
+  $byte = [$addr].bu;
+  $tmp = $byte cmp #2E;
+  goto Scan if $tmp is nonzero;
+  $tmp = $len cmp 1;
+  goto Done if $tmp is zero;
+  $tmp = $addr + 1;
+  $byte = [$tmp].bu;
+  $tmp = $byte cmp #2E;
+  goto Done if $tmp is zero;
+
+@ |FsCopyBytes| copies |$n| bytes from |$src| to |$dst|, and reaches no
+cache. Names are copied with it, and {\it Reading\/} and {\it Writing\/} copy
+file data with it a block at a time between the buffer cache and a user
+buffer. A loop that moves one byte at a time costs about eight instructions
+per byte. In a run that moves much file data, loading a 95\,KB program say,
+those loops are most of the work. So the middle of the copy goes an octabyte
+at a time, with eight times fewer turns of the loop, and only the bytes
+before and after it go one by one.
+
+The octa loop is taken only when the source and the destination agree modulo
+8. MMIX's octa load and store clear the low three bits of their address, so an
+octa access through a misaligned pointer would touch the wrong octabyte
+without a fault. The first loop copies bytes until the destination reaches a
+multiple of 8; the source, being congruent, reaches one at the same moment.
+The common case is congruent anyway: the data of a cache slot, which starts on
+an octabyte boundary, copied to a page-aligned buffer at block offset 0. Any
+other pair goes to the byte loop at once, which is slower but never wrong.
+
+@<Procedures@>=
+def FsCopyBytes($dst, $src, $n):
+  register $i, $tmp, $word, $lim;
+  $i = 0;
+  $tmp = $dst ^ $src;
+  $tmp = $tmp & 7;
+  goto ByteLoop if $tmp is nonzero;
+
+  Prologue:
+  $tmp = $i cmp $n;
+  goto Done if $tmp is nonneg;
+  $tmp = $dst + $i;
+  $tmp = $tmp & 7;
+  goto Octa if $tmp is zero;
+  $tmp = $src + $i;
+  $word = [$tmp].bu;
+  $tmp = $dst + $i;
+  [$tmp].bu = $word;
+  $i = $i + 1;
+  goto Prologue;
+
+  Octa:
+  $lim = $n - 7;
+  OctaLoop:
+  $tmp = $i cmp $lim;
+  goto ByteLoop if $tmp is nonneg;
+  $tmp = $src + $i;
+  $word = [$tmp].o;
+  $tmp = $dst + $i;
+  [$tmp].o = $word;
+  $i = $i + 8;
+  goto OctaLoop;
+
+  ByteLoop:
+  $tmp = $i cmp $n;
+  goto Done if $tmp is nonneg;
+  $tmp = $src + $i;
+  $word = [$tmp].bu;
+  $tmp = $dst + $i;
+  [$tmp].bu = $word;
+  $i = $i + 1;
+  goto ByteLoop;
+
+  Done:
+  return;
+end
+
+@ A stored name ends in a NUL. |FsNameLen| answers the number of bytes before
+it at |$addr|, and never more than |FS_NAME_MAX|, so a damaged entry with no
+NUL in its field is cut there. |FsCopyName| copies the |$len| bytes of a name
+from |$src| to |$dst| and puts a NUL after them. A directory entry stores its
+name this way, and so do an unveil entry ({\it Unveil\/}) and a directory
+read ({\it Reading\/}).
+
+@<Procedures@>=
+def FsNameLen($addr) -> $len:
+  register $byte, $tmp;
+
+  $len = 0;
+  Loop:
+  $tmp = $len cmp FS_NAME_MAX;
+  goto Done if $tmp is nonneg;
+  $byte = [$addr + $len].bu;
+  goto Done if $byte is zero;
+  $len = $len + 1;
+  goto Loop;
+
+  Done:
+  return $len;
+end
+
+def FsCopyName($dst, $src, $len):
+  call FsCopyBytes($dst, $src, $len);
+  [$dst + $len].bu = 0;
+  return;
+end
+
+@ |FsDirFind($inum, $nameAddr, $nameLen)| finds the entry that holds the
+|$nameLen| bytes at |$nameAddr| in directory |$inum|. It answers the entry's
+address in its block's cache slot, good until the next call that reaches the
+cache, and leaves the block's number in |FsDirFoundBlock|. It answers 0 when
+no entry holds the name, and 0 as well when an inode, pointer or directory
+block cannot be read; the cache's error flag then tells the two apart. It
+scans the directory's blocks in order, and in each block every occupied slot,
+until a name matches or the blocks run out. Within a block it fetches the slot
+once and reads entries straight out of it while it calls |FsNameEq|; that
+keeps to the re-fetch rule, because |FsNameEq| reaches no cache.
+
+A block that cannot be read arrives as the sink, whose zeros read as free
+slots, so the search tests the error flag after every fetch. Outside a
+transaction it clears the flag first. Inside one it keeps any earlier
+failure, including a failed journal retry at the transaction's start, and
+then finds nothing.
+
+@<Procedures@>=
+def FsDirFind($inum, $nameAddr, $nameLen) -> $entry:
+  register $blockIdx, $dirBlock, $data, $i, $tmp;
+
+  $blockIdx = 0;
+  $tmp = [&NnfsTxnActive].o;
+  goto InTransaction if $tmp is nonzero;
+  [&BufCacheError].o = 0;
+  InTransaction:
+  $tmp = [&BufCacheError].o;
+  goto Miss if $tmp is nonzero;
+
+  BlockLoop:
+  $dirBlock = call FsDirResolveBlock($inum, $blockIdx, 0);
+  $tmp = [&BufCacheError].o;
+  goto Miss if $tmp is nonzero;
+  goto Miss if $dirBlock is zero;
+  $data = call BufCacheGet($dirBlock);
+  $tmp = [&BufCacheError].o;
+  goto Miss if $tmp is nonzero;
+  $i = 0;
+
+  Scan:
+  $tmp = $i cmp FS_DIR_ENTRIES_PER_BLOCK;
+  goto NextBlock if $tmp is zero;
+  $entry = call FsDirEntry($data, $i);
+  $tmp = [$entry + FS_DIR_ENTRY_INUM_OFF].o;
+  goto Advance if $tmp is zero;
+  $tmp = $entry + FS_DIR_ENTRY_NAME_OFF;
+  $tmp = call FsNameEq($nameAddr, $tmp, $nameLen);
+  goto Found if $tmp is nonzero;
+  Advance:
+  $i = $i + 1;
+  goto Scan;
+
+  NextBlock:
+  $blockIdx = $blockIdx + 1;
+  goto BlockLoop;
+
+  Found:
+  [&FsDirFoundBlock].o = $dirBlock;
+  return $entry;
+
+  Miss:
+  $entry = 0;
+  return $entry;
+end
+
+@<Kernel data@>=
+loc FsDirFoundBlockAddr;
+octa FsDirFoundBlock 0;
+
+@ |FsDirLookupIn| looks the |$nameLen| bytes at |$nameAddr| up in directory
+|$inum| and returns the inode number of the entry that holds the name, 0 when
+none does, or $-$|ERR_IO| if a block it needed could not be read. The path
+walk of {\it Permissions and the path walk\/} looks each component up here,
+and so does every create, link and remove before it changes a directory.
+
+@<Procedures@>=
+def FsDirLookupIn($inum, $nameAddr, $nameLen) -> $result:
+  $result = call FsDirFind($inum, $nameAddr, $nameLen);
+  goto Miss if $result is zero;
+  $result = [$result + FS_DIR_ENTRY_INUM_OFF].o;
+  return $result;
+
+  Miss:
+  $result = [&BufCacheError].o;
+  goto Done if $result is zero;
+  $result = -ERR_IO;
+  Done:
+  return $result;
+end
+
+@* Adding and removing names.
+
+A name is added to a directory by writing a free slot, and removed by clearing
+the slot. Neither touches the link count of the inode the entry names: a new
+inode starts with the one link |NnfsAllocInode| gives it, and the callers in
+{\it Changing the tree\/} add a link for a hard link and drop one for an
+unlink. None of these procedures opens a transaction either. The caller opens
+one around the whole change, so that a failure part of the way is undone by
+|NnfsTxnAbort|: an inode claimed, a block the directory grew by.
+
+The calls that change a directory, here and in the chapters built on them,
+answer 0 for success or a negated error code. |ERR_NOENT| says a name is
+not there, and |ERR_NOSPC| that there is no room: on the disk, in the inode
+table, in a directory or in a pool. |ERR_IO| says the block device refused a
+read or a write. The failure is reported as what it is, not passed off as a
+missing file or a full disk.
+
+@<Constants@>=
+const ERR_NOENT = 2;        # no such file or directory, or unveil hides it
+const ERR_NOSPC = 3;        # no room: disk, inode table, directory or pool
+const ERR_IO = 12;          # the block device refused a read or a write
+
+@ A new inode comes from |FsCreateInode|. It takes one from |NnfsAllocInode|
+and stamps it with the mode |$mode|, a size of zero, an empty direct pointer,
+its creator as owner, and the default permissions: 0644 for a file, 0755 for a
+directory. Nothing else is allocated; the first write, or the first entry of a
+directory, brings the first block. The owner word holds the calling process's
+uid in its high half and its gid in the low half, from |FsCurrentUid| and
+|FsCurrentGid| of {\it Permissions and the path walk\/}. Both are calls, so
+they are made before the record's address is fetched, by the re-fetch rule.
+The procedure returns the new inode number, or 0 when the inode table is full.
+
+@<Constants@>=
+const FS_PERM_DEFAULT_FILE = #1A4;
+const FS_PERM_DEFAULT_DIR  = #1ED;
+
+@<Procedures@>=
+def FsCreateInode($mode) -> $inum:
+  register $addr, $inodeAddr, $tmp, $owner, $perm;
+
+  $inum = call NnfsAllocInode();
+  goto Fail if $inum is zero;
+
+  $owner = call FsCurrentUid();
+  $owner = $owner << 32;
+  $tmp = call FsCurrentGid();
+  $owner = $owner | $tmp;
+  $perm = FS_PERM_DEFAULT_FILE;
+  $tmp = $mode cmp FS_MODE_DIR;
+  goto HavePerm if $tmp is nonzero;
+  $perm = FS_PERM_DEFAULT_DIR;
+
+  HavePerm:
+  $inodeAddr = call NnfsInodeAddr($inum);
+  $addr = $inodeAddr + NNFS_INODE_MODE_OFF;
+  [$addr].o = $mode;
+  $tmp = 0;
+  $addr = $inodeAddr + NNFS_INODE_SIZE_OFF;
+  [$addr].o = $tmp;
+  $addr = $inodeAddr + NNFS_INODE_DIRECT0_OFF;
+  [$addr].o = $tmp;
+  $addr = $inodeAddr + NNFS_INODE_OWNER_OFF;
+  [$addr].o = $owner;
+  [$inodeAddr + NNFS_INODE_PERM_OFF].o = $perm;
+  call NnfsInodeMarkDirty($inum);
+
+  return $inum;
+
+  Fail:
+  $inum = 0;
+  return $inum;
+end
+
+@ |FsDirAddEntry| writes an entry naming inode |$child| as the
+|$nameLen| bytes at |$nameAddr| into directory |$parent|, in its first
+free slot, and counts it in the parent's size. It copies the name as given,
+so every caller first passes it through |FsNameOk|, which bounds it by
+|FS_NAME_MAX|, the room the field has before its NUL. It answers 0, or
+|ERR_NOSPC| when the directory needs another block and the disk has none.
+
+@<Procedures@>=
+def FsDirAddEntry($parent, $nameAddr, $nameLen, $child) -> $err:
+  register $inode, $dirBlock, $buf, $addr, $i, $tmp, $byte, $blockIdx;
+  @<Find a free entry slot, growing the directory@>
+  @<Write the entry and count it in the parent@>
+
+  NoSpace:
+  $err = -ERR_NOSPC;
+  return $err;
+end
+
+@ The scan asks |FsDirResolveBlock| for each block in turn with growth
+allowed, as metadata. While the directory has blocks they come back as they
+are; when every slot of every block is taken, the next one comes back new and
+zeroed, and its first slot is free. It leaves |$addr| at the free slot inside
+the block's cache slot.
+
+@<Find a free entry slot, growing the directory@>=
+$blockIdx = 0;
+
+BlockLoop:
+$dirBlock = call FsDirResolveBlock($parent, $blockIdx, FS_ALLOC_META);
+goto NoSpace if $dirBlock is zero;
+
+$buf = call BufCacheGet($dirBlock);
+$i = 0;
+
+SlotScan:
+$tmp = $i cmp FS_DIR_ENTRIES_PER_BLOCK;
+goto NextBlock if $tmp is zero;
+$addr = call FsDirEntry($buf, $i);
+$byte = [$addr].o;
+goto SlotFound if $byte is zero;
+$i = $i + 1;
+goto SlotScan;
+
+NextBlock:
+$blockIdx = $blockIdx + 1;
+goto BlockLoop;
+
+@ No call that reaches the cache comes between the scan's fetch and these
+stores, so |$addr| is still good. The entry gets the inode number, then the
+name and its NUL from |FsCopyName|. Then the parent's size goes up by one.
+
+@<Write the entry and count it in the parent@>=
+SlotFound:
+[$addr + FS_DIR_ENTRY_INUM_OFF].o = $child;
+$tmp = $addr + FS_DIR_ENTRY_NAME_OFF;
+call FsCopyName($tmp, $nameAddr, $nameLen);
+call NnfsTxnMarkDirty($dirBlock);
+
+$inode = call NnfsInodeAddr($parent);
+$addr = $inode + NNFS_INODE_SIZE_OFF;
+$byte = [$addr].o;
+$byte = $byte + 1;
+[$addr].o = $byte;
+call NnfsInodeMarkDirty($parent);
+
+$err = 0;
+return $err;
+
+@ |FsDirDetachEntry| is the inverse. It clears the entry that names
+|$nameLen| bytes at |$nameAddr| in directory |$parent| and takes one off
+the parent's size, and leaves alone the inode the entry named. It finds the
+entry by name, with |FsDirFind|, not by inode number: with hard links one
+directory can hold two names for the same inode, and clearing by number could
+take the wrong one. Rename uses it to take the old name away, unlink to take
+the name before it drops the link, and rmdir to take the directory's name. No
+call comes between the search and the store, so the entry's address is still
+good. A zero inode number frees the slot. It answers 0, or |ERR_NOENT| when no
+entry has the name.
+
+@<Procedures@>=
+def FsDirDetachEntry($parent, $nameAddr, $nameLen) -> $err:
+  register $entry, $addr, $size;
+
+  $entry = call FsDirFind($parent, $nameAddr, $nameLen);
+  goto NoFile if $entry is zero;
+  [$entry + FS_DIR_ENTRY_INUM_OFF].o = 0;
+  $entry = [&FsDirFoundBlock].o;
+  call NnfsTxnMarkDirty($entry);
+
+  $addr = call NnfsInodeAddr($parent);
+  $size = [$addr + NNFS_INODE_SIZE_OFF].o;
+  $size = $size - 1;
+  [$addr + NNFS_INODE_SIZE_OFF].o = $size;
+  call NnfsInodeMarkDirty($parent);
+  $err = 0;
+  return $err;
+
+  NoFile:
+  $err = -ERR_NOENT;
+  return $err;
+end
+
+@* Reclaiming a file's blocks.
+
+A file's blocks go back to the free pool all at once: when its last name is
+gone and nothing holds it open, or when it is emptied in place. Freeing is
+|FsResolveBlock| run backwards over the whole tree. Each level frees the
+blocks its pointer block names, then the pointer block itself, and a zero
+pointer, a subtree never allocated, is passed over at every level. None of
+these procedures clears the pointers it follows. A caller that keeps the
+inode clears them itself, and one that frees the inode has |NnfsFreeInode|
+zero the whole record.
+
+|FsFreeTree($block, $depth)| frees block |$block| and everything under it. A
+block of depth 0 is a data block, and is freed at once. A block of depth $d>0$
+is a pointer block whose slots name blocks of depth $d-1$: each nonzero one is
+freed with its subtree, and the pointer block goes last. A single-indirect
+block has depth 1, a double-indirect block 2, a triple-indirect block 3. Each
+free updates the bitmap through the cache, so the pointer block's address is
+fetched again for every slot, by the re-fetch rule.
+
+@<Procedures@>=
+def FsFreeTree($block, $depth):
+  register $i, $addr, $child, $below, $tmp;
+
+  goto Done if $block is zero;
+  goto FreeSelf if $depth is zero;
+  $below = $depth - 1;
+  $i = 0;
+
+  Loop:
+  $tmp = $i cmp NNFS_BLOCK_PTRS_PER_BLOCK;
+  goto FreeSelf if $tmp is zero;
+  $addr = call BufCacheGet($block);
+  $addr = $i 8addu $addr;
+  $child = [$addr].o;
+  goto Next if $child is zero;
+  call FsFreeTree($child, $below);
+  Next:
+  $i = $i + 1;
+  goto Loop;
+
+  FreeSelf:
+  $tmp = call NnfsFreeBlock($block);
+  Done:
+  return;
+end
+
+@ |FsFreeInodeDataBlocks| frees the whole tree of inode |$inum|:
+|direct[0]|, then the single-, double- and triple-indirect roots with
+everything under them, fetching the record again before each, by the re-fetch
+rule. A file of one block frees just |direct[0]|, its three roots being zero.
+A directory goes the same way, with every block it ever grew by. The inode
+record and its bitmap bit are left as they are.
+
+@<Procedures@>=
+def FsFreeInodeDataBlocks($inum):
+  register $addr, $block;
+
+  $addr = call NnfsInodeAddr($inum);
+  $block = [$addr + NNFS_INODE_DIRECT0_OFF].o;
+  call FsFreeTree($block, 0);
+  $addr = call NnfsInodeAddr($inum);
+  $block = [$addr + NNFS_INODE_INDIRECT_OFF].o;
+  call FsFreeTree($block, 1);
+  $addr = call NnfsInodeAddr($inum);
+  $block = [$addr + NNFS_INODE_DOUBLE_INDIRECT_OFF].o;
+  call FsFreeTree($block, 2);
+  $addr = call NnfsInodeAddr($inum);
+  $block = [$addr + NNFS_INODE_TRIPLE_INDIRECT_OFF].o;
+  call FsFreeTree($block, 3);
+  return;
+end
+
+@ A file whose last link is gone is handed to |FsInodeDrop|, inside its
+caller's transaction. It frees the block tree and then the inode, unless the
+file is still open. A program can keep reading and writing a file after its
+last name is removed, through an open-file description; |FsOpenCount|
+counts the descriptions open on the inode. While there is one the file must
+stay whole, and the close that releases the last of them does the freeing
+instead.
+
+@<Procedures@>=
+def FsInodeDrop($inum):
+  register $tmp;
+
+  $tmp = call FsOpenCount(FD_KIND_FILE, $inum);
+  goto Done if $tmp is nonzero;
+  call FsFreeInodeDataBlocks($inum);
+  $tmp = call NnfsFreeInode($inum);
+  Done:
+  return;
+end
+
+@ A name that goes away takes one link with it. |FsDropLink| takes one off
+the link count of inode |$inum| and hands the file to |FsInodeDrop| when that
+was the last. An unlink calls it, and so does a rename that replaces a file.
+
+@<Procedures@>=
+def FsDropLink($inum):
+  register $addr, $nlink;
+
+  $addr = call NnfsInodeAddr($inum);
+  $nlink = [$addr + NNFS_INODE_NLINK_OFF].o;
+  $nlink = $nlink - 1;
+  [$addr + NNFS_INODE_NLINK_OFF].o = $nlink;
+  call NnfsInodeMarkDirty($inum);
+  goto Done if $nlink is nonzero;
+  call FsInodeDrop($inum);
+  Done:
+  return;
+end
+
+@* Formatting and mounting.
+
+An empty disk becomes a filesystem once it has a root directory. |FsFormat|
+lays the NNFS layout down with |NnfsFormat|, which leaves every inode free, so
+the next |NnfsAllocInode| returns inode 1, |FS_ROOT_INUM|. |FsCreateInode|
+makes that inode a directory with no entries. Its permissions are 0755, so
+every process may search it, and its owner is the caller, which is root when
+no process runs. Then |BufCacheFlush| writes every changed block to the disk.
+The procedure answers 0, or $-$|ERR_IO| as soon as a step fails: the format,
+the claim of the root's inode, or the flush.
+
+A disk that already holds a filesystem is mounted by |FsMount|. |NnfsMount|
+checks the superblock and adopts the layout, as {\it Format, mount, unmount\/}
+described, and when it accepts the disk, |FsFreeOrphans| below frees the files
+the last run left without a name. The answer is |NnfsMount|'s.
+
+@<Procedures@>=
+def FsFormat() -> $err:
+  register $inum;
+
+  $err = call NnfsFormat();
+  goto Failed if $err is nonzero;
+  $inum = call FsCreateInode(FS_MODE_DIR);
+  goto Failed if $inum is zero;
+  $err = call BufCacheFlush();
+  goto Done if $err is zero;
+  Failed:
+  $err = -ERR_IO;
+  Done:
+  return $err;
+end
+
+def FsMount() -> $err:
+  $err = call NnfsMount();
+  goto Done if $err is nonzero;
+  call FsFreeOrphans();
+  Done:
+  return $err;
+end
+
+@ A file removed while still open keeps its inode and blocks until its last
+close, as |FsInodeDrop| arranges. A machine that stops before that close
+leaves an {\it orphan\/}@^orphan inode@> on the disk: an inode whose bitmap
+bit is set but which has no link. No name reaches it and no close will come,
+so nothing would ever free it. A free inode has no link either, so it is the
+bit that tells the two apart. |FsFreeOrphans| walks the inodes past the root
+and hands each orphan to |FsInodeDrop| in a transaction of its own.
+|FsInodeDrop| leaves an inode alone while a descriptor still holds it. An
+inode block the device would not deliver arrives as the sink, which reads
+exactly like an orphan, so a read error ends the walk, and the next mount
+tries again.
+
+@<Procedures@>=
+def FsFreeOrphans():
+  register $i, $first, $block, $data, $addr, $bit, $tmp;
+
+  $first = [&NnfsInodeBitmapBlock].o;
+  $i = FS_ROOT_INUM;
+  Next:
+  $i = $i + 1;
+  $tmp = [&NnfsNumInodes].o;
+  $tmp = $i cmp $tmp;
+  goto Done if $tmp is nonneg;
+
+  @<Find the bitmap byte that holds bit |$i|@>
+  $bit = [$addr].bu;
+  $tmp = $i & 7;
+  $bit = $bit >> $tmp;
+  $bit = $bit & 1;
+  goto Next if $bit is zero;
+
+  $addr = call NnfsInodeAddr($i);
+  $tmp = [&BufCacheError].o;
+  goto Done if $tmp is nonzero;
+  $tmp = [$addr + NNFS_INODE_NLINK_OFF].o;
+  goto Next if $tmp is nonzero;
+
+  call NnfsTxnBegin();
+  call FsInodeDrop($i);
+  $tmp = call NnfsTxnCommit();
+  goto Next;
+
+  Done:
+  return;
+end

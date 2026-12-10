@@ -1,0 +1,349 @@
+@* waittest, where processes wait for data and wake to find it.
+
+A test program for the kernel's blocking reads and writes. Each round forks
+children that must park, waits until the kernel reports them parked, makes
+the data or the room they wait for appear, and then reaps them. A child that
+saw what it should writes a letter of its own; one that did not writes |'X'|
+and exits 1. The console therefore spells out one letter per round that
+passed.
+
+Two things a program cannot do by itself are asked of the test harness with a
+|TRAP| whose |X| byte is 2: how many processes are parked, and to make the
+console or the input device produce data. These requests exist only while the
+kernel's test hooks are armed.
+
+@<Program@>=
+@<Declare waittest constants@>
+data $DataBase:
+  @<Reserve waittest static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, WT_SIM_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-proc.plw";
+include "lib/stdlib-mem.plw";
+@<Define waittest procedures@>
+
+@<Declare waittest constants@>=
+const WT_SIM_HALT    = 0;
+const STDIN_FD       = 0;
+const SYS_WRITE      = 1;
+const WT_FEED_TTY    = 300;
+const WT_FEED_INPUT  = 301;
+const WT_BLOCKED     = 302;
+const WT_FEED_FLOOD  = 303;
+const WT_RING_SIZE   = 4096;
+const WT_IOCTL_SETMODE = 1;
+const WT_MODE_RAW    = 0;
+const WT_MODE_COOKED = 7;
+const WT_PIPE_SIZE   = 65536;
+const WT_PAGE        = 8192;
+const WT_EVENT       = #0000000100020003;
+const WT_BUF_LEN     = 8;
+const CH_NL = #0A;
+const CH_B  = #62;
+const CH_F  = #46;
+const CH_P  = #50;
+const CH_Q  = #51;
+const CH_R  = #52;
+const CH_W  = #57;
+const CH_x  = #78;
+const CH_I  = #49;
+const CH_T  = #54;
+const CH_X  = #58;
+
+@<Reserve waittest static data@>=
+octa WtBuf 0;
+octa WtRfd 0;
+octa WtWfd 0;
+byte WtByte "Z", 0;
+byte WtInputPath "/dev/input", 0;
+
+@ The rounds run in order, each reaping its children before the next begins.
+
+@<Define waittest procedures@>=
+def ProgramMain():
+  call WtConsoleRound();
+  call WtInputRound();
+  call WtFloodRound();
+  call WtPipeRounds();
+  call WtReadersRound();
+  call StdlibCore_Exit(0);
+  return;
+end
+
+@ The console round. The child reads standard input, which is the console,
+into a buffer, and parks. The harness then types |a|, a backspace, |b| and a
+newline. The child must not wake before the line ends, and the line it reads
+then is |b| and the newline, one byte to a read, each in the buffer.
+
+@<Define waittest procedures@>=
+def WtConsoleRound():
+  register $pid, $n, $byte;
+
+  $pid = call StdlibProc_Fork();
+  goto Child if $pid is zero;
+  call WtAwaitBlocked(1);
+  call WtAsk(WT_FEED_TTY);
+  call StdlibProc_Wait();
+  return;
+
+  Child:
+  $n = call StdlibFile_Read(STDIN_FD, &WtBuf, WT_BUF_LEN);
+  $n = $n - 1;
+  goto Bad if $n is nonzero;
+  $byte = [&WtBuf].bu;
+  $byte = $byte - CH_B;
+  goto Bad if $byte is nonzero;
+  $n = call StdlibFile_Read(STDIN_FD, &WtBuf, WT_BUF_LEN);
+  $n = $n - 1;
+  goto Bad if $n is nonzero;
+  $byte = [&WtBuf].bu;
+  $byte = $byte - CH_NL;
+  goto Bad if $byte is nonzero;
+  call WtPass(CH_T);
+  return;
+
+  Bad:
+  call WtFail();
+  return;
+end
+
+@ The input round. The child reads |/dev/input|, and after it has parked the
+harness delivers one event; the read must report eight bytes and put the
+event in the buffer.
+
+@<Define waittest procedures@>=
+def WtInputRound():
+  register $pid, $fd, $n, $ev;
+
+  $fd = call StdlibFile_OpenPath(&WtInputPath, len WtInputPath, OPEN_R);
+  $pid = call StdlibProc_Fork();
+  goto Child if $pid is zero;
+  call WtAwaitBlocked(1);
+  call WtAsk(WT_FEED_INPUT);
+  call StdlibProc_Wait();
+  call StdlibFile_Close($fd);
+  return;
+
+  Child:
+  goto Bad if $fd is neg;
+  $n = call StdlibFile_Read($fd, &WtBuf, WT_BUF_LEN);
+  $n = $n - WT_BUF_LEN;
+  goto Bad if $n is nonzero;
+  $ev = [&WtBuf].o;
+  $n = WT_EVENT;
+  $ev = $ev - $n;
+  goto Bad if $ev is nonzero;
+  call WtPass(CH_I);
+  return;
+
+  Bad:
+  call WtFail();
+  return;
+end
+
+@ The flood round runs in the parent alone. In raw mode the harness types one
+byte more than the console's ring holds, 4096 bytes |x| and a |y|. The ring
+must keep the first 4096 and drop the |y|, so the 4096 reads that follow all
+see |x|. The parent writes |'F'| when they do.
+
+@<Define waittest procedures@>=
+def WtFloodRound():
+  register $i, $n, $byte;
+
+  call StdlibFile_Ioctl(STDIN_FD, WT_IOCTL_SETMODE, WT_MODE_RAW);
+  call WtAsk(WT_FEED_FLOOD);
+  $i = WT_RING_SIZE;
+  Loop:
+  $n = call StdlibFile_Read(STDIN_FD, &WtBuf, WT_BUF_LEN);
+  $n = $n - 1;
+  goto Bad if $n is nonzero;
+  $byte = [&WtBuf].bu;
+  $byte = $byte - CH_x;
+  goto Bad if $byte is nonzero;
+  $i = $i - 1;
+  goto Loop if $i is nonzero;
+  call StdlibFile_Ioctl(STDIN_FD, WT_IOCTL_SETMODE, WT_MODE_COOKED);
+  call WtPut(CH_F);
+  return;
+
+  Bad:
+  call StdlibFile_Ioctl(STDIN_FD, WT_IOCTL_SETMODE, WT_MODE_COOKED);
+  call WtPut(CH_X);
+  return;
+end
+
+@ The pipe rounds share one pipe, filled to the last byte by a single write of
+its whole capacity, which must go in at once. In round P a child writes one
+more byte and parks; the parent reads one byte, which wakes the child, and
+reaps it. The child's byte must now be in the ring, filling it again, so a
+non-blocking write from the parent must find no room and fail with
+|ERR_AGAIN|; the parent writes |'P'| when it does. In round W two children
+each write one byte and park, and the parent reads two bytes; both writes must
+complete, so each child writes |'W'|. In round Q a further child closes its copy of the
+read end, writes one byte and parks; the parent closes the last read end,
+and the child's write must then fail with |ERR_PIPE|, since nobody is left to
+read it. The child writes |'Q'| when it does.
+
+@<Define waittest procedures@>=
+def WtPipeRounds():
+  register $pid, $n, $buf, $i, $rfd, $wfd;
+
+  call StdlibFile_Pipe(&WtRfd);
+  $rfd = [&WtRfd].o;
+  $wfd = [&WtWfd].o;
+  $buf = call StdlibMem_Mmap(WT_PIPE_SIZE);
+  $i = 0;
+  Touch:
+  [$buf + $i].bu = $i;
+  $i = $i + WT_PAGE;
+  $n = $i - WT_PIPE_SIZE;
+  goto Touch if $n is neg;
+  $n = call StdlibFile_Write($wfd, $buf, WT_PIPE_SIZE);
+  $n = $n - WT_PIPE_SIZE;
+  goto Bad if $n is nonzero;
+
+  $pid = call StdlibProc_Fork();
+  goto ChildP if $pid is zero;
+  call WtAwaitBlocked(1);
+  call StdlibFile_Read($rfd, &WtBuf, 1);
+  call StdlibProc_Wait();
+  call StdlibFile_Fcntl($wfd, F_SETFL, O_NONBLOCK);
+  $n = call StdlibFile_Write($wfd, &WtByte, 1);
+  call StdlibFile_Fcntl($wfd, F_SETFL, 0);
+  $n = $n + ERR_AGAIN;
+  goto Bad if $n is nonzero;
+  call WtPut(CH_P);
+
+  $pid = call StdlibProc_Fork();
+  goto ChildW if $pid is zero;
+  $pid = call StdlibProc_Fork();
+  goto ChildW if $pid is zero;
+  call WtAwaitBlocked(2);
+  call StdlibFile_Read($rfd, &WtBuf, 1);
+  call StdlibFile_Read($rfd, &WtBuf, 1);
+  call StdlibProc_Wait();
+  call StdlibProc_Wait();
+
+  $pid = call StdlibProc_Fork();
+  goto ChildQ if $pid is zero;
+  call WtAwaitBlocked(1);
+  call StdlibFile_Close($rfd);
+  call StdlibProc_Wait();
+  call StdlibFile_Close($wfd);
+  return;
+
+  Bad:
+  call WtPut(CH_X);
+  return;
+
+  ChildP:
+  $n = call StdlibFile_Write($wfd, &WtByte, 1);
+  $n = $n - 1;
+  goto ChildBad if $n is nonzero;
+  call StdlibCore_Exit(0);
+  return;
+
+  ChildW:
+  $n = call StdlibFile_Write($wfd, &WtByte, 1);
+  $n = $n - 1;
+  goto ChildBad if $n is nonzero;
+  call WtPass(CH_W);
+  return;
+
+  ChildQ:
+  call StdlibFile_Close($rfd);
+  $n = call StdlibFile_Write($wfd, &WtByte, 1);
+  $n = $n + ERR_PIPE;
+  goto ChildBad if $n is nonzero;
+  call WtPass(CH_Q);
+  return;
+
+  ChildBad:
+  call WtFail();
+  return;
+end
+
+@ Round R parks two readers on one empty pipe. The parent writes two bytes,
+and each reader must get one of them and write |'R'|.
+
+@<Define waittest procedures@>=
+def WtReadersRound():
+  register $pid, $n, $rfd, $wfd;
+
+  call StdlibFile_Pipe(&WtRfd);
+  $rfd = [&WtRfd].o;
+  $wfd = [&WtWfd].o;
+  $pid = call StdlibProc_Fork();
+  goto Child if $pid is zero;
+  $pid = call StdlibProc_Fork();
+  goto Child if $pid is zero;
+  call WtAwaitBlocked(2);
+  call StdlibFile_Write($wfd, &WtByte, 1);
+  call StdlibFile_Write($wfd, &WtByte, 1);
+  call StdlibProc_Wait();
+  call StdlibProc_Wait();
+  call StdlibFile_Close($rfd);
+  call StdlibFile_Close($wfd);
+  return;
+
+  Child:
+  $n = call StdlibFile_Read($rfd, &WtBuf, 1);
+  $n = $n - 1;
+  goto Bad if $n is nonzero;
+  call WtPass(CH_R);
+  return;
+  Bad:
+  call WtFail();
+  return;
+end
+
+@ A parent waits for its children to park by yielding until the harness counts
+at least |$count| parked processes.
+
+@<Define waittest procedures@>=
+def WtAwaitBlocked($count):
+  register $n;
+
+  Loop:
+  call StdlibProc_SchedYield();
+  $n = call WtAsk(WT_BLOCKED);
+  $n = $n - $count;
+  goto Loop if $n is neg;
+  return;
+end
+
+@ A child ends by writing its letter and exiting 0, or |'X'| and exiting 1.
+
+@<Define waittest procedures@>=
+def WtPass($byte):
+  call WtPut($byte);
+  call StdlibCore_Exit(0);
+  return;
+end
+
+def WtFail():
+  call WtPut(CH_X);
+  call StdlibCore_Exit(1);
+  return;
+end
+
+@ A request puts its mark in |$255| and answers what the harness put there.
+
+@<Define waittest procedures@>=
+def WtAsk($req) -> $result:
+  $255 = $req;
+  trap 2, 0, 0;
+  $result = $255;
+  return $result;
+end
+
+def WtPut($byte):
+  $255 = $byte;
+  trap 1, 0, SYS_WRITE;
+  return;
+end

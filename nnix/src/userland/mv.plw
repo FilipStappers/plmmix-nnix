@@ -1,0 +1,185 @@
+@* mv: move a file.
+
+|mv| gives the source the destination's name. Within one mount that is a
+single |RenameReplace|, which keeps the source inode. Across mounts the
+kernel refuses a rename with |ERR_XDEV|, and |mv| copies a regular file into
+a new temporary file beside the destination, renames the copy over the
+destination, and only then removes the source. The copy retains the owner
+and permissions assigned at creation. Until that rename the destination is
+untouched, so a failed read, write or close leaves both files as they were.
+If removing the source fails, the copy and the source both remain, and |mv|
+reports failure.
+
+|SameObject| first refuses two names for one file. A directory can be
+renamed within its mount but is never copied. Every failure prints |!| and
+exits with status~1.
+
+@<Program@>=
+@<Declare mv constants@>
+data $DataBase:
+  @<Reserve mv static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-bytes.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-argv.plw";
+include "lib/stdlib-path.plw";
+include "lib/stdlib-dir.plw";
+include "lib/stdlib-mem.plw";
+@<Define mv procedures@>
+
+@<Declare mv constants@>=
+const SYS_HALT    = 0;
+
+@<Reserve mv static data@>=
+byte FailText "!\n", 0;
+reserve MvBuf MV_BUF_LEN;
+octa MvSourceStat 0, 0, 0;
+octa MvTempLen 0;
+byte MvTempLeaf ".mvtmp", 0;
+
+@ |MvTempPath| builds the temporary name, the destination's directory
+followed by |.mvtmp|, in a block from the heap, and leaves its length in
+|MvTempLen|. |CreatePath| claims the name, so an existing file of that name
+makes the command fail without changing that file.
+
+@<Define mv procedures@>=
+def MvTempPath($path, $len) -> $buf:
+  register $i, $prefix, $tmp, $byte;
+  $prefix = 0;
+  $i = 0;
+  Scan:
+  $tmp = $i cmp $len;
+  goto Allocate if $tmp is nonneg;
+  $tmp = $path + $i;
+  $byte = [$tmp].bu;
+  $i = $i + 1;
+  $tmp = $byte cmp #2F;
+  $prefix = $i if $tmp is zero;
+  goto Scan;
+
+  Allocate:
+  $tmp = $prefix + len MvTempLeaf;
+  [&MvTempLen].o = $tmp;
+  $buf = call StdlibMem_Malloc($tmp);
+  goto Done if $buf is zero;
+  call StdlibBytes_Copy($buf, $path, $prefix);
+  $tmp = $buf + $prefix;
+  call StdlibBytes_Copy($tmp, &MvTempLeaf, len MvTempLeaf);
+  Done:
+  return $buf;
+end
+
+@ |ProgramMain| tries the rename, and falls back to the copy.
+
+@<Define mv procedures@>=
+def ProgramMain():
+  register $argc, $srcPath, $srcLen, $dstPath, $dstLen, $srcFd, $dstFd, $count, $tmp;
+  register $tempPath, $tempLen;
+
+  @<Try the move within a single mount@>
+  @<Prepare a temporary file beside the destination@>
+  @<Copy into the temporary file@>
+  @<Rename the copy over the destination and unlink the source@>
+  @<Finish the move or discard an incomplete copy@>
+end
+
+@ Only |ERR_XDEV| sends the move on to the copy.
+
+@<Try the move within a single mount@>=
+  $argc = call StdlibArgv_Argc();
+  $tmp = $argc cmp 3;
+  goto Fail if $tmp is neg;
+  $srcPath = call StdlibArgv_Argv(1);
+  $srcLen = call StdlibArgv_ArgvLen(1);
+  $dstPath = call StdlibArgv_Argv(2);
+  $dstLen = call StdlibArgv_ArgvLen(2);
+
+  $tmp = call StdlibDir_SameObject($srcPath, $srcLen, $dstPath, $dstLen);
+  goto Fail if $tmp is nonzero;
+  $count = call StdlibPath_RenameReplace($srcPath, $srcLen, $dstPath, $dstLen);
+  goto Done if $count is zero;
+  $tmp = -ERR_XDEV;
+  $tmp = $count cmp $tmp;
+  goto Fail if $tmp is nonzero;
+
+@ The copy takes only a regular file, of mode zero. The temporary file lies
+in the destination's directory, so the final rename stays within one
+mount.
+
+@<Prepare a temporary file beside the destination@>=
+  $srcFd = call StdlibFile_OpenPath($srcPath, $srcLen, OPEN_R);
+  goto Fail if $srcFd is neg;
+  $tmp = call StdlibDir_StatFd($srcFd, &MvSourceStat);
+  goto CloseSrcFail if $tmp is neg;
+  $tmp = [&MvSourceStat + DIR_STAT_MODE_OFF].o;
+  goto CloseSrcFail if $tmp is nonzero;
+
+  $tempPath = call MvTempPath($dstPath, $dstLen);
+  goto CloseSrcFail if $tempPath is zero;
+  $tempLen = [&MvTempLen].o;
+  $count = call StdlibFile_CreatePath($tempPath, $tempLen);
+  goto CloseSrcFail if $count is neg;
+  $dstFd = call StdlibFile_OpenPath($tempPath, $tempLen, OPEN_W);
+  goto DiscardAndClose if $dstFd is neg;
+
+@ As in |cp|, each successful read must be followed by a write of the same
+length. End of file leaves the temporary copy complete.
+
+@<Copy into the temporary file@>=
+  Loop:
+  $count = call StdlibFile_Read($srcFd, &MvBuf, MV_BUF_LEN);
+  goto CloseBothFail if $count is neg;
+  goto Publish if $count is zero;
+  $tmp = call StdlibFile_Write($dstFd, &MvBuf, $count);
+  $tmp = $tmp cmp $count;
+  goto CloseBothFail if $tmp is nonzero;
+  goto Loop;
+
+@ @<Declare mv constants@>=
+const MV_BUF_LEN  = 32;
+
+@ Once both descriptors close successfully, the temporary file takes the
+destination's name. Only after that rename is the source removed.
+
+@<Rename the copy over the destination and unlink the source@>=
+  Publish:
+  $count = call StdlibFile_Close($dstFd);
+  goto DiscardAndClose if $count is neg;
+  $count = call StdlibFile_Close($srcFd);
+  goto Discard if $count is neg;
+  $count = call StdlibPath_RenameReplace($tempPath, $tempLen, $dstPath, $dstLen);
+  goto Discard if $count is neg;
+  $count = call StdlibPath_Unlink($srcPath, $srcLen);
+  goto Fail if $count is neg;
+
+@ A failure before the rename removes the temporary name if it exists.
+After the rename, a failed unlink leaves both names in place.
+
+@<Finish the move or discard an incomplete copy@>=
+  Done:
+  call StdlibCore_Exit(MV_RC_OK);
+  return;
+
+  CloseBothFail:
+  call StdlibFile_Close($dstFd);
+  DiscardAndClose:
+  call StdlibFile_Close($srcFd);
+  Discard:
+  call StdlibPath_Unlink($tempPath, $tempLen);
+  goto Fail;
+
+  CloseSrcFail:
+  call StdlibFile_Close($srcFd);
+  Fail:
+  call StdlibCore_Puts(&FailText, len FailText);
+  call StdlibCore_Exit(MV_RC_FAIL);
+  return;
+
+@ @<Declare mv constants@>=
+const MV_RC_OK    = 0;
+const MV_RC_FAIL  = 1;

@@ -1,0 +1,73 @@
+@* Heap backend: NNIX (|SYS_SBRK|). This file is concatenated onto
+|plmmix-asm.plw| by the NNIX image build. It supplies the NNIX argument scan
+and |HeapInit|, which |sbrk|s the whole arena from the
+kernel in one call. NNIX backs heap pages lazily (zero-fill-on-demand), so the
+big |sbrk| costs no image bytes and no eager frames --- only the pages the
+assembler actually touches fault in. The |SYS_SBRK| trap (|trap 1,0,34|)
+coexists with the assembler's sim-ABI I/O traps (|trap 0,FREAD/FWRITE,...|):
+the trap |X| operand is the ABI selector (0 = sim-ABI, 1 = NNIX syscall), so
+the two never collide. See the ``|@* The heap allocator.|'' section of
+|plmmix-asm.plw|.
+
+@<Constants@>=
+const SYS_SBRK = 34;
+
+@ The kernel grants the arena, so the data segment reserves nothing for it.
+
+@<Heap arena storage@>=
+# the arena is the heap that sbrk grants
+
+@ |HeapInit| (NNIX) --- claim |HEAP_ARENA_BYTES| from the kernel; the previous
+break, which |sbrk| answers in |$255|, is the arena base.
+
+@<Procedures@>=
+def HeapInit():
+  $heap_next = syscall SYS_SBRK(HEAP_ARENA_BYTES);
+  return;
+end
+
+@ The shell maps its arguments at |ASM_ARGV_BASE|, the address used by the
+NNIX argument library. The count is followed by pointer-and-length pairs.
+Only a candidate exactly as long as |StrNnixmoFlag| is compared with it.
+
+@<Constants@>=
+const ASM_ARGV_BASE = #400000;
+
+@<Procedures@>=
+def ScanNnixmoMode($hostArgc, $hostArgv):
+  register $base, $count, $idx, $desc, $arg, $len, $flag, $i, $left, $right, $tmp;
+  $nnixmo_mode = 0;
+  $base = ASM_ARGV_BASE;
+  $count = [$base].o;
+  $idx = 1;
+
+  NextArg:
+  $tmp = $idx cmp $count;
+  goto Done if $tmp is nonneg;
+  $desc = $idx << 4;
+  $desc = $desc + $base;
+  $len = [$desc + 16].o;
+  $tmp = $len cmp len StrNnixmoFlag;
+  goto Advance if $tmp is nonzero;
+  $arg = [$desc + 8].o;
+  $flag = &StrNnixmoFlag;
+  $i = 0;
+
+  Compare:
+  $left = [$arg + $i].bu;
+  $right = [$flag + $i].bu;
+  $tmp = $left cmp $right;
+  goto Advance if $tmp is nonzero;
+  $i = $i + 1;
+  $tmp = $i cmp len StrNnixmoFlag;
+  goto Compare if $tmp is neg;
+  $nnixmo_mode = 1;
+  goto Done;
+
+  Advance:
+  $idx = $idx + 1;
+  goto NextArg;
+
+  Done:
+  return;
+end

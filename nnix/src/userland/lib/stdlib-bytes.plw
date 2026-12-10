@@ -1,0 +1,44 @@
+@* nnix stdlib: copying and filling bytes.
+
+Two loops recur in programs that build messages, screens and paths in their
+own buffers: one moves bytes from one buffer to another, and one sets every
+byte of a buffer to the same value. This module writes them once, as |Copy|
+and |Fill|. It makes no system call and keeps no data, so a program that
+only moves bytes about pays for these two procedures and nothing else.
+
+@<Program@>=
+@<stdlib-bytes procedures@>
+
+@ |Copy| copies |$n| bytes from |$src| to |$dst|, one byte at a time and
+lowest address first, so it serves any alignment, and an overlap only when
+|$dst| lies below |$src|. A count of zero or less copies nothing.
+
+@<stdlib-bytes procedures@>=
+def StdlibBytes_Copy($dst, $src, $n):
+  register $byte;
+  Loop:
+  goto Done if $n is nonpos;
+  $byte = [$src].bu;
+  [$dst].bu = $byte;
+  $src = $src + 1;
+  $dst = $dst + 1;
+  $n = $n - 1;
+  goto Loop;
+  Done:
+  return;
+end
+
+@ |Fill| stores the byte |$byte| into each of the |$n| bytes at |$dst|. A
+count of zero or less stores nothing.
+
+@<stdlib-bytes procedures@>=
+def StdlibBytes_Fill($dst, $byte, $n):
+  Loop:
+  goto Done if $n is nonpos;
+  [$dst].bu = $byte;
+  $dst = $dst + 1;
+  $n = $n - 1;
+  goto Loop;
+  Done:
+  return;
+end

@@ -1,0 +1,52 @@
+@* pwd: print the working directory.
+
+|pwd| prints the path of its working directory and a newline, and exits with
+status~0. It asks with the |getcwd| system call of {\it System calls:
+paths\/}, which fills a buffer of 80 bytes and answers the path's length, or
+|ERR_RANGE| when the path does not fit. Like |sync|, it makes the call
+itself rather than include the library's directory module. A failure prints
+|!| and exits with status~1.
+
+@<Program@>=
+@<Declare local constants@>
+data $DataBase:
+  @<Reserve static data for pwd@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+@<Define pwd procedures@>
+
+@<Declare local constants@>=
+const SYS_HALT     = 0;
+const SYS_GETCWD   = 31;
+const PWD_RC_OK    = 0;
+const PWD_RC_FAIL  = 1;
+const PATH_BUF_LEN = 80;
+
+@<Reserve static data for pwd@>=
+reserve PathBuf PATH_BUF_LEN;
+byte Newline "\n", 0;
+byte FailText "!\n", 0;
+
+@<Define pwd procedures@>=
+def ProgramMain():
+  register $pathLen, $rc;
+
+  $pathLen = syscall SYS_GETCWD(&PathBuf, PATH_BUF_LEN);
+  goto Fail if $pathLen is neg;
+
+  $rc = call StdlibCore_Puts(&PathBuf, $pathLen);
+  goto Fail if $rc is neg;
+  $rc = call StdlibCore_Puts(&Newline, len Newline);
+  goto Fail if $rc is neg;
+  call StdlibCore_Exit(PWD_RC_OK);
+  return;
+
+  Fail:
+  call StdlibCore_Puts(&FailText, len FailText);
+  call StdlibCore_Exit(PWD_RC_FAIL);
+  return;
+end

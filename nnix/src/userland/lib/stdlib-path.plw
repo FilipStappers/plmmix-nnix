@@ -1,0 +1,96 @@
+@* nnix stdlib: pathname calls.
+
+The calls that take a path and little else gather here: |Mkdir| makes a
+directory, |Unlink| and |Rmdir| remove a file or a directory, |Chmod| and
+|Chown| change a file's mode and owner, and |Link| and |Rename| give a file a
+second name or a new one, and |RenameReplace| gives a file a name that a
+regular file holds. Each takes a path as a pointer and a length and returns
+zero or a negated error code, so a caller needs one test, |is neg|, whichever
+call it made. |Mkdir| is the one wrapper with work to do: the kernel answers
+it with the new directory's inode number, and the wrapper turns that into
+zero, so that all eight keep the same contract. A file is made by |CreatePath|
+of the file module, which |Replace| there builds on.
+
+@<Program@>=
+@<Declare path stdlib constants@>
+@<stdlib-path procedures@>
+
+@<Declare path stdlib constants@>=
+const SYS_MKDIR      = 24;
+const SYS_UNLINKPATH = 25;
+const SYS_RMDIR      = 26;
+const SYS_CHMOD      = 42;
+const SYS_CHOWN      = 43;
+const SYS_LINK       = 45;
+const SYS_RENAME     = 46;
+const SYS_REPLACEPATH = 75;
+
+@<stdlib-path procedures@>=
+def StdlibPath_Mkdir($path, $len) -> $rc:
+  $rc = syscall SYS_MKDIR($path, $len);
+  goto Done if $rc is neg;
+  $rc = 0;
+  Done:
+  return $rc;
+end
+
+@<stdlib-path procedures@>=
+def StdlibPath_Unlink($path, $len) -> $rc:
+  $rc = syscall SYS_UNLINKPATH($path, $len);
+  return $rc;
+end
+
+@<stdlib-path procedures@>=
+def StdlibPath_Rmdir($path, $len) -> $rc:
+  $rc = syscall SYS_RMDIR($path, $len);
+  return $rc;
+end
+
+@ |Chmod| sets the nine permission bits of a file, and only its owner or root
+may do it. |Chown| gives the file a new user and group, and only root may do
+that.
+
+@<stdlib-path procedures@>=
+def StdlibPath_Chmod($path, $len, $perm) -> $rc:
+  $rc = syscall SYS_CHMOD($path, $len, $perm);
+  return $rc;
+end
+
+@<stdlib-path procedures@>=
+def StdlibPath_Chown($path, $len, $uid, $gid) -> $rc:
+  $rc = syscall SYS_CHOWN($path, $len, $uid, $gid);
+  return $rc;
+end
+
+@ |Link| makes |newPath| a second name, a hard link, for the inode
+|oldPath| already names. It takes both paths as pointer-and-length pairs.
+
+@<stdlib-path procedures@>=
+def StdlibPath_Link($oldPath, $oldLen, $newPath, $newLen) -> $rc:
+  $rc = syscall SYS_LINK($oldPath, $oldLen, $newPath, $newLen);
+  return $rc;
+end
+
+@ |Rename| moves the name |oldPath| to |newPath|, with the same two pairs as
+|Link|. The move changes the directory entries and keeps the file and its
+link count. When both paths already name the same inode, the call succeeds
+and leaves both names in place. When |newPath| names another object, the
+call fails with |ERR_EXIST|.
+
+@<stdlib-path procedures@>=
+def StdlibPath_Rename($oldPath, $oldLen, $newPath, $newLen) -> $rc:
+  $rc = syscall SYS_RENAME($oldPath, $oldLen, $newPath, $newLen);
+  return $rc;
+end
+
+@ When |newPath| names a regular file and |oldPath| does too,
+|RenameReplace| takes the name instead of failing: the old file loses it and
+the source gains it in one update of the file system, so at no moment does
+|newPath| name nothing. The old file goes when its last name and its last
+descriptor are gone.
+
+@<stdlib-path procedures@>=
+def StdlibPath_RenameReplace($oldPath, $oldLen, $newPath, $newLen) -> $rc:
+  $rc = syscall SYS_REPLACEPATH($oldPath, $oldLen, $newPath, $newLen);
+  return $rc;
+end

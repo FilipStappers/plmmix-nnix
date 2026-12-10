@@ -1,0 +1,89 @@
+@* nwmclient: a client with one window.
+
+The smallest client of |nwm| makes one window and paints it. |nwmclient|
+connects to |nwm| on |NWM_PORT|, asks for a window of 16 by 16 pixels, fills
+it with red in one |WIN_BLIT|, and closes its socket. It sends no
+|WIN_DESTROY|, so the window is still on the screen when |nwm|, with no
+client left to serve, ends its session. A failure to connect or to send a
+whole message ends the client with status~1 before it sends anything more.
+
+@<Program@>=
+const SYS_HALT = 0;
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-bytes.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-socket.plw";
+include "nwm-protocol.plw";
+@<Declare nwmclient constants@>
+data $DataBase:
+  @<Reserve nwmclient static data@>
+end
+@<Define nwmclient procedures@>
+
+@<Declare nwmclient constants@>=
+const NC_WIN_W = 16;
+const NC_WIN_H = 16;
+const NC_PATTERN_BYTES = NC_WIN_W * NC_WIN_H;
+const NC_PATTERN_COLOR = #E0;
+const NC_BLIT_LEN = NWM_BLIT_HEAD_BYTES + NC_PATTERN_BYTES;
+const NC_PIXELS_OFF = NWM_HEADER_BYTES + NWM_BLIT_HEAD_BYTES;
+
+@ Each message is built in a buffer of its own, with room for the header in
+front of the payload, as |NwmSend| wants it.
+
+@<Reserve nwmclient static data@>=
+greg $NcCreateMsg[NWM_HEADER_BYTES + NWM_CREATE_BYTES];
+greg $NcBlitMsg[NWM_HEADER_BYTES + NC_BLIT_LEN];
+
+@ The payload of |WIN_CREATE| is the window's width and height, two
+octabytes. The window is the first on a fresh server, so its id is~1. The
+payload of |WIN_BLIT| is the rectangle, four octabytes |x|, |y|, width and
+height within the window, and then its pixels, one byte each, all of them
+|NC_PATTERN_COLOR|.
+
+@<Define nwmclient procedures@>=
+def ProgramMain():
+  register $fd, $payload, $tmp;
+
+  $fd = call StdlibSocket_Socket();
+  goto Fail if $fd is neg;
+  $tmp = call StdlibSocket_Connect($fd, NWM_PORT);
+  goto CloseFailed if $tmp is nonzero;
+
+  $payload = $NcCreateMsg + NWM_HEADER_BYTES;
+  $tmp = NC_WIN_W;
+  [$payload + NWM_CREATE_W_OFF].o = $tmp;
+  $tmp = NC_WIN_H;
+  [$payload + NWM_CREATE_H_OFF].o = $tmp;
+  $tmp = call NwmSend($fd, WIN_CREATE, 0, $NcCreateMsg, NWM_CREATE_BYTES);
+  goto CloseFailed if $tmp is nonzero;
+
+  $payload = $NcBlitMsg + NWM_HEADER_BYTES;
+  $tmp = 0;
+  [$payload + NWM_BLIT_X_OFF].o = $tmp;
+  [$payload + NWM_BLIT_Y_OFF].o = $tmp;
+  $tmp = NC_WIN_W;
+  [$payload + NWM_BLIT_W_OFF].o = $tmp;
+  $tmp = NC_WIN_H;
+  [$payload + NWM_BLIT_H_OFF].o = $tmp;
+  $tmp = $NcBlitMsg + NC_PIXELS_OFF;
+  call StdlibBytes_Fill($tmp, NC_PATTERN_COLOR, NC_PATTERN_BYTES);
+
+  $tmp = call NwmSend($fd, WIN_BLIT, 1, $NcBlitMsg, NC_BLIT_LEN);
+  goto CloseFailed if $tmp is nonzero;
+
+  $tmp = call StdlibFile_Close($fd);
+  goto Fail if $tmp is neg;
+  call StdlibCore_Exit(0);
+  return;
+
+  CloseFailed:
+  call StdlibFile_Close($fd);
+  Fail:
+  call StdlibCore_Exit(1);
+  return;
+end

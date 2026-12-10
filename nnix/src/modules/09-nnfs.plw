@@ -1,0 +1,1903 @@
+@* NNFS on the disk.
+
+The disk offers numbered blocks, but programs want files, which come and go
+and grow a byte at a time. A {\it filesystem\/} keeps files in blocks, and
+NNFS@^NNFS@> is the kernel's own. This chapter tells how it lies on the disk.
+
+A volume is an array of 4096-byte blocks, numbered from 0 and read and
+written through the buffer cache. NNFS divides it into regions that always
+come in the same order. Block~0 is the {\it superblock\/}, which says where
+everything else lies. Two bitmaps follow, one bit per block and one bit per
+inode, saying which are taken. Then comes the {\it inode table\/}, an array of
+fixed-size records, the inodes, one for each file. Then the {\it
+journal\/}, which makes a group of changes take effect together, even across
+a crash. Everything after the journal is the {\it data area\/}: the contents
+of files and directories, and the pointer blocks through which an inode finds
+them. The blocks that describe files rather than hold their contents are the
+volume's {\it metadata\/}: the regions in front of the data area, and the
+directories and pointer blocks within it. On the volume that |NnfsFormat|
+lays down, the regions are these:
+\medskip
+\halign{\quad #\hfil&\quad #\hfil&\quad #\hfil\cr
+blocks&region&length in blocks\cr
+0&superblock&1\cr
+1 to 8&block bitmap&|NNFS_BITMAP_BLOCKS| = 8\cr
+9&inode bitmap&|NNFS_INODE_BITMAP_BLOCKS| = 1\cr
+10 to 17&inode table, 256 inodes&|NNFS_INODE_TABLE_BLOCKS| = 8\cr
+18 to 82&journal&|NNFS_JOURNAL_BLOCKS| = 65\cr
+83 to 262143&data area&the rest\cr}
+\medskip
+\noindent
+A disk image made by the host tool |mkfs.nnix| may size the inode bitmap, the
+inode table and the data area to its disk, and place them further down. Its
+superblock records where each region lies, and the kernel runs on what the
+superblock records.
+
+@ The superblock@^superblock@> fills the first octas of block |NNFS_SB_BLOCK|.
+It opens with the magic number |NNFS_MAGIC|, the eight bytes ``NNFSSUB1'', and
+the format version |NNFS_VERSION|. A mount refuses a block whose magic is
+wrong, since it does not hold an NNFS volume at all, and a version other than
+the one this kernel was built for, since NNFS reads exactly one format and
+would misread any other.
+
+The other fields are octas that describe the layout: the number of blocks in
+the volume and the number of inodes; the first block of the block bitmap; the
+first block and the length of the inode table; the first data block; the clean
+flag; and the first block and the length of the inode bitmap and of the
+journal. The clean flag@^clean flag@> is 1 on a volume that is not in use,
+freshly made or put away by an unmount, and a mount that accepts the volume
+sets it to 0. A mount that finds anything but 1 therefore knows the machine
+stopped while the volume was in use, and recovers it first. The length of the
+block bitmap is not recorded, since it is always |NNFS_BITMAP_BLOCKS|.
+
+@<Constants@>=
+const NNFS_SB_BLOCK = 0;
+const NNFS_MAGIC = #4E4E465353554231;
+const NNFS_VERSION = 8;
+const NNFS_SB_MAGIC_OFF = 0;                  # NNFS_MAGIC, checked at mount
+const NNFS_SB_VERSION_OFF = 8;                 # on-disk format version
+const NNFS_SB_NUM_BLOCKS_OFF = 16;              # total blocks in the volume
+const NNFS_SB_NUM_INODES_OFF = 24;              # total inodes in the volume
+const NNFS_SB_BITMAP_BLOCK_OFF = 32;            # first block-bitmap block
+const NNFS_SB_INODE_TABLE_BLOCK_OFF = 40;       # first inode-table block
+const NNFS_SB_INODE_TABLE_BLOCKS_OFF = 48;      # inode-table length in blocks
+const NNFS_SB_DATA_START_BLOCK_OFF = 56;        # first data block
+const NNFS_SB_CLEAN_OFF = 64;                   # 1 = not in use, 0 = mounted
+const NNFS_SB_INODE_BITMAP_BLOCK_OFF = 72;      # first inode-bitmap block
+const NNFS_SB_INODE_BITMAP_BLOCKS_OFF = 80;     # inode-bitmap length in blocks
+const NNFS_SB_JOURNAL_BLOCK_OFF = 88;           # first journal block
+const NNFS_SB_JOURNAL_BLOCKS_OFF = 96;          # journal length in blocks
+
+@ The {\it block bitmap\/}@^block bitmap@> has one bit for each block of the
+volume, set when the block is taken. A 4096-byte block holds 32768 bits, so
+block $b$ is bit $b \bmod 8$ of byte $\lfloor(b \bmod 32768)/8\rfloor$ of
+bitmap block |NNFS_BITMAP_BLOCK| + $\lfloor b/32768\rfloor$. Block 83, the
+first data block of the default volume, is bit~3 of byte~10 of block~1. Eight
+bitmap blocks cover all 262144 blocks the block device can hold, so the
+bitmap is always 8 blocks long, |NNFS_BITMAP_BLOCKS|, and always starts at
+block~1, whatever the size of the volume. The bits of the blocks in front of
+the data area, from the superblock to the end of the journal, are set when
+the volume is made and are never cleared, so an allocator cannot hand one of
+them out.
+
+@<Constants@>=
+const NNFS_BITMAP_BLOCK = 1;
+const NNFS_BITMAP_BLOCKS = 8;
+
+@ The {\it inode bitmap\/}@^inode bitmap@> has one bit for each inode, laid out
+in the same way from its own first block. Its bit~0 is always set. Inode~0 is
+no file: it stands for ``no inode'', so that an inode number of 0 can mean
+failure. One block covers 32768 inodes, and the default volume needs only the
+one at block~9.
+
+@<Constants@>=
+const NNFS_INODE_BITMAP_BLOCK = 9;
+const NNFS_INODE_BITMAP_BLOCKS = 1;
+
+@ An {\it inode\/}@^inode@> is a record of 128 bytes, |NNFS_INODE_SIZE|, so a
+block of the inode table holds 32 of them. The fields of the record take 72
+bytes, and 128 is the next power of two. Inode $i$ is record $i \bmod 32$ of
+table block $\lfloor i/32\rfloor$, counted from the table's first block. On
+the default volume, whose table is the 8 blocks from block~10, inode~37 is
+record~5 of block~11, at byte 640, and the 8 blocks hold 256 inodes,
+|NNFS_NUM_INODES|.
+
+@<Constants@>=
+const NNFS_INODE_TABLE_BLOCK = 10;
+const NNFS_INODE_TABLE_BLOCKS = 8;
+const NNFS_NUM_INODES = 256;
+const NNFS_INODE_SIZE = 128;
+
+@ The record is a row of octas. The first is the inode's {\it link
+count\/}@^link count@>, the number of directory entries that name it. It also
+serves as the inode's state. A record whose count is zero,
+|NNFS_INODE_STATE_FREE|, reads as free, and a freshly claimed inode gets
+|NNFS_INODE_STATE_ALLOC|, which is one link. So |NNFS_INODE_STATE_OFF| and
+|NNFS_INODE_NLINK_OFF| name the same octa, and the link count costs no field
+of its own. Which inodes are taken is decided by the inode bitmap, though: a
+file removed while still open keeps its bit, with a count of zero, until its
+last close, as {\it Reclaiming a file's blocks\/} tells.
+
+The mode word says what kind of file the inode is, a regular file or a
+directory among others, and the size is the file's length in bytes. Then come
+the direct, single-indirect and double-indirect block pointers. The owner word
+holds the file's user id in its high 32 bits and its group id in the low 32.
+The permission word holds the nine bits rwxrwxrwx. The triple-indirect pointer
+follows it, at offset 64. Claiming an inode clears the whole record, including
+the unused bytes 72 through 127.
+
+@<Constants@>=
+const NNFS_INODE_STATE_OFF = 0;
+const NNFS_INODE_NLINK_OFF = 0;                    # the same octa as the state
+const NNFS_INODE_MODE_OFF = 8;                      # the kind of file
+const NNFS_INODE_SIZE_OFF = 16;                     # file size in bytes
+const NNFS_INODE_DIRECT0_OFF = 24;                  # direct block pointer
+const NNFS_INODE_INDIRECT_OFF = 32;                 # single-indirect block pointer
+const NNFS_INODE_DOUBLE_INDIRECT_OFF = 40;          # double-indirect block pointer
+const NNFS_INODE_OWNER_OFF = 48;                    # uid in the high half, gid in the low
+const NNFS_INODE_PERM_OFF = 56;                     # rwxrwxrwx
+const NNFS_INODE_TRIPLE_INDIRECT_OFF = 64;          # triple-indirect block pointer
+const NNFS_INODE_STATE_FREE = 0;
+const NNFS_INODE_STATE_ALLOC = 1;
+
+@ An inode reaches its data through four tiers of pointers@^indirect block@>,
+each pointer a block number and zero meaning no block. Block $i$ of the file,
+the bytes from $4096i$ on, is found in one of four {\it reaches\/}. The direct
+pointer names block~0 itself. The single-indirect pointer names a pointer
+block, whose 512 octas name blocks 1 to 512. The double-indirect pointer names
+a block of 512 pointers to such blocks, which reach $512^2$ or 262144 blocks
+more, and the triple-indirect pointer adds a third level and $512^3$ or
+134217728 blocks. The largest file therefore has
+$(1+512+512^2+512^3)\times4096 = 550831656960$ bytes, about 513~GiB.
+
+Take a file of 100~KB, which is 25 blocks. Block~0 is named by the direct
+pointer at offset 24 of the inode, and that is all a file under 4~KB ever
+needs. Blocks 1 to 24 are named by the single-indirect block, whose number is
+at offset 32; 488 of its 512 slots stay zero, and no double-indirect block
+exists at all. To read the byte at offset 60000 we divide by 4096 to get
+block~14 and remainder 2656. Block 14 lies past the one direct block, so it is
+slot~13 of the indirect block; we read the block number 104 bytes into that
+block, and take byte 2656 of the block it names. A file has to reach block 513
+before the double-indirect pointer is used, and block 262657 before the
+triple-indirect one is, so the deep tiers cost small files nothing.
+
+@ The journal follows the inode table, and the data area follows the journal.
+On the default volume they start at blocks 18 and 83: ten blocks of
+superblock and bitmaps, eight of inode table, and 65 of journal,
+|NNFS_JOURNAL_BLOCKS|.
+
+@<Constants@>=
+const NNFS_JOURNAL_BLOCK = 18;
+const NNFS_DATA_START_BLOCK = 83;
+
+@* The journal.
+
+An operation on the filesystem changes several metadata blocks at once. An
+append into a new block sets a bit in the block bitmap, stores the new block's
+number in a pointer block, and grows the size in the inode. If the machine
+stops after some of these blocks have reached the disk and before the others,
+the disk holds a state no operation produced: a bit set over a block no file
+names, or a pointer to a block the bitmap calls free. The {\it
+journal\/}@^journaling@> prevents this. It gathers metadata changes into
+groups called {\it transactions\/}@^transaction@> and {\it commits\/} each
+group as a whole. Within the failure model below, recovery preserves all the
+changes in a committed transaction and none in an uncommitted one. A long
+write can commit in several batches, so a crash can leave a committed prefix
+of the write.
+
+The journal is a region of 65 blocks. Its first block holds the {\it commit
+record\/}@^commit record@>, the list of the blocks a transaction changed. Each
+is named by its {\it home\/}, the block where it belongs. The 64 blocks after
+the record are the {\it journal slots\/}, each holding the new contents of one
+of those blocks. To commit a transaction we copy each changed block into a
+slot, write the record, and only then write the blocks home. From the moment
+the record is on the disk the transaction is durable: should the machine stop
+before every block is home, the next mount copies them again from the slots.
+The journal logs whole blocks as they are to be, so replaying it twice does no
+harm. There is one record, and one transaction at a time, since no two
+filesystem operations of the kernel ever run at once. File data is not
+journalled; a separate rule keeps it safe, as we shall see.
+
+@ The commit record has two octas of header, the magic |NNFS_JOURNAL_MAGIC|
+(the bytes ``NNFSJRN1'') and a count. Then come that many home block numbers,
+one octa each from |NNFS_JOURNAL_DEST_OFF| on.
+Entry $i$ names the home of the block in slot $i$, which is journal block
+$i+1$. The record is pending while its magic is present: the transaction is
+committed but its blocks may not all be home. Once they are, we {\it
+retire\/} the record by clearing the magic and writing it back. A transaction
+may change at most 64 metadata blocks, |NNFS_JOURNAL_MAX_BLOCKS|, one per
+slot.
+
+@<Constants@>=
+const NNFS_JOURNAL_MAX_BLOCKS = 64;
+const NNFS_JOURNAL_BLOCKS = 65;
+const NNFS_JOURNAL_MAGIC = #4E4E46534A524E31;
+const NNFS_JOURNAL_MAGIC_OFF = 0;
+const NNFS_JOURNAL_COUNT_OFF = 8;
+const NNFS_JOURNAL_DEST_OFF = 16;
+
+@ Every procedure that handles the record keeps it at |$scratch|, and the
+journal's first block in |$journalBase|. Entry $i$ of the record is then the
+octa |NNFS_JOURNAL_DEST_OFF| + $8i$ bytes above |$scratch|, and slot $i$ is
+block |$journalBase| + 1 + $i$.
+
+@<Point |$addr| at record entry |$i|@>=
+$addr = $i 8addu $scratch;
+$addr = $addr + NNFS_JOURNAL_DEST_OFF;
+
+@<Set |$addr| to the block of journal slot |$i|@>=
+$addr = $journalBase + 1;
+$addr = $addr + $i;
+
+@ Follow an append into a new data block, number 301. It changes three
+metadata blocks: bitmap block~1, pointer block~300 and inode block~10. As
+each metadata block joins the transaction it is pinned@^pinned block@> in the
+buffer cache, and the clock hand passes over a pinned slot, so the cache
+cannot write the metadata home early.
+This is the journal's first rule: {\it no metadata block reaches its home
+before the record that logs it}. Suppose the metadata is logged in the order
+1, 300, 10. At commit those blocks are copied into slots 0, 1 and~2, which
+on the default volume are blocks 19, 20 and~21. The record is then written
+to block~18: the magic, a count of~3, and the home numbers 1, 300 and~10 at
+offsets 16, 24 and~32. That write commits the transaction. The {\it
+checkpoint\/}@^checkpoint@> writes the three blocks home and unpins them,
+then retires the record.
+
+Now consider where a crash can land. After the record is written and before
+it is retired, the next mount finds the magic and copies blocks 19, 20
+and~21 to blocks 1, 300 and~10. Before the record is written, the magic is
+absent and the home metadata still describes the old file. After retirement,
+the magic is absent again, and the home metadata already describes the
+committed append.
+
+This argument rests on a model of failure, and it holds only within it. The
+machine stops between device commands, never inside one; each write of a
+4096-byte block is all or nothing; and a write that has completed stays
+written. The disk device flushes the host's C stream after every write, which
+is what the last assumption needs. The model excludes host power loss, and
+interrupted host writes that can leave a partial block.
+
+@ The journal holds metadata only: bitmap blocks, inode blocks, pointer blocks
+and directory blocks. File data@^ordered data@> stays out of it. Journalling
+the data would write every byte twice. A write into a block the file already
+has goes through the cache to the block's home, whenever the cache writes it
+back. Until then it waits in the cache, and it can be lost if the machine
+stops.
+
+A newly claimed block needs more care. In the append above, a slot of
+pointer block~300 comes to name data block~301. The record commits the
+pointer and the bitmap bit together. If the data waited in the cache for a
+later write-back, a crash after the commit would leave the file's pointer
+naming 301 while 301 on the disk still held what its last owner left there:
+another file's bytes, shown in this one. So
+the commit keeps a second rule, the {\it ordering rule\/}: {\it never make a
+pointer durable before the block it points to holds what it should}. A new
+data block goes on a second list of the transaction, its {\it ordered\/}
+list, and the commit writes every block on that list home before it writes
+the record. A crash before the record leaves no pointer to 301 and its bitmap
+bit clear, so whatever 301 holds belongs to no file. A crash after the record
+finds 301 holding its zeros and the bytes written into it. Either way the old
+bytes never show.
+
+An ordered block is pinned from the moment it joins the transaction until the
+commit writes it, as metadata is, so that it reaches the disk once, complete,
+at the point the rule requires, and the commit finds it in the cache. An abort
+discards it with the rest of the transaction, and its bitmap bit goes back
+with the bitmap block. Ordered blocks take no journal slots, so their bound,
+|NNFS_TXN_ORDERED_MAX|, is there only to keep the pins well below the size of
+the cache.
+
+@<Constants@>=
+const NNFS_TXN_ORDERED_MAX = 512;
+
+@ The ordering rule hides a trap@^block reuse@>, which springs when a block
+changes its role. Suppose pointer block~300 is freed later, when its file is
+removed, and another file then claims it as a data block. Its new contents go
+home before that file's commit record, as the ordering rule says. But if the
+journal still held a record that logs block~300 as a pointer block, a replay
+after a crash would copy the old pointer block over the new data. A block a
+record logs must not be written as data while the record can still be
+replayed. Put generally, the third rule is: {\it a block freed in a
+transaction may not be claimed again until that transaction is
+checkpointed}, its blocks home and its record retired.
+
+In this journal most of the rule holds by the order of events alone. There is
+one record, and |NnfsTxnCommit| retires it before returning, once its
+checkpoint is done. When the checkpoint fails the record stays, and the next
+transaction retires it before it does anything else, or, if the device still
+refuses, claims nothing and cannot commit. So by the time a later transaction
+claims a block, no record that logs the block's old contents is left to
+replay.
+
+That leaves the transaction that frees the block. Until its own record is
+written, the state on the disk is the one before it, in which the block still
+belongs to its old owner. An ordered write into the block would overwrite the
+old owner's copy, and a crash before the record would bring back the old file
+holding someone else's bytes. So a transaction never claims again a block it
+has freed. The block allocator tells such blocks by comparing two copies of
+the bitmap. The cache's copy has the bit clear; the disk's copy, which a
+transaction changes only at its checkpoint, still has it set. A block is free
+only when both copies say so, and once the freeing transaction is
+checkpointed they agree again. Only a free inside the open transaction can
+clear a bit the disk's copy still has set, so only after such a free does the
+allocator read the disk's copy.
+
+The opposite move, a data block freed and claimed as metadata, needs no rule.
+No record logs a data block, so no replay can land on it, and a metadata block
+reaches its home only after its record, when the transaction that claims it is
+already durable.
+
+@ A committed transaction whose checkpoint the device refused leaves its
+record pending, the one complete copy of what it changed, and we say the
+journal is {\it stuck\/}. |NnfsJournalStuck| is 1 while it is. The slots then
+belong to that record, and no later transaction may stage over them; the next
+one first finishes the old checkpoint from the record on the disk, and so do
+|NnfsSync| and |NnfsUnmount|.
+
+@<Kernel data@>=
+loc NnfsJournalStuckAddr;
+octa NnfsJournalStuck 0;
+
+@ A transaction that changes more than |NNFS_JOURNAL_MAX_BLOCKS| blocks is a
+bug in its caller, and we stop the kernel rather than truncate it. The bound is
+generous for any one operation: the widest we have, a directory growing by a
+block together with an inode claimed and a large file's block tree torn down,
+changes a handful of blocks. Only a long write grows with its argument, since
+it links in a new pointer block for every 512 data blocks, and it splits
+itself into transactions that each stay inside the bound.
+
+@ The open transaction is described by a few octas. |NnfsTxnActive| is 1 while
+a transaction is open. |NnfsTxnBlockCount| and |NnfsTxnOrderedCount| count the
+entries on its two lists. |NnfsTxnFreed| is 1 once it has freed a block, which
+sends the block allocator to the disk's copy of the bitmap.
+
+@<Kernel data@>=
+octa NnfsTxnOrderedCount 0;
+octa NnfsTxnFreed 0;
+loc NnfsTxnCellsAddr;
+octa NnfsTxnActive 0;
+octa NnfsTxnBlockCount 0;
+
+@ The journal moves its own blocks with |BlockBackendRead| and
+|BlockBackendWrite|. The slots and the record are never in the buffer cache,
+and when a commit writes a block home it takes the contents from the block's
+cache slot but writes them to the device at once, instead of leaving the cache
+to write them back.
+
+Five buffers of plain kernel data serve it. Two hold the open transaction's
+lists, an octa per block, of logged blocks and of ordered blocks. The third,
+|NnfsDiskBitmapAddr|, holds a block of the bitmap as the disk has it, for the
+block allocator. The fourth, |NnfsJournalScratchAddr|, stages a commit record
+on its way to the disk or holds one read back from it, and the fifth,
+|NnfsJournalReplayBufAddr|, holds a journal slot on its way home during a
+replay, or the block of zeros a format writes.
+
+@<Kernel data@>=
+loc NnfsTxnBlockListAddr;
+reserve NNFS_JOURNAL_MAX_BLOCKS * 8;
+loc NnfsTxnOrderedListAddr;
+reserve NNFS_TXN_ORDERED_MAX * 8;
+loc NnfsDiskBitmapAddr;
+reserve BLOCK_SIZE;
+loc NnfsJournalScratchAddr;
+reserve BLOCK_SIZE;
+loc NnfsJournalReplayBufAddr;
+reserve BLOCK_SIZE;
+
+@ The journal of a host image need not start at |NNFS_JOURNAL_BLOCK|, since
+the host tool places the regions to suit its disk. So the journal's first
+block is a variable, |NnfsJournalBlock|, which |NnfsFormat| sets from the
+default layout and |NnfsMount| from the superblock once it has checked it.
+Beside it lies the size of the volume, |NnfsNumBlocks|, set the same way; no
+home a transaction changes can lie at or past it.
+
+@<Kernel data@>=
+loc NnfsJournalCellsAddr;
+octa NnfsJournalBlock 0;
+octa NnfsNumBlocks 0;
+
+@ The transaction procedures are called in a fixed discipline, which a correct
+caller never breaks: a |NnfsTxnBegin| only with no transaction open, a
+|NnfsTxnCommit| or |NnfsTxnAbort| only with one open, and at most
+|NNFS_JOURNAL_MAX_BLOCKS| logged blocks or |NNFS_TXN_ORDERED_MAX| ordered ones
+in a transaction. A break is a bug, and the kernel stops at it with one of
+these codes, rather than corrupt the journal. The buffer cache uses the
+fourth, when its clock hand finds every slot pinned.
+
+|NnfsTxnHalt| records the code, and two octas that say more about the
+breach, in |HaltReason|, |HaltDetailA| and |HaltDetailB|, and jumps to
+|KernelHaltLoop|, where the kernel spins for good; it never returns.
+
+@<Constants@>=
+const HALT_NNFS_TXN_NESTED = #DE04;
+const HALT_NNFS_TXN_NO_BEGIN = #DE05;
+const HALT_NNFS_TXN_OVERFLOW = #DE06;
+const HALT_NNFS_PIN_EXHAUSTED = #DE07;
+
+@<Procedures@>=
+def NnfsTxnHalt($code, $detailA, $detailB):
+
+  [&HaltDetailA].o = $detailA;
+  [&HaltDetailB].o = $detailB;
+  [&HaltReason].o = $code;
+  goto KernelHaltLoop;
+end
+
+@ |NnfsTxnBegin| opens a transaction with both lists empty. Opening one while
+another is open would lose the outer transaction's lists, so it stops the
+kernel instead. It also clears the buffer cache's error flag, so that the
+flag, when the transaction ends, speaks only of failures inside it.
+
+If the journal is stuck, the slots are not ours to use until that checkpoint
+is finished, so we finish it first, from the record on the disk. When the
+device still refuses, the new transaction cannot be committed. We raise the
+error flag at once, so that the allocators claim nothing, and the commit will
+abandon the transaction with |NNFS_ERR_IO|.
+
+@<Procedures@>=
+def NnfsTxnBegin():
+  register $addr, $tmp;
+
+  $addr = &NnfsTxnActive;
+  $tmp = [$addr].o;
+  goto Nested if $tmp is nonzero;
+
+  $tmp = 1;
+  [$addr].o = $tmp;
+  $addr = &NnfsTxnBlockCount;
+  $tmp = 0;
+  [$addr].o = $tmp;
+  [&NnfsTxnOrderedCount].o = $tmp;
+  [&BufCacheError].o = $tmp;
+  $tmp = call NnfsJournalRetry();
+  goto Ready if $tmp is zero;
+  [&BufCacheError].o = 1;
+  Ready:
+  return;
+
+  Nested:
+  $tmp = HALT_NNFS_TXN_NESTED;
+  call NnfsTxnHalt($tmp, 0, 0);
+end
+
+@ The NNFS procedures answer with small codes of their own. |NNFS_ERR_OK|,
+zero, means success, and |NNFS_ERR_IO| means the block device refused a
+transfer; any procedure that moves blocks may answer it.
+
+@<Constants@>=
+const NNFS_ERR_OK = 0;
+const NNFS_ERR_IO = 7;            # the block device refused a read or write
+
+@ Every change to a metadata block is marked with |NnfsTxnMarkDirty| rather
+than |BufCacheMarkDirty|. Outside a transaction it is just
+|BufCacheMarkDirty|, so a caller need not know whether one is open. Inside a
+transaction it also puts the block on the transaction's list and pins it. The
+list holds each block once: an operation often touches the same inode block
+twice, for a new inode and for its parent directory's size, so the list is
+searched first. A block past |NNFS_JOURNAL_MAX_BLOCKS| stops the kernel, with
+the block and the count as the breach's context.
+
+@<Procedures@>=
+def NnfsTxnMarkDirty($block):
+  register $addr, $tmp, $active, $count, $i, $list, $entry;
+
+  call BufCacheMarkDirty($block);
+
+  $active = [&NnfsTxnActive].o;
+  goto Done if $active is zero;
+
+  $count = [&NnfsTxnBlockCount].o;
+  $list = NnfsTxnBlockListAddr;
+  $i = 0;
+
+  Scan:
+  $tmp = $i cmp $count;
+  goto Append if $tmp is zero;
+  $addr = $i 8addu $list;
+  $entry = [$addr].o;
+  $tmp = $entry cmp $block;
+  goto Done if $tmp is zero;
+  $i = $i + 1;
+  goto Scan;
+
+  Append:
+  $tmp = $count cmp NNFS_JOURNAL_MAX_BLOCKS;
+  goto Overflow if $tmp is nonneg;
+
+  $addr = $count 8addu $list;
+  [$addr].o = $block;
+
+  $count = $count + 1;
+  [&NnfsTxnBlockCount].o = $count;
+
+  call BufCachePin($block);
+
+  Done:
+  return;
+
+  Overflow:
+  $tmp = HALT_NNFS_TXN_OVERFLOW;
+  call NnfsTxnHalt($tmp, $block, $count);
+end
+
+@ A new data block joins the open transaction through |NnfsTxnMarkOrdered|,
+which puts it on the ordered list and pins it. The block has just been
+claimed, so it cannot be on the list already, and the list is not searched.
+Outside a transaction this too is a plain |BufCacheMarkDirty|, and a block past
+|NNFS_TXN_ORDERED_MAX| stops the kernel as the other list does.
+
+@<Procedures@>=
+def NnfsTxnMarkOrdered($block):
+  register $addr, $tmp, $count;
+
+  call BufCacheMarkDirty($block);
+  $tmp = [&NnfsTxnActive].o;
+  goto Done if $tmp is zero;
+
+  $count = [&NnfsTxnOrderedCount].o;
+  $tmp = $count cmp NNFS_TXN_ORDERED_MAX;
+  goto Overflow if $tmp is nonneg;
+  $addr = $count 8addu NnfsTxnOrderedListAddr;
+  [$addr].o = $block;
+  $count = $count + 1;
+  [&NnfsTxnOrderedCount].o = $count;
+  call BufCachePin($block);
+
+  Done:
+  return;
+
+  Overflow:
+  $tmp = HALT_NNFS_TXN_OVERFLOW;
+  call NnfsTxnHalt($tmp, $block, $count);
+end
+
+@ |NnfsTxnCommit| makes the open transaction durable and closes it. It writes
+the ordered blocks home, copies each logged block into its slot, and writes
+the record; then it checkpoints, writing each logged block home and unpinning
+it, and retires the record. The answer is |NNFS_ERR_OK| when the transaction
+is committed and |NNFS_ERR_IO| when it is not.
+
+A transaction during which the buffer cache failed is not committed at all.
+Some block it read came back as the sink, the block of zeros the cache hands
+out in place of a block the device would not deliver, so whatever the
+transaction decided from that block, and whatever it wrote into it, cannot be
+trusted. It is abandoned through |NnfsTxnAbort|, and so is a transaction whose
+ordered block, slot or record the device refuses. A transaction that logged
+nothing, such as one opened by an operation that only looked something up,
+needs no journal transfer and is just closed. It has no ordered blocks
+either, since claiming a data block changes a bitmap block, which is logged.
+
+@<Procedures@>=
+def NnfsTxnCommit() -> $err:
+  register $addr, $tmp, $count, $i, $list, $block, $scratch, $data, $journalBase, $kept, $ordered;
+
+  @<Give up on a failed transaction, and pass over an empty one@>
+  @<Write each ordered block home@>
+  @<Stamp the commit-record header@>
+  @<Stage each dirtied block into a journal data slot@>
+  @<Write the commit record, making the transaction durable@>
+  @<Checkpoint each block to its home location and unpin it@>
+  @<Retire the commit record, or mark the journal stuck@>
+  @<Close the transaction, or abandon it on failure@>
+  @<Fail loud on a commit with no matching begin@>
+end
+
+@<Give up on a failed transaction, and pass over an empty one@>=
+$tmp = [&NnfsTxnActive].o;
+goto NoBegin if $tmp is zero;
+$tmp = [&BufCacheError].o;
+goto Failed if $tmp is nonzero;
+
+$count = [&NnfsTxnBlockCount].o;
+goto Empty if $count is zero;
+
+$journalBase = [&NnfsJournalBlock].o;
+
+@ The ordered blocks go home first, by the ordering rule. Each is pinned, so
+its fetch from the cache is a hit. A write that succeeds leaves the block
+clean, its home now the same as the cache, and the pin comes off. A write the
+device refuses abandons the transaction, and no pointer to the block is made
+durable.
+
+@<Write each ordered block home@>=
+$list = NnfsTxnOrderedListAddr;
+$ordered = [&NnfsTxnOrderedCount].o;
+$i = 0;
+
+OrderedLoop:
+$tmp = $i cmp $ordered;
+goto OrderedDone if $tmp is zero;
+$addr = $i 8addu $list;
+$block = [$addr].o;
+$data = call BufCacheGet($block);
+$tmp = call BlockBackendWrite($block, $data);
+goto Failed if $tmp is nonzero;
+call BufCacheMarkClean($block);
+call BufCacheUnpin($block);
+$i = $i + 1;
+goto OrderedLoop;
+
+OrderedDone:
+
+@ The record is built in the scratch buffer, the magic and the count first.
+The rest of the buffer is not cleared. A replay reads exactly |count|
+entries, so whatever an earlier, longer record left past them is never looked
+at, and clearing the block would cost 512 stores on every commit.
+
+@<Stamp the commit-record header@>=
+$scratch = NnfsJournalScratchAddr;
+$tmp = NNFS_JOURNAL_MAGIC;
+$addr = $scratch + NNFS_JOURNAL_MAGIC_OFF;
+[$addr].o = $tmp;
+@<Smoke hook: count a commit@>
+
+$addr = $scratch + NNFS_JOURNAL_COUNT_OFF;
+[$addr].o = $count;
+
+@ Entry $i$ of the record gets the home of the $i$th logged block, and the
+block's present contents in the cache go to slot $i$, journal block
+|NnfsJournalBlock| + 1 + $i$. The block is pinned, so the fetch is a hit and
+evicts nothing.
+
+@<Stage each dirtied block into a journal data slot@>=
+$list = NnfsTxnBlockListAddr;
+$i = 0;
+
+StageLoop:
+$tmp = $i cmp $count;
+goto StageDone if $tmp is zero;
+
+$addr = $i 8addu $list;
+$block = [$addr].o;
+@<Point |$addr| at record entry |$i|@>
+[$addr].o = $block;
+
+$data = call BufCacheGet($block);
+@<Set |$addr| to the block of journal slot |$i|@>
+$tmp = call BlockBackendWrite($addr, $data);
+goto Failed if $tmp is nonzero;
+
+$i = $i + 1;
+goto StageLoop;
+
+StageDone:
+
+@ The record goes last. Once this write returns, the transaction is durable,
+and a crash from here on is repaired by the replay at mount. Until it returns,
+no logged block has reached its home, so a refused slot or record abandons
+the transaction like any other failure, and the volume keeps the state it had
+before; the ordered blocks already written belong to no file.
+
+@<Write the commit record, making the transaction durable@>=
+$tmp = call BlockBackendWrite($journalBase, $scratch);
+goto Failed if $tmp is nonzero;
+
+@ The checkpoint writes each logged block home from the cache and unpins it. A
+write that succeeds marks the block clean, since the device now holds what the
+slot holds; that is what lets a later abort undo a transaction by discarding
+its blocks. A write that fails leaves the block dirty, still owed to the
+device, and is counted in |$kept|, for the record must then stay.
+
+@<Checkpoint each block to its home location and unpin it@>=
+$kept = 0;
+$i = 0;
+
+CheckpointLoop:
+$tmp = $i cmp $count;
+goto CheckpointDone if $tmp is zero;
+
+$addr = $i 8addu $list;
+$block = [$addr].o;
+
+$data = call BufCacheGet($block);
+$tmp = call BlockBackendWrite($block, $data);
+goto HomeKept if $tmp is nonzero;
+call BufCacheMarkClean($block);
+goto HomeDone;
+HomeKept:
+$kept = $kept + 1;
+HomeDone:
+call BufCacheUnpin($block);
+
+$i = $i + 1;
+goto CheckpointLoop;
+
+CheckpointDone:
+
+@ The record may be retired only once every block it logs is home. If a
+checkpoint write failed, the record is the one complete copy of the
+transaction, so it stays, and so it does when the device refuses the retiring
+write itself. Either way the journal is stuck, and the next transaction, sync
+or unmount finishes the checkpoint from the record before the slots are used
+again; a crash in the meantime is repaired by the replay at mount. The
+transaction itself is committed, and the caller hears |NNFS_ERR_OK|.
+
+@<Retire the commit record, or mark the journal stuck@>=
+goto Stuck if $kept is nonzero;
+$addr = $scratch + NNFS_JOURNAL_MAGIC_OFF;
+$tmp = 0;
+[$addr].o = $tmp;
+$tmp = call BlockBackendWrite($journalBase, $scratch);
+goto Empty if $tmp is zero;
+Stuck:
+[&NnfsJournalStuck].o = 1;
+
+@ Closing the transaction clears |NnfsTxnActive| and |NnfsTxnFreed|. A
+transaction that logged nothing comes here straight from the start, and one
+that failed goes to |NnfsTxnAbort| instead. A commit with no transaction open
+is a bug in the caller, and stops the kernel.
+
+@<Close the transaction, or abandon it on failure@>=
+Empty:
+$addr = &NnfsTxnActive;
+$tmp = 0;
+[$addr].o = $tmp;
+[&NnfsTxnFreed].o = $tmp;
+$err = NNFS_ERR_OK;
+return $err;
+
+Failed:
+call NnfsTxnAbort();
+$err = NNFS_ERR_IO;
+return $err;
+
+@<Fail loud on a commit with no matching begin@>=
+NoBegin:
+$tmp = HALT_NNFS_TXN_NO_BEGIN;
+call NnfsTxnHalt($tmp, 0, 0);
+return $err;
+
+@ |NnfsTxnAbort| abandons the open transaction, and must leave the filesystem
+as it found it. By the time an operation finds it cannot finish, it may
+already have claimed an inode, grown a directory by a block, or set bitmap
+bits, all as changes made in place in the cache. Left dirty, those changes
+would reach the disk at the next write-back, and a create that reported
+failure would have leaked an inode and its directory block anyway.
+
+So the abort discards every block on the transaction's list, through
+|BufCacheDiscard|. Each was pinned from its first change, so none can have
+reached its home. Each was also clean when the transaction first touched it,
+because file operations change metadata inside transactions, and a commit
+leaves every block it checkpointed clean. The device's copy is therefore
+exactly the state before the transaction, and the next |BufCacheGet| of the
+block reads it back. Nothing was staged in the journal, so the journal is not
+touched.
+
+The ordered list is discarded too. Its blocks were free before the transaction,
+and with the bitmap block discarded they are free again, so whatever their
+homes hold, even what a failing commit wrote there before its record, belongs
+to no file.
+
+A stuck journal is the exception. A block whose checkpoint the device refused
+is still dirty: its cached copy holds the committed contents, and its home
+copy is older. A transaction doomed by the failed retry may have touched such
+a block, and discarding it would leave reads on the stale home copy until a
+retry succeeds. The record on the disk still holds the committed contents of
+every block it logs, so after the discards, and before the transaction is
+closed, |NnfsJournalReload| loads those blocks back from it.
+
+@<Procedures@>=
+def NnfsTxnAbort():
+  register $addr, $tmp, $count, $i, $list, $block;
+
+  $tmp = [&NnfsTxnActive].o;
+  goto NoBegin if $tmp is zero;
+
+  $count = [&NnfsTxnBlockCount].o;
+  $list = NnfsTxnBlockListAddr;
+  $i = 0;
+
+  DiscardLoop:
+  $tmp = $i cmp $count;
+  goto DiscardDone if $tmp is zero;
+  $addr = $i 8addu $list;
+  $block = [$addr].o;
+  call BufCacheDiscard($block);
+  $i = $i + 1;
+  goto DiscardLoop;
+
+  DiscardDone:
+  $count = [&NnfsTxnOrderedCount].o;
+  $list = NnfsTxnOrderedListAddr;
+  $i = 0;
+
+  OrderedLoop:
+  $tmp = $i cmp $count;
+  goto OrderedDone if $tmp is zero;
+  $addr = $i 8addu $list;
+  $block = [$addr].o;
+  call BufCacheDiscard($block);
+  $i = $i + 1;
+  goto OrderedLoop;
+
+  OrderedDone:
+  $tmp = [&NnfsJournalStuck].o;
+  goto Close if $tmp is zero;
+  call NnfsJournalReload();
+  Close:
+  $addr = &NnfsTxnActive;
+  $tmp = 0;
+  [$addr].o = $tmp;
+  [&NnfsTxnFreed].o = $tmp;
+  return;
+
+  NoBegin:
+  $tmp = HALT_NNFS_TXN_NO_BEGIN;
+  call NnfsTxnHalt($tmp, 0, 0);
+end
+
+@ |NnfsRecover| replays the record left pending in the journal, if there is
+one. |NnfsMount| calls it on a volume whose clean flag is 0, and
+|NnfsJournalRetry| on a stuck journal. It reads the record from the device. If
+the magic is absent nothing is pending, because no transaction was in flight
+or its record was retired, and the answer is |NNFS_ERR_OK| with nothing done.
+Otherwise each slot is copied to the home its entry names, and the record is
+retired.
+
+The copy can be repeated safely: a block that had already reached its home
+gets the same contents again, so a crash during a checkpoint, or during a
+replay, needs only another replay. And the replay is enough. A logged block
+reaches its home only after the record, so a crash before the record leaves
+every home as it was. The ordered blocks, written before the record, need no
+replay: they were free before the transaction and are already home after it.
+
+Every transfer is checked. A record the device will not deliver is not a
+record we can judge, and a replay the device refuses part of the way has not
+put the transaction home, so in both cases the record stays on the disk and
+the answer is |NNFS_ERR_IO|; a refused retirement answers |NNFS_ERR_IO| too.
+
+@<Procedures@>=
+def NnfsRecover() -> $err:
+  register $addr, $tmp, $magic, $count, $i, $block, $scratch, $replayBuf, $journalBase;
+
+  @<Read the commit record and check it before replaying anything@>
+  @<Replay every block the commit record logs@>
+  @<Retire the replayed commit record@>
+  @<Report a foreign commit record or a refused transfer@>
+end
+
+@<Read the commit record and check it before replaying anything@>=
+$journalBase = [&NnfsJournalBlock].o;
+$scratch = NnfsJournalScratchAddr;
+
+$tmp = call BlockBackendRead($journalBase, $scratch);
+goto IoFailed if $tmp is nonzero;
+
+$addr = $scratch + NNFS_JOURNAL_MAGIC_OFF;
+$magic = [$addr].o;
+$tmp = $magic cmp NNFS_JOURNAL_MAGIC;
+goto NothingPending if $tmp is nonzero;
+
+@ The whole record is checked before a single block moves, so that a bad
+entry late in the list cannot leave the volume half replayed. The check is
+|NnfsJournalCheck|, which follows this procedure.
+
+@<Read the commit record and check it before replaying anything@>=
+$tmp = call NnfsJournalCheck();
+goto Corrupt if $tmp is nonzero;
+$count = [$scratch + NNFS_JOURNAL_COUNT_OFF].o;
+
+@ Only now does anything reach the volume. Each slot is copied home, and a
+cached copy of the home block is dropped, so that the next read sees what was
+replayed. At mount the cache holds none of these blocks. When a stuck journal
+is retried, a cached copy is either the committed contents, still dirty, or an
+older copy reread after an abandoned transaction discarded the block, and the
+device now holds the right contents for both.
+
+@<Replay every block the commit record logs@>=
+$replayBuf = NnfsJournalReplayBufAddr;
+$i = 0;
+
+ReplayLoop:
+$tmp = $i cmp $count;
+goto ReplayDone if $tmp is zero;
+
+@<Point |$addr| at record entry |$i|@>
+$block = [$addr].o;
+
+@<Set |$addr| to the block of journal slot |$i|@>
+$tmp = call BlockBackendRead($addr, $replayBuf);
+goto IoFailed if $tmp is nonzero;
+$tmp = call BlockBackendWrite($block, $replayBuf);
+goto IoFailed if $tmp is nonzero;
+call BufCacheDiscard($block);
+
+$i = $i + 1;
+goto ReplayLoop;
+
+ReplayDone:
+
+@ With every logged block home, the record is retired. A journal with no
+pending record joins the same exit at |NothingPending|.
+
+@<Retire the replayed commit record@>=
+$addr = $scratch + NNFS_JOURNAL_MAGIC_OFF;
+$tmp = 0;
+[$addr].o = $tmp;
+$tmp = call BlockBackendWrite($journalBase, $scratch);
+goto IoFailed if $tmp is nonzero;
+
+NothingPending:
+$err = NNFS_ERR_OK;
+return $err;
+
+@ A record whose count exceeds |NNFS_JOURNAL_MAX_BLOCKS|, or that names a
+block no transaction can have changed, was not written by |NnfsTxnCommit|, so
+the region is not a journal this kernel wrote. Replaying it would scatter
+arbitrary blocks over the volume. We leave the disk alone, record and all, and
+answer |NNFS_ERR_BADJOURNAL|, and |NnfsMount| refuses the volume rather than
+run on one whose last transaction it cannot account for. A transfer the device
+refused answers |NNFS_ERR_IO|.
+
+@<Report a foreign commit record or a refused transfer@>=
+Corrupt:
+$err = NNFS_ERR_BADJOURNAL;
+return $err;
+
+IoFailed:
+$err = NNFS_ERR_IO;
+return $err;
+
+@ A foreign record has a code of its own, so that a refused mount can say
+that its journal, and not its superblock or the device, was at fault.
+
+@<Constants@>=
+const NNFS_ERR_BADJOURNAL = 6;    # pending commit record cannot have been ours
+
+@ |NnfsJournalCheck| judges the commit record in the scratch buffer, read from
+the disk with its magic present. It answers |NNFS_ERR_OK| when the record is
+one |NnfsTxnCommit| can have written, and |NNFS_ERR_BADJOURNAL| when it is
+not. The count is compared unsigned, which turns a negative count into a huge
+one that fails the bound. Each home must be a block a transaction can have
+changed: inside the volume, past the superblock, which is written outside
+transactions, and outside the journal itself, whose slots hold the logged
+contents.
+
+@<Procedures@>=
+def NnfsJournalCheck() -> $err:
+  register $scratch, $journalBase, $count, $i, $addr, $block, $tmp;
+
+  $scratch = NnfsJournalScratchAddr;
+  $journalBase = [&NnfsJournalBlock].o;
+  $count = [$scratch + NNFS_JOURNAL_COUNT_OFF].o;
+  $tmp = $count cmpu NNFS_JOURNAL_MAX_BLOCKS;
+  goto Corrupt if $tmp is pos;
+
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $count;
+  goto Good if $tmp is zero;
+  @<Point |$addr| at record entry |$i|@>
+  $block = [$addr].o;
+  goto Corrupt if $block is zero;
+  $tmp = [&NnfsNumBlocks].o;
+  $tmp = $block cmpu $tmp;
+  goto Corrupt if $tmp is nonneg;
+  $tmp = $block cmpu $journalBase;
+  goto Next if $tmp is neg;
+  $tmp = $journalBase + NNFS_JOURNAL_BLOCKS;
+  $tmp = $block cmpu $tmp;
+  goto Corrupt if $tmp is neg;
+  Next:
+  $i = $i + 1;
+  goto Loop;
+
+  Good:
+  $err = NNFS_ERR_OK;
+  return $err;
+
+  Corrupt:
+  $err = NNFS_ERR_BADJOURNAL;
+  return $err;
+end
+
+@ |NnfsJournalRetry| finishes the checkpoint of a stuck journal by the same
+replay, from the record on the disk rather than from the cache, since a block
+the record logs may have been discarded and reread from its stale home in the
+meantime. It answers |NNFS_ERR_OK| when the journal is not stuck, or is no
+longer, and |NnfsRecover|'s code otherwise. Nothing is pinned when it runs: it
+is called only with no blocks in a transaction, by |NnfsTxnBegin| before the
+new transaction touches anything, and by |NnfsSync|.
+
+@<Procedures@>=
+def NnfsJournalRetry() -> $err:
+  $err = [&NnfsJournalStuck].o;
+  goto Done if $err is zero;
+  $err = call NnfsRecover();
+  goto Done if $err is nonzero;
+  [&NnfsJournalStuck].o = 0;
+  Done:
+  return $err;
+end
+
+@ |NnfsJournalReload| loads a stuck record back into the cache. It reads the
+record and each of its slots, copies the slot over the cached block, and marks
+the block dirty again, since its home copy is still the older one. Every block
+the record logs comes back, not only the ones an abort discarded: while the
+journal is stuck no transaction commits, so the committed contents are the
+right ones for all of them. |NnfsJournalCheck| judges the record first, so
+that no block outside the volume enters the cache. A block the cache cannot
+deliver is passed over, and a slot the device will not read leaves its block
+discarded; either way the block's home copy stays stale until a retry replays
+the record.
+
+@<Procedures@>=
+def NnfsJournalReload():
+  register $journalBase, $scratch, $count, $i, $addr, $block, $data, $tmp;
+
+  $journalBase = [&NnfsJournalBlock].o;
+  $scratch = NnfsJournalScratchAddr;
+  $tmp = call BlockBackendRead($journalBase, $scratch);
+  goto Done if $tmp is nonzero;
+  $tmp = [$scratch + NNFS_JOURNAL_MAGIC_OFF].o;
+  $tmp = $tmp cmp NNFS_JOURNAL_MAGIC;
+  goto Done if $tmp is nonzero;
+  $tmp = call NnfsJournalCheck();
+  goto Done if $tmp is nonzero;
+  $count = [$scratch + NNFS_JOURNAL_COUNT_OFF].o;
+  $i = 0;
+
+  Loop:
+  $tmp = $i cmp $count;
+  goto Done if $tmp is zero;
+  @<Point |$addr| at record entry |$i|@>
+  $block = [$addr].o;
+  $data = call BufCacheGet($block);
+  $tmp = $data cmp BufCacheSinkAddr;
+  goto Next if $tmp is zero;
+  @<Set |$addr| to the block of journal slot |$i|@>
+  $tmp = call BlockBackendRead($addr, $data);
+  goto Lost if $tmp is nonzero;
+  call BufCacheMarkDirty($block);
+  goto Next;
+  Lost:
+  call BufCacheDiscard($block);
+  Next:
+  $i = $i + 1;
+  goto Loop;
+
+  Done:
+  return;
+end
+
+@* Blocks and inodes.
+
+A file is one inode and the blocks it reaches. As files are made, grown and
+removed, inodes and blocks must be handed out and taken back, and four
+procedures do it. |NnfsAllocBlock| claims a free block of the data area and
+|NnfsFreeBlock| releases one; |NnfsAllocInode| claims a free inode, with its
+record set to a fresh state, and |NnfsFreeInode| releases one. Each works on
+one of the two bitmaps of {\it NNFS on the disk\/}, in which a set bit means
+taken, and each marks what it changes with |NnfsTxnMarkDirty|. Inside a
+transaction the change joins it, and outside one the block is just dirty in
+the cache.
+
+@ Like the journal, the other regions are found through variables, which
+|NnfsFormat| and |NnfsMount| set along with |NnfsJournalBlock|. So one kernel
+runs both the small volume it formats itself and a large image made by the
+host tool. |NnfsInodeTableBlock| and |NnfsInodeBitmapBlock| are where those
+regions start, |NnfsDataStartBlock| is the lowest block an allocator may hand
+out, and |NnfsNumInodes| bounds the inode numbers. The block bitmap needs no
+variable, since it always starts at block~1.
+
+The size of the volume, |NnfsNumBlocks|, matters as much as its layout. A
+host image may hold fewer blocks than the |NUM_BLOCKS| the block bitmap can
+describe, and the bits past its end read free, because nothing ever sets
+them. So the block allocator and |NnfsFreeBlock| stop at |NnfsNumBlocks|, and
+not at the bitmap's end; otherwise a small disk that is full would go on
+handing out block numbers past its end.
+
+@<Kernel data@>=
+loc NnfsVolumeCellsAddr;
+@<Smoke hook: whether the last mount ran recovery@>
+octa NnfsNumInodes 0;
+octa NnfsInodeTableBlock 0;
+octa NnfsDataStartBlock 0;
+octa NnfsInodeBitmapBlock 0;
+
+@ An inode is reached by its number. The inode table holds
+|NNFS_INODES_PER_BLOCK| records to a block, so inode $i$ is record $i \bmod
+32$ of table block |NnfsInodeTableBlock| + $\lfloor i/32\rfloor$, at byte
+$128(i \bmod 32)$. |NnfsInodeAddr| fetches that block and returns the record's
+address within its cache slot. |NnfsInodeMarkDirty| marks the same block as
+changed, inside the open transaction if there is one. Every procedure that
+reads or writes an inode field, here and in the chapters after this one, goes
+through this pair.
+
+@<Procedures@>=
+def NnfsInodeAddr($inum) -> $addr:
+  register $block, $off;
+
+  $block = $inum >> NNFS_INODES_PER_BLOCK_SHIFT;
+  $off = [&NnfsInodeTableBlock].o;
+  $block = $block + $off;
+  $addr = call BufCacheGet($block);
+  $off = $inum & NNFS_INODES_PER_BLOCK_MASK;
+  $off = $off << NNFS_INODE_SIZE_SHIFT;
+  $addr = $addr + $off;
+  return $addr;
+end
+
+def NnfsInodeMarkDirty($inum):
+  register $block, $tmp;
+
+  $block = $inum >> NNFS_INODES_PER_BLOCK_SHIFT;
+  $tmp = [&NnfsInodeTableBlock].o;
+  $block = $block + $tmp;
+  call NnfsTxnMarkDirty($block);
+  return;
+end
+
+@ Since 32 records of 128 bytes fill a block, the inode number splits
+without a division. Its low five bits, |NNFS_INODES_PER_BLOCK_MASK|, pick the
+record, and the rest, shifted right by |NNFS_INODES_PER_BLOCK_SHIFT|, pick the
+block. The record's offset is the low bits shifted left by
+|NNFS_INODE_SIZE_SHIFT|.
+
+@<Constants@>=
+const NNFS_INODES_PER_BLOCK = 32;
+const NNFS_INODES_PER_BLOCK_SHIFT = 5;
+const NNFS_INODES_PER_BLOCK_MASK = 31;
+const NNFS_INODE_SIZE_SHIFT = 7;
+
+@ The two bitmaps are laid out alike: bit $i$ of a bitmap whose first block
+is $f$ is bit $i \bmod 8$ of byte $\lfloor(i \bmod 32768)/8\rfloor$ of block
+$f + \lfloor i/32768\rfloor$. The block bitmap starts at |NNFS_BITMAP_BLOCK|
+and the inode bitmap at |NnfsInodeBitmapBlock|. So one claim and one release,
+|NnfsBitmapClaim| and |NnfsBitmapRelease|, serve both, given the first block
+in |$first|, and one piece of code finds the byte that holds bit |$i|. It
+leaves the bitmap block's number in |$block|, the block's data in the cache in
+|$data|, and the byte's address there in |$addr|.
+
+@<Find the bitmap byte that holds bit |$i|@>=
+$block = $i >> NNFS_BITS_PER_BLOCK_SHIFT;
+$block = $block + $first;
+$data = call BufCacheGet($block);
+$addr = $i & NNFS_BITS_PER_BLOCK_MASK;
+$addr = $addr >> 3;
+$addr = $data + $addr;
+
+@ A block holds 32768 bits, $2^{15}$, so the bit number splits the same way:
+shifted right by |NNFS_BITS_PER_BLOCK_SHIFT| it gives the block, and its low
+fifteen bits, |NNFS_BITS_PER_BLOCK_MASK|, the bit within the block.
+
+@<Constants@>=
+const NNFS_BITS_PER_BLOCK_SHIFT = 15;
+const NNFS_BITS_PER_BLOCK_MASK = #7FFF;
+
+@ |NnfsBitmapClaim($first, $i, $limit, $freed)| answers the lowest number
+from |$i| up to |$limit| less one whose bit is clear, with the bit now set,
+or 0 when there is none. It reads the bitmap a byte at a time. A byte of |#FF|
+has all eight numbers taken, and one comparison passes over it to the next
+multiple of~8. In the first byte with a clear bit, the lowest clear bit is
+found without a loop by the frame allocator's trick: for a byte $b$, |mask =
+(b + 1) andn b| is that bit alone, and |(mask - 1) sadd 0| is its index. On a
+fresh default volume, byte~10 of block~1 covers blocks 80 to 87 and holds
+|#07|, since blocks 80, 81 and 82 belong to the journal; the mask is |#08|,
+the index~3, and the block claimed is 83, the first of the data area.
+
+The search may start partway into a byte, while the trick looks at the whole
+byte. That is safe, because the bits below the start always stand for taken
+numbers: the blocks in front of the data area, whose bits are set when the
+volume is made and never cleared, or inode~0, whose bit is always set. So the
+bit found is the lowest free number at or past the start. The limit need not
+be a multiple of~8, so a bit found in the last, partial byte is checked
+against it too: if the lowest clear bit lies past the end, every number below
+it is taken. The scan takes bytes, not octas, because the bitmap numbers its
+bits within a byte from bit~0, the lowest. An octa load puts byte~0 in the
+most significant place, so in an octa the numbers would not run in order.
+
+The answer 0 is safe, since block~0 is the superblock and inode~0 the
+sentinel, so 0 is never a number handed out. The claim answers 0, too, when
+the buffer cache has failed. A bitmap block the cache could not deliver
+arrives as the sink, whose zeros would read as free numbers that may well be
+taken, so the claim reads |BufCacheError| after it fetches a bitmap block, and
+claims nothing while the flag is up. Inside a transaction the flag is cleared
+only when the transaction opens, so a failure anywhere since then is enough,
+and the transaction cannot commit in any case.
+
+A nonzero |$freed| makes a bit count as taken when either the cache's copy or
+the disk's copy of the bitmap has it set, as the block claim needs below.
+|$used| is the byte the search judges, the cache's byte alone or both copies
+together, and |$byte| is the cache's byte, which the claim changes.
+
+@<Procedures@>=
+def NnfsBitmapClaim($first, $i, $limit, $freed) -> $n:
+  register $block, $data, $addr, $byte, $used, $mask, $held, $tmp;
+
+  $held = 0;
+
+  ByteLoop:
+  $tmp = $i cmp $limit;
+  goto Full if $tmp is nonneg;
+  @<Find the bitmap byte that holds bit |$i|@>
+  $tmp = [&BufCacheError].o;
+  goto Full if $tmp is nonzero;
+  $byte = [$addr].bu;
+  $used = $byte;
+  goto Look if $freed is zero;
+  @<Count a bit the disk's bitmap still has set as taken@>
+
+  Look:
+  $tmp = $used cmp #FF;
+  goto FindBit if $tmp is nonzero;
+  $i = $i | 7;
+  $i = $i + 1;
+  goto ByteLoop;
+
+  FindBit:
+  $tmp = $used + 1;
+  $mask = $tmp andn $used;
+  $tmp = $mask - 1;
+  $tmp = $tmp sadd 0;
+  $i = $i andn 7;
+  $i = $i + $tmp;
+  $tmp = $i cmp $limit;
+  goto Full if $tmp is nonneg;
+
+  $byte = $byte | $mask;
+  [$addr].bu = $byte;
+  call NnfsTxnMarkDirty($block);
+  $n = $i;
+  return $n;
+
+  DiskFailed:
+  [&BufCacheError].o = 1;
+  Full:
+  $n = 0;
+  return $n;
+end
+
+@ The disk's copy of a bitmap block is read straight from the device into
+|NnfsDiskBitmapAddr|, and |$held| names the block it holds, so that the read
+is made once while the search stays in that block; |$held| starts at 0, which
+is never a bitmap block. A read the device refuses raises the cache's flag, as
+a failed fetch would, and the claim answers 0. The read does not go through
+the cache and evicts nothing, so |$addr| still points at the byte in the
+cache's copy, and the same byte of the disk's copy lies as far into
+|NnfsDiskBitmapAddr| as |$addr| lies into |$data|.
+
+@<Count a bit the disk's bitmap still has set as taken@>=
+$tmp = $block cmp $held;
+goto Held if $tmp is zero;
+$tmp = call BlockBackendRead($block, NnfsDiskBitmapAddr);
+goto DiskFailed if $tmp is nonzero;
+$held = $block;
+Held:
+$tmp = $addr - $data;
+$tmp = $tmp + NnfsDiskBitmapAddr;
+$tmp = [$tmp].bu;
+$used = $used | $tmp;
+
+@ |NnfsBitmapRelease($first, $i)| clears bit |$i| and answers |NNFS_ERR_OK|.
+It answers |NNFS_ERR_BADFREE| for a bit that is already clear, a second
+release of the same number, and |NNFS_ERR_IO| for a bitmap block the cache
+cannot deliver, which arrives as the sink, with the cache's flag up.
+
+@<Procedures@>=
+def NnfsBitmapRelease($first, $i) -> $err:
+  register $block, $data, $addr, $byte, $mask, $tmp;
+
+  @<Find the bitmap byte that holds bit |$i|@>
+  $tmp = $data cmp BufCacheSinkAddr;
+  goto IoFailed if $tmp is zero;
+  $byte = [$addr].bu;
+  $tmp = $i & 7;
+  $mask = 1;
+  $mask = $mask << $tmp;
+  $tmp = $byte & $mask;
+  goto BadFree if $tmp is zero;
+
+  $byte = $byte andn $mask;
+  [$addr].bu = $byte;
+  call NnfsTxnMarkDirty($block);
+  $err = NNFS_ERR_OK;
+  return $err;
+
+  BadFree:
+  $err = NNFS_ERR_BADFREE;
+  return $err;
+
+  IoFailed:
+  $err = NNFS_ERR_IO;
+  return $err;
+end
+
+@ A release has two failures of its own. |NNFS_ERR_BADFREE| is a number that
+is already free, and |NNFS_ERR_RANGE| one that may not be released at all,
+which |NnfsFreeBlock| and |NnfsFreeInode| answer for a block outside the data
+area and for inode~0 or an inode the volume does not have.
+
+@<Constants@>=
+const NNFS_ERR_RANGE = 3;         # block or inode number out of bounds
+const NNFS_ERR_BADFREE = 4;       # freed an already-free block or inode
+
+@ |NnfsAllocBlock| answers the number of a free block of the data area, with
+its bit now set, or 0. The search runs from |NnfsDataStartBlock| up to
+|NnfsNumBlocks|, the size of the volume. The claim does nothing to the block
+itself, which keeps what its last owner left in it; {\it Mapping an offset to
+a block\/} zeroes a block before it links it into a file.
+
+When the open transaction has freed a block, the journal's reuse rule forbids
+claiming it again before the transaction is checkpointed. So the claim passes
+|NnfsTxnFreed| as |$freed|, and once the transaction has freed a block the
+search looks at the disk's copy of the bitmap too. If the transaction has
+freed block~300, the cache's byte has its bit clear and the disk's still has it
+set, so block~300 is passed over.
+
+@<Procedures@>=
+def NnfsAllocBlock() -> $blockNo:
+  register $start, $limit, $freed;
+
+  $start = [&NnfsDataStartBlock].o;
+  $limit = [&NnfsNumBlocks].o;
+  $freed = [&NnfsTxnFreed].o;
+  $blockNo = call NnfsBitmapClaim(NNFS_BITMAP_BLOCK, $start, $limit, $freed);
+  return $blockNo;
+end
+
+@ |NnfsFreeBlock| releases block |$blockNo|. Only a block of the data area may
+be released, from |NnfsDataStartBlock| up to |NnfsNumBlocks| less one, so no
+block in front of the data area ever comes free, and any other number answers
+|NNFS_ERR_RANGE|. The comparisons are signed, and a negative number falls
+below the start. A release inside a transaction also sets |NnfsTxnFreed|,
+which sends every later claim of the transaction to the disk's copy of the
+bitmap. The flag is copied from |NnfsTxnActive|, so a release outside any
+transaction leaves it at 0, where the last commit or abort left it.
+
+@<Procedures@>=
+def NnfsFreeBlock($blockNo) -> $err:
+  register $tmp;
+
+  $tmp = [&NnfsDataStartBlock].o;
+  $tmp = $blockNo cmp $tmp;
+  goto Range if $tmp is neg;
+  $tmp = [&NnfsNumBlocks].o;
+  $tmp = $blockNo cmp $tmp;
+  goto Range if $tmp is nonneg;
+
+  $err = call NnfsBitmapRelease(NNFS_BITMAP_BLOCK, $blockNo);
+  goto Done if $err is nonzero;
+  $tmp = [&NnfsTxnActive].o;
+  [&NnfsTxnFreed].o = $tmp;
+  Done:
+  return $err;
+
+  Range:
+  $err = NNFS_ERR_RANGE;
+  return $err;
+end
+
+@ |NnfsAllocInode| answers the number of a free inode, with its bit set and
+its record fresh, or 0. The search runs from inode~1 up to |NnfsNumInodes|.
+The claim makes two changes in two blocks: it sets the bit in the inode
+bitmap, and |NnfsInodeReset| gives the record a link count of
+|NNFS_INODE_STATE_ALLOC|, one link, and zeros in its other 120 bytes. Both go
+through |NnfsTxnMarkDirty|, so inside a transaction they reach the disk
+together, and the disk never shows a taken bit over a record that is not
+ready. The record is written whole, rather than trusted to be zero, so that a
+new inode starts the same whatever its record held before.
+
+Unlike the block claim, this one never looks at the disk's copy of its
+bitmap. An inode freed and claimed again inside one transaction changes only
+the inode bitmap and the inode table, which are both logged, so nothing
+reaches the disk on its account before the commit record.
+
+A table block the cache cannot deliver arrives as the sink, and the claim
+answers 0 without writing the record. The bit it has just set stays set in the
+cache, but the cache's flag is up, so the transaction that made the claim
+cannot commit, and its abort takes the bit back with the bitmap block.
+
+@<Procedures@>=
+def NnfsAllocInode() -> $inum:
+  register $first, $limit, $err;
+
+  $first = [&NnfsInodeBitmapBlock].o;
+  $limit = [&NnfsNumInodes].o;
+  $inum = call NnfsBitmapClaim($first, 1, $limit, 0);
+  goto Done if $inum is zero;
+  $err = call NnfsInodeReset($inum, NNFS_INODE_STATE_ALLOC);
+  goto Done if $err is zero;
+  $inum = 0;
+  Done:
+  return $inum;
+end
+
+@ |NnfsFreeInode| releases inode |$inum|. It clears the inode's bit, and
+|NnfsInodeReset| zeros its whole record, which puts its link count at
+|NNFS_INODE_STATE_FREE|. The record is cleared as well as the bit because a
+reader that walks the inode table judges a record by its link count. Inodes 1
+to |NnfsNumInodes| less one may be released, and inode~0 never; the
+comparisons are signed, as in |NnfsFreeBlock|. The blocks the inode reached
+are not its concern: {\it Reclaiming a file's blocks\/} releases them before
+it releases the inode.
+
+@<Procedures@>=
+def NnfsFreeInode($inum) -> $err:
+  register $tmp;
+
+  $tmp = $inum cmp 1;
+  goto Range if $tmp is neg;
+  $tmp = [&NnfsNumInodes].o;
+  $tmp = $inum cmp $tmp;
+  goto Range if $tmp is nonneg;
+
+  $tmp = [&NnfsInodeBitmapBlock].o;
+  $err = call NnfsBitmapRelease($tmp, $inum);
+  goto Done if $err is nonzero;
+  $err = call NnfsInodeReset($inum, NNFS_INODE_STATE_FREE);
+  Done:
+  return $err;
+
+  Range:
+  $err = NNFS_ERR_RANGE;
+  return $err;
+end
+
+@ |NnfsInodeReset($inum, $links)| writes the record of inode |$inum| afresh:
+|$links| in its link count and zero in each of its other octas. A table block
+the cache cannot deliver arrives as the sink; then nothing is written, and the
+answer is |NNFS_ERR_IO|.
+
+@<Procedures@>=
+def NnfsInodeReset($inum, $links) -> $err:
+  register $addr, $end, $tmp;
+
+  $addr = call NnfsInodeAddr($inum);
+  $tmp = $addr - BufCacheSinkAddr;
+  $tmp = $tmp cmpu BLOCK_SIZE;
+  goto IoFailed if $tmp is neg;
+
+  [$addr + NNFS_INODE_STATE_OFF].o = $links;
+  $end = $addr + NNFS_INODE_SIZE;
+  $addr = $addr + NNFS_INODE_MODE_OFF;
+  Zero:
+  [$addr].o = 0;
+  $addr = $addr + 8;
+  $tmp = $addr cmp $end;
+  goto Zero if $tmp is nonzero;
+
+  call NnfsInodeMarkDirty($inum);
+  $err = NNFS_ERR_OK;
+  return $err;
+
+  IoFailed:
+  $err = NNFS_ERR_IO;
+  return $err;
+end
+
+@* Format, mount, unmount.
+
+A volume comes into being in one of two ways. |NnfsFormat| lays the default
+volume of {\it NNFS on the disk\/} down in the block store the kernel runs on,
+and the host tool |mkfs.nnix| writes a disk image, laid out for its size,
+before the machine starts. Either way the kernel takes the volume into use
+with |NnfsMount|, which checks the superblock, adopts the layout it records,
+and first recovers the volume if the machine stopped while it was in use.
+|NnfsSync| brings the disk up to date with the cache, and |NnfsUnmount| syncs
+and puts the volume away clean.
+
+The clean flag of the superblock ties the four together. A volume is made
+with the flag at 1, a mount writes 0 to the disk before it returns, and only
+an unmount that finds everything written writes 1 again.
+
+@ |NnfsFormat| makes an empty volume with the default layout. It first writes
+zeros over the metadata an empty volume needs to be zero. Then it copies
+|NnfsDefaultSuperblock| into the superblock, clean flag and all, adopts its
+layout, and marks it dirty. It sets the bits of the blocks in front of the
+data area and of inode~0, and writes it all to the device with
+|BufCacheFlush|. The answer is |NNFS_ERR_IO| as soon as the device refuses a
+write or the cache cannot deliver a block, and |NNFS_ERR_OK| otherwise.
+
+@<Procedures@>=
+def NnfsFormat() -> $err:
+  register $buf, $addr, $end, $tmp, $i, $byteIdx, $bitInByte, $mask, $oldByte, $one;
+
+  @<Write zeros over the bitmaps, the inode table and the commit record@>
+  @<Write the default superblock and adopt its layout@>
+  call BufCacheMarkDirty(NNFS_SB_BLOCK);
+  @<Mark the metadata blocks taken in the block bitmap@>
+  @<Mark inode zero taken in the inode bitmap@>
+
+  $err = call BufCacheFlush();
+  goto Done if $err is zero;
+  IoFailed:
+  $err = NNFS_ERR_IO;
+  Done:
+  return $err;
+end
+
+@ The disk may already hold a volume, and whatever an empty volume needs to be
+zero must be made so: the eight blocks of the block bitmap, so that no block
+of the data area is taken; the inode bitmap and the inode table, so that every
+inode is free and every record reads as free; and the commit record, so that
+nothing is pending. These are blocks 1 to |NNFS_JOURNAL_BLOCK|, eighteen in
+all. Each is written straight to the device from a block of zeros built in
+the replay buffer, and any copy of it in the cache is discarded. The cost does
+not grow with the volume. The journal's slots are left alone, since with no
+record pending nothing reads them before a commit writes them, and so is the
+data area: a block there means nothing until a file claims it, and the map of
+{\it Mapping an offset to a block\/} fills a block before it links it in.
+
+@<Write zeros over the bitmaps, the inode table and the commit record@>=
+$addr = NnfsJournalReplayBufAddr;
+$end = $addr + BLOCK_SIZE;
+ZeroBuf:
+[$addr].o = 0;
+$addr = $addr + 8;
+$tmp = $addr cmp $end;
+goto ZeroBuf if $tmp is nonzero;
+
+$i = NNFS_BITMAP_BLOCK;
+ZeroBlock:
+$tmp = call BlockBackendWrite($i, NnfsJournalReplayBufAddr);
+goto IoFailed if $tmp is nonzero;
+call BufCacheDiscard($i);
+$i = $i + 1;
+$tmp = NNFS_JOURNAL_BLOCK + 1;
+$tmp = $i cmp $tmp;
+goto ZeroBlock if $tmp is neg;
+
+@ The superblock of the default layout is a table in the kernel,
+|NnfsDefaultSuperblock|: one octa for each field, in the order of {\it NNFS
+on the disk\/}, |NNFS_SB_SIZE| bytes in all, with the clean flag at 1. The
+volume is as large as the block device, |NUM_BLOCKS| blocks.
+
+@<Constants@>=
+const NNFS_SB_SIZE = 104;
+
+@<Kernel data@>=
+loc NnfsDefaultSuperblockAddr;
+octa NnfsDefaultSuperblock NNFS_MAGIC, NNFS_VERSION, NUM_BLOCKS,
+  NNFS_NUM_INODES, NNFS_BITMAP_BLOCK, NNFS_INODE_TABLE_BLOCK,
+  NNFS_INODE_TABLE_BLOCKS, NNFS_DATA_START_BLOCK, 1,
+  NNFS_INODE_BITMAP_BLOCK, NNFS_INODE_BITMAP_BLOCKS,
+  NNFS_JOURNAL_BLOCK, NNFS_JOURNAL_BLOCKS;
+
+@ The table is copied an octa at a time. Adopting its layout sets the
+variables the allocators and the journal read, so that they work on the new
+volume at once, and the journal is not stuck.
+
+@<Write the default superblock and adopt its layout@>=
+$buf = call BufCacheGet(NNFS_SB_BLOCK);
+$tmp = $buf cmp BufCacheSinkAddr;
+goto IoFailed if $tmp is zero;
+$addr = &NnfsDefaultSuperblock;
+$i = 0;
+CopySb:
+$tmp = [$addr + $i].o;
+[$buf + $i].o = $tmp;
+$i = $i + 8;
+$tmp = $i cmp NNFS_SB_SIZE;
+goto CopySb if $tmp is nonzero;
+call NnfsAdoptLayout($buf);
+[&NnfsJournalStuck].o = 0;
+
+@ |NnfsAdoptLayout($sb)| sets the layout variables from the superblock at
+|$sb|: the size, the inode count, and the first blocks of the inode table,
+the data area, the inode bitmap and the journal. The format calls it on the
+superblock it has just written, and the mount on the one it has checked.
+
+@<Procedures@>=
+def NnfsAdoptLayout($sb):
+  register $tmp;
+
+  $tmp = [$sb + NNFS_SB_NUM_BLOCKS_OFF].o;
+  [&NnfsNumBlocks].o = $tmp;
+  $tmp = [$sb + NNFS_SB_NUM_INODES_OFF].o;
+  [&NnfsNumInodes].o = $tmp;
+  $tmp = [$sb + NNFS_SB_INODE_TABLE_BLOCK_OFF].o;
+  [&NnfsInodeTableBlock].o = $tmp;
+  $tmp = [$sb + NNFS_SB_DATA_START_BLOCK_OFF].o;
+  [&NnfsDataStartBlock].o = $tmp;
+  $tmp = [$sb + NNFS_SB_INODE_BITMAP_BLOCK_OFF].o;
+  [&NnfsInodeBitmapBlock].o = $tmp;
+  $tmp = [$sb + NNFS_SB_JOURNAL_BLOCK_OFF].o;
+  [&NnfsJournalBlock].o = $tmp;
+  return;
+end
+
+@ In the first block of the block bitmap, now zero, bits 0 to
+|NNFS_DATA_START_BLOCK| less one are set, one for each block of the
+superblock, the bitmaps, the inode table and the journal, so that no
+allocator can hand one of them out.
+
+@<Mark the metadata blocks taken in the block bitmap@>=
+$buf = call BufCacheGet(NNFS_BITMAP_BLOCK);
+$tmp = $buf cmp BufCacheSinkAddr;
+goto IoFailed if $tmp is zero;
+
+$i = 0;
+BitmapMeta:
+$tmp = $i cmp NNFS_DATA_START_BLOCK;
+goto BitmapMetaDone if $tmp is zero;
+
+$byteIdx = $i >> 3;
+$bitInByte = $i & 7;
+
+$oldByte = [$buf + $byteIdx].bu;
+
+$one = 1;
+$mask = $one << $bitInByte;
+$oldByte = $oldByte | $mask;
+[$buf + $byteIdx].bu = $oldByte;
+
+$i = $i + 1;
+goto BitmapMeta;
+
+BitmapMetaDone:
+call BufCacheMarkDirty(NNFS_BITMAP_BLOCK);
+
+@ In the inode bitmap, now zero, bit~0 is set, so that |NnfsAllocInode| never
+hands out inode~0.
+
+@<Mark inode zero taken in the inode bitmap@>=
+$buf = call BufCacheGet(NNFS_INODE_BITMAP_BLOCK);
+$tmp = $buf cmp BufCacheSinkAddr;
+goto IoFailed if $tmp is zero;
+$oldByte = [$buf].bu;
+$oldByte = $oldByte | 1;
+[$buf].bu = $oldByte;
+call BufCacheMarkDirty(NNFS_INODE_BITMAP_BLOCK);
+
+@ The disk the kernel boots from is made outside it, by the host tool
+|mkfs.nnix|, which lays the same format into an image: the superblock with its
+clean flag at 1, the bits of the blocks in front of the data area and of
+inode~0 set, and no record pending. It sizes the inode count to the disk,
+always a multiple of~8, and places the regions one after another from
+block~9. It also writes the root directory and the programs the system starts
+with, |/init| and the shell among them. Because the host tool sizes and places
+the regions, the kernel reads the layout from the superblock and not from its
+constants.
+
+@ |NnfsMount| takes the volume on the device into use. It refuses a block
+that is not an NNFS superblock of this version, checks that the recorded
+layout is one NNFS could have made, adopts that layout, recovers the volume if
+its clean flag is not 1, and writes the flag 0 to the disk, so that a stop
+from then on is seen at the next mount. The answer is |NNFS_ERR_OK|, or the
+code of the reason the mount was refused. A superblock the device will not
+deliver arrives as the sink, whose magic is 0 and fails the first check.
+
+@<Procedures@>=
+def NnfsMount() -> $err:
+  register $buf, $addr, $magic, $version, $clean, $tmp, $nb, $end;
+  register $start, $len, $count, $limit;
+
+  @<Refuse a block that is not a superblock of this version@>
+  @<Check that the regions lie in order inside the volume@>
+  @<Check that the inode count fits the table and its bitmap@>
+  @<Adopt the layout the superblock declares@>
+  @<Recover the volume if it was left in use@>
+  @<Mark the volume in use on the disk@>
+  @<Refuse the volume, saying why@>
+end
+
+@ The magic comes first, then the version.
+
+@<Refuse a block that is not a superblock of this version@>=
+$buf = call BufCacheGet(NNFS_SB_BLOCK);
+
+$magic = [$buf + NNFS_SB_MAGIC_OFF].o;
+$tmp = $magic cmp NNFS_MAGIC;
+goto BadMagic if $tmp is nonzero;
+
+$version = [$buf + NNFS_SB_VERSION_OFF].o;
+$tmp = $version cmp NNFS_VERSION;
+goto BadVersion if $tmp is nonzero;
+
+@ Magic and version say only that the block {\it claims\/} to be ours. Every
+NNFS procedure addresses blocks by the layout fields, so before adopting any
+of them we check that they describe a volume NNFS could have made. The size
+comes first, and it may be no larger than the |NUM_BLOCKS| the block bitmap
+covers. The block bitmap must sit at |NNFS_BITMAP_BLOCK|, where the allocators
+look for it. Then each region must start inside the volume, at or past the end
+of the one before it, in the order of the table in {\it NNFS on the disk\/}.
+The inode bitmap and the inode table are each at least a block long, the
+journal has exactly |NNFS_JOURNAL_BLOCKS| blocks, as many as a commit
+addresses, and the data area starts before the end of the volume, or there
+would be none. Every comparison is unsigned, so a field with its sign bit set
+reads as huge and fails the bound instead of slipping under it. Each field is
+checked against the size before it is added to anything, and the size is at
+most $2^{18}$, so no sum can overflow. |$end| holds the end of the region
+before.
+
+@<Check that the regions lie in order inside the volume@>=
+$nb = [$buf + NNFS_SB_NUM_BLOCKS_OFF].o;
+$tmp = $nb cmpu NUM_BLOCKS;
+goto BadLayout if $tmp is pos;
+
+$tmp = [$buf + NNFS_SB_BITMAP_BLOCK_OFF].o;
+$tmp = $tmp cmp NNFS_BITMAP_BLOCK;
+goto BadLayout if $tmp is nonzero;
+$end = NNFS_BITMAP_BLOCK + NNFS_BITMAP_BLOCKS;
+
+$start = [$buf + NNFS_SB_INODE_BITMAP_BLOCK_OFF].o;
+$tmp = $start cmpu $end;
+goto BadLayout if $tmp is neg;
+$tmp = $start cmpu $nb;
+goto BadLayout if $tmp is nonneg;
+$len = [$buf + NNFS_SB_INODE_BITMAP_BLOCKS_OFF].o;
+goto BadLayout if $len is zero;
+$tmp = $len cmpu $nb;
+goto BadLayout if $tmp is nonneg;
+$end = $start + $len;
+
+$start = [$buf + NNFS_SB_INODE_TABLE_BLOCK_OFF].o;
+$tmp = $start cmpu $end;
+goto BadLayout if $tmp is neg;
+$tmp = $start cmpu $nb;
+goto BadLayout if $tmp is nonneg;
+$len = [$buf + NNFS_SB_INODE_TABLE_BLOCKS_OFF].o;
+goto BadLayout if $len is zero;
+$tmp = $len cmpu $nb;
+goto BadLayout if $tmp is nonneg;
+$end = $start + $len;
+
+$start = [$buf + NNFS_SB_JOURNAL_BLOCK_OFF].o;
+$tmp = $start cmpu $end;
+goto BadLayout if $tmp is neg;
+$tmp = $start cmpu $nb;
+goto BadLayout if $tmp is nonneg;
+$tmp = [$buf + NNFS_SB_JOURNAL_BLOCKS_OFF].o;
+$tmp = $tmp cmp NNFS_JOURNAL_BLOCKS;
+goto BadLayout if $tmp is nonzero;
+$end = $start + NNFS_JOURNAL_BLOCKS;
+
+$start = [$buf + NNFS_SB_DATA_START_BLOCK_OFF].o;
+$tmp = $start cmpu $end;
+goto BadLayout if $tmp is neg;
+$tmp = $start cmpu $nb;
+goto BadLayout if $tmp is nonneg;
+
+@ The inode count must fit both the table and its bitmap, and must be a
+multiple of~8, as every volume NNFS makes has it, so that the inode bitmap
+ends on a byte. There must also be room for inode~0, the sentinel, and
+inode~1, the root directory. The table is shorter than $2^{18}$ blocks here,
+so its product with the 32 inodes a block holds cannot overflow, and neither
+can the bitmap's 32768 bits a block.
+
+@<Check that the inode count fits the table and its bitmap@>=
+$count = [$buf + NNFS_SB_NUM_INODES_OFF].o;
+$tmp = $count cmpu 2;
+goto BadLayout if $tmp is neg;
+$tmp = $count & 7;
+goto BadLayout if $tmp is nonzero;
+$limit = [$buf + NNFS_SB_INODE_TABLE_BLOCKS_OFF].o;
+$limit = $limit << NNFS_INODES_PER_BLOCK_SHIFT;
+$tmp = $count cmpu $limit;
+goto BadLayout if $tmp is pos;
+$limit = [$buf + NNFS_SB_INODE_BITMAP_BLOCKS_OFF].o;
+$limit = $limit << NNFS_BITS_PER_BLOCK_SHIFT;
+$tmp = $count cmpu $limit;
+goto BadLayout if $tmp is pos;
+
+@ With the layout checked, |NnfsAdoptLayout| sets the layout variables from
+it. The variables are set before recovery, which finds the journal through
+|NnfsJournalBlock| and checks each home against |NnfsNumBlocks|.
+
+@<Adopt the layout the superblock declares@>=
+call NnfsAdoptLayout($buf);
+
+@ A clean flag of anything but 1 means the volume was in use when the machine
+stopped. Such a volume is handed to |NnfsRecover|, which replays the commit
+record if one is pending. A recovery that fails, because the record is not
+one this kernel wrote or because the device refused, refuses the mount with
+its code.
+
+@<Recover the volume if it was left in use@>=
+$clean = [$buf + NNFS_SB_CLEAN_OFF].o;
+$tmp = $clean cmp 1;
+@<Smoke hook: record whether the mount ran recovery@>
+goto Finish if $tmp is zero;
+$err = call NnfsRecover();
+goto Refuse if $err is nonzero;
+
+@ The superblock is fetched again, its clean flag set to 0 and marked dirty,
+and |BufCacheFlush| writes it to the device. A flush the device refuses
+refuses the mount. Otherwise the journal is not stuck: a volume put away
+clean has no pending record, and recovery has retired the record of one that
+was not.
+
+@<Mark the volume in use on the disk@>=
+Finish:
+$buf = call BufCacheGet(NNFS_SB_BLOCK);
+$addr = $buf + NNFS_SB_CLEAN_OFF;
+$tmp = 0;
+[$addr].o = $tmp;
+call BufCacheMarkDirty(NNFS_SB_BLOCK);
+$err = call BufCacheFlush();
+goto IoFailed if $err is nonzero;
+
+[&NnfsJournalStuck].o = 0;
+
+$err = NNFS_ERR_OK;
+return $err;
+
+@ Each reason to refuse has its own code. A caller can tell a block that is
+no NNFS superblock at all from one of another version, which is what an old
+image looks like after the format changes. It can tell both from a layout
+that cannot be right, a journal that cannot be replayed, and a device that
+refused. A refused mount leaves no volume mounted. It sets |NnfsNumBlocks| and
+|NnfsNumInodes| to 0, so that no size an earlier mount left is in force on a
+volume the kernel declined: both claims, which stop there, find nothing, and
+every release answers |NNFS_ERR_RANGE|.
+
+@<Refuse the volume, saying why@>=
+BadMagic:
+$err = NNFS_ERR_BADMAGIC;
+goto Refuse;
+
+BadVersion:
+$err = NNFS_ERR_BADVERSION;
+goto Refuse;
+
+BadLayout:
+$err = NNFS_ERR_BADLAYOUT;
+goto Refuse;
+
+IoFailed:
+$err = NNFS_ERR_IO;
+
+Refuse:
+[&NnfsNumBlocks].o = 0;
+[&NnfsNumInodes].o = 0;
+return $err;
+
+@ A superblock the mount will not accept gets one of three codes:
+|NNFS_ERR_BADMAGIC| when its magic is wrong, |NNFS_ERR_BADVERSION| when its
+version is, and |NNFS_ERR_BADLAYOUT| when its layout cannot be one NNFS made.
+
+@<Constants@>=
+const NNFS_ERR_BADMAGIC = 1;      # superblock magic is not NNFS_MAGIC
+const NNFS_ERR_BADVERSION = 2;    # on-disk version is not NNFS_VERSION
+const NNFS_ERR_BADLAYOUT = 5;     # superblock layout out of range or overlapping
+
+@ |NnfsSync| makes the volume whole on the device: it finishes a stuck
+checkpoint with |NnfsJournalRetry|, and then writes every dirty block home
+with |BufCacheFlush|. The |sync| system call comes here, and so does
+|NnfsUnmount|. Either failure answers |NNFS_ERR_IO|.
+
+@<Procedures@>=
+def NnfsSync() -> $err:
+  $err = call NnfsJournalRetry();
+  goto IoFailed if $err is nonzero;
+  $err = call BufCacheFlush();
+  goto IoFailed if $err is nonzero;
+  return $err;
+
+  IoFailed:
+  $err = NNFS_ERR_IO;
+  return $err;
+end
+
+@ |NnfsUnmount| puts the volume away. It syncs, sets the clean flag to 1, and
+writes the superblock with a second flush. If the sync fails, because the
+device would not take some block or a commit record still waits for its
+checkpoint, the volume is not clean. The flag stays 0, so that the next mount
+recovers it. That failure answers |NNFS_ERR_IO|, and so do a superblock the
+cache cannot deliver and a second flush the device refuses.
+
+@<Procedures@>=
+def NnfsUnmount() -> $err:
+  register $buf, $addr, $tmp;
+
+  $err = call NnfsSync();
+  goto IoFailed if $err is nonzero;
+
+  $buf = call BufCacheGet(NNFS_SB_BLOCK);
+  $tmp = $buf cmp BufCacheSinkAddr;
+  goto IoFailed if $tmp is zero;
+  $addr = $buf + NNFS_SB_CLEAN_OFF;
+  $tmp = 1;
+  [$addr].o = $tmp;
+  call BufCacheMarkDirty(NNFS_SB_BLOCK);
+  $err = call BufCacheFlush();
+  goto IoFailed if $err is nonzero;
+
+  $err = NNFS_ERR_OK;
+  return $err;
+
+  IoFailed:
+  $err = NNFS_ERR_IO;
+  return $err;
+end

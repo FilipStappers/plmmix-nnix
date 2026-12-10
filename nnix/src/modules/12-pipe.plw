@@ -1,0 +1,539 @@
+@* Anonymous pipes.
+
+A shell runs a pipeline as a chain of processes, each feeding its output to
+the next, and something must carry the bytes from one process to the other.
+A pipe@^pipe@> does that.@^interprocess communication@> It is a one-way stream
+of bytes, with no name in the filesystem, between two processes or between
+two descriptors of one process. One end takes bytes in and the other gives
+them out, in the same order, and each side runs at its own pace. A program
+holds a pipe end through a descriptor of kind |FD_KIND_PIPE_RD| or
+|FD_KIND_PIPE_WR|, whose object is the pipe's number.
+
+Between the two ends lies a bounded buffer, a ring of bytes. A reader that
+finds the ring empty, or a writer that finds it full, parks until the other
+side changes that. Each pipe counts its parked readers and its parked writers
+separately, and the address of each count is the wait channel for that group.
+
+@ Every pipe has one fixed-size slot in a flat pool: a small header of
+housekeeping fields followed by the ring itself. The ring's capacity is a power
+of two, so that a position wraps into the ring by a mask, |PIPE_BUF_MASK|.
+
+@<Constants@>=
+const NUM_PIPES = 1024;                    # simultaneous open pipes the kernel supports
+const PIPE_BUF_SIZE = 65536;               # ring capacity in bytes; must be a power of two
+const PIPE_BUF_MASK = PIPE_BUF_SIZE - 1;   # the ring-index wrap mask
+const PIPE_HEADER_SIZE = 64;               # header bytes ahead of the ring data in each slot
+const PIPE_ENTRY_SIZE = PIPE_HEADER_SIZE + PIPE_BUF_SIZE;  # one pool slot: header + ring
+const PIPE_INUSE_OFF = 0;                  # 0 = free slot, 1 = claimed
+const PIPE_HEAD_OFF = 8;                   # next byte-index a writer will fill
+const PIPE_TAIL_OFF = 16;                  # next byte-index a reader will take
+const PIPE_READER_WAITER_OFF = 24;         # count of readers parked for a byte
+const PIPE_WRITER_WAITER_OFF = 32;         # count of writers parked for space
+const PIPE_READ_REFS_OFF = 40;             # count of open read-end fds
+const PIPE_WRITE_REFS_OFF = 48;            # count of open write-end fds
+const PIPE_WRITER_NEED_OFF = 56;           # room the most modest parked writer needs
+const PIPE_BUF_OFF = PIPE_HEADER_SIZE;     # the ring data starts right after the header
+const PIPE_NO_WAITER = 0;                  # a waiter count with nobody parked
+const PIPE_ERR_NONE = #FFFFFFFFFFFFFFFF;   # PipeAlloc's "pool is full" return
+
+@ The pool has room for 1024 pipes of 65600 bytes each, about 64 megabytes.
+
+@<Kernel data@>=
+loc PipePoolAddr;
+reserve NUM_PIPES * PIPE_ENTRY_SIZE;
+
+@<Smoke hook: the pipe observation slots@>
+
+@ Nothing needs initialising. The pool is a bare reservation, and an
+untouched octabyte reads as zero, so in the loaded image every slot's
+|PIPE_INUSE_OFF| reads free, which is what the allocator looks for. Claiming a
+slot sets every other field before anything reads it.
+
+@ |PipeEntryAddr| turns a pipe id into the kernel address of its slot. Every
+procedure that follows reaches a slot through it, the allocator included.
+
+@<Procedures@>=
+def PipeEntryAddr($id) -> $addr:
+  $addr = $id * PIPE_ENTRY_SIZE;
+  $addr = $addr + PipePoolAddr;
+  return $addr;
+end
+
+@ |PipeAlloc| claims the first free slot and returns its number, the pipe's
+{\it id\/}, or |PIPE_ERR_NONE| when all |NUM_PIPES| are in use. Both ends
+start with no holder; the caller adds them as it claims descriptors.
+
+@<Procedures@>=
+def PipeAlloc() -> $id:
+  register $i, $entry, $inUse, $tmp;
+
+  $i = 0;
+
+  @<Scan the pool for a free slot@>
+  @<Claim the free slot and initialise it@>
+
+  $id = $i;
+  return $id;
+
+  Full:
+  $id = PIPE_ERR_NONE;
+  return $id;
+end
+
+@ A slot is free when its |PIPE_INUSE_OFF| field reads 0.
+
+@<Scan the pool for a free slot@>=
+Scan:
+$tmp = $i cmp NUM_PIPES;
+goto Full if $tmp is zero;
+
+$entry = call PipeEntryAddr($i);
+$inUse = [$entry + PIPE_INUSE_OFF].o;
+goto Claim if $inUse is zero;
+
+$i = $i + 1;
+goto Scan;
+
+@ Claiming a slot sets every field, so nothing left from the pipe's previous
+use survives into this one; in particular a fresh pipe has no parked waiter.
+
+@<Claim the free slot and initialise it@>=
+Claim:
+[$entry + PIPE_INUSE_OFF].o = 1;
+[$entry + PIPE_HEAD_OFF].o = 0;
+[$entry + PIPE_TAIL_OFF].o = 0;
+[$entry + PIPE_READ_REFS_OFF].o = 0;
+[$entry + PIPE_WRITE_REFS_OFF].o = 0;
+$tmp = PIPE_NO_WAITER;
+[$entry + PIPE_READER_WAITER_OFF].o = $tmp;
+[$entry + PIPE_WRITER_WAITER_OFF].o = $tmp;
+[$entry + PIPE_WRITER_NEED_OFF].o = 0;
+
+@ Each end of a pipe counts its holders. A holder is a descriptor, or a socket
+for the pipes of a socket connection. |PipeAddRef| adds one holder to the end
+|$kind| of pipe |$id|. |FsFdAddRef| calls it when |dup|, |dup2| or a fork
+copies a pipe descriptor, and |FsPipe| when it opens the two ends of a new
+pipe. |FsConnect| calls it too: a connection between sockets runs over two
+pipes, whose ends are held by the sockets rather than by descriptors (see
+{\it Loopback sockets\/}).
+
+@<Procedures@>=
+def PipeAddRef($id, $kind):
+  register $entry, $off, $ref, $tmp;
+
+  $entry = call PipeEntryAddr($id);
+  $tmp = $kind cmp FD_KIND_PIPE_RD;
+  goto Write if $tmp is nonzero;
+  $off = $entry + PIPE_READ_REFS_OFF;
+  goto Bump;
+  Write:
+  $off = $entry + PIPE_WRITE_REFS_OFF;
+  Bump:
+  $ref = [$off].o;
+  $ref = $ref + 1;
+  [$off].o = $ref;
+  return;
+end
+
+@ |PipeReleaseFd| drops one holder of an end. A release that leaves an end
+with no holder changes what the other side can expect, and wakes it. When the
+last write end goes, a reader parked on an empty ring will never get a byte;
+woken, it runs its read again, finds no writer, and answers end of file. When
+the last read end goes, a parked writer is woken, runs its write again, and
+fails as a broken pipe. Any release can change what |poll| reports, so it
+wakes the pollers too. When neither end has a holder left, the slot is free.
+
+@<Procedures@>=
+def PipeReleaseFd($id, $kind):
+  register $entry, $refs, $refsAddr, $wrefs, $tmp;
+
+  $entry = call PipeEntryAddr($id);
+
+  @<Decrement the refcount for the closing end@>
+  @<Wake a parked reader if the last writer just closed@>
+  @<Wake a parked writer if the last reader just closed@>
+  call ProcessWakeChannel(&PollWaiters);
+  @<Free the pipe once both ends are closed@>
+
+  return;
+end
+
+@ Each end's count lives at its own offset, and |$kind| picks which one
+goes down. Both counts are then loaded, |$refs| for the read end and |$wrefs|
+for the write end, for the tests that follow.
+
+@<Decrement the refcount for the closing end@>=
+$tmp = $kind cmp FD_KIND_PIPE_RD;
+goto Write if $tmp is nonzero;
+$refsAddr = $entry + PIPE_READ_REFS_OFF;
+goto Decr;
+
+Write:
+$refsAddr = $entry + PIPE_WRITE_REFS_OFF;
+
+Decr:
+$refs = [$refsAddr].o;
+$refs = $refs - 1;
+[$refsAddr].o = $refs;
+
+$refs = [$entry + PIPE_READ_REFS_OFF].o;
+$wrefs = [$entry + PIPE_WRITE_REFS_OFF].o;
+
+@ A closing write end that leaves none wakes every parked reader. A parked
+reader still holds its own read end, so the read count is not zero and the
+pipe cannot be freed under it; its own close, after it has seen end of file,
+is what takes the read count to zero.
+
+@<Wake a parked reader if the last writer just closed@>=
+$tmp = $kind cmp FD_KIND_PIPE_WR;
+goto NoWake if $tmp is nonzero;
+goto NoWake if $wrefs is nonzero;
+call ProcessWakeChannel($entry + PIPE_READER_WAITER_OFF);
+NoWake:
+
+@ In the same way a closing read end that leaves none wakes every parked
+writer.
+
+@<Wake a parked writer if the last reader just closed@>=
+$tmp = $kind cmp FD_KIND_PIPE_RD;
+goto NoWriterWake if $tmp is nonzero;
+goto NoWriterWake if $refs is nonzero;
+call ProcessWakeChannel($entry + PIPE_WRITER_WAITER_OFF);
+NoWriterWake:
+
+@ When both counts are zero, clearing |PIPE_INUSE_OFF| returns the slot to
+the pool. Here |$refs|, being zero, supplies the value to store.
+
+@<Free the pipe once both ends are closed@>=
+goto Done if $refs is nonzero;
+goto Done if $wrefs is nonzero;
+
+[$entry + PIPE_INUSE_OFF].o = $refs;
+
+Done:
+
+@ The head and tail count the bytes ever written and ever read, rather than
+positions in the ring; only on the way to memory are they masked down to an
+index. So the bytes held are the head less the tail, and the room left is
+|PIPE_BUF_SIZE| less that. |PipeHasBytes| and |PipeHasSpace| answer those
+two numbers, and reading, writing and |poll| decide by them.
+
+The free-running counters are what keep a full ring apart from an empty one.
+A fresh pipe has head and tail both zero. A writer puts three bytes in, taking
+head to 3, and a reader takes all three, taking tail to 3 as well; head and
+tail are equal again, and the ring is empty. Now a write of 65536 bytes fills
+the ring: head reaches 65539, |PipeHasSpace| computes 65536 less the 65536
+bytes held, gets zero, and the next write must wait. The last byte went to
+index 65538 masked to 16 bits, which is 2, one of the ring positions the
+reader emptied. Had the fields held wrapped indices instead, head and tail
+would both read 3 at that moment, exactly as they did when the ring was
+empty. A 64-bit counter wraps only after $2^{64}$ bytes, so letting them run
+costs nothing.
+
+@<Procedures@>=
+def PipeHasBytes($id) -> $result:
+  register $entry, $head, $tail;
+
+  $entry = call PipeEntryAddr($id);
+  $head = [$entry + PIPE_HEAD_OFF].o;
+  $tail = [$entry + PIPE_TAIL_OFF].o;
+  $result = $head - $tail;
+  return $result;
+end
+
+def PipeHasSpace($id) -> $result:
+  register $entry, $head, $tail, $used;
+
+  $entry = call PipeEntryAddr($id);
+  $head = [$entry + PIPE_HEAD_OFF].o;
+  $tail = [$entry + PIPE_TAIL_OFF].o;
+  $used = $head - $tail;
+  $result = PIPE_BUF_SIZE - $used;
+  return $result;
+end
+
+@ A reader asks one more thing: whether a read would have to wait.
+|PipeReadReady| answers the number of bytes the ring holds when it holds any;
+0 when it is empty and a write end still has a holder, so a read must wait;
+and |PIPE_EOF| when it is empty and no writer is left, which is end of file.
+A read and |poll| decide by it.
+
+@<Constants@>=
+const PIPE_EOF = -1;
+
+@<Procedures@>=
+def PipeReadReady($id) -> $avail:
+  register $entry, $head, $tail, $writers;
+
+  $entry = call PipeEntryAddr($id);
+  $head = [$entry + PIPE_HEAD_OFF].o;
+  $tail = [$entry + PIPE_TAIL_OFF].o;
+  $avail = $head - $tail;
+  goto Done if $avail is nonzero;
+  $writers = [$entry + PIPE_WRITE_REFS_OFF].o;
+  goto Done if $writers is nonzero;
+  $avail = PIPE_EOF;
+  Done:
+  return $avail;
+end
+
+@ |PipePutByte| stores one byte at the head and advances it. Its caller has
+made sure the ring has room, as |PipeWrite| does. A new byte can make the pipe
+readable, so it wakes the pollers and every reader parked on the pipe's read
+wait channel. The wake changes nothing in a reader's saved registers: the
+reader parked armed to run its read again, and that read takes the byte from
+the ring itself, or parks again when another reader took it first.
+
+@<Procedures@>=
+def PipePutByte($id, $byte):
+  register $entry, $addr, $head, $slot, $tmp;
+
+  $entry = call PipeEntryAddr($id);
+  $head = [$entry + PIPE_HEAD_OFF].o;
+  $slot = $head & PIPE_BUF_MASK;
+  $addr = $entry + PIPE_BUF_OFF;
+  [$addr + $slot].bu = $byte;
+  $head = $head + 1;
+  [$entry + PIPE_HEAD_OFF].o = $head;
+  call ProcessWakeChannel(&PollWaiters);
+  call ProcessWakeChannel($entry + PIPE_READER_WAITER_OFF);
+  return;
+end
+
+@ |PipeGetByte| is the counterpart. It takes the byte at the tail and advances
+it; its caller has made sure the ring holds a byte. The room it frees wakes
+the pollers, if any are parked. The writers parked on the write wait channel
+wake to run their writes again once the room reaches the smallest request
+recorded at |PIPE_WRITER_NEED_OFF|. With less room every one of them would
+only park again, so a reader taking bytes one at a time wakes a parked writer
+once, not once per byte.
+
+@<Procedures@>=
+def PipeGetByte($id) -> $byte:
+  register $entry, $addr, $tail, $slot, $waiter, $used, $room, $need, $tmp;
+
+  $entry = call PipeEntryAddr($id);
+  $tail = [$entry + PIPE_TAIL_OFF].o;
+  $slot = $tail & PIPE_BUF_MASK;
+  $addr = $entry + PIPE_BUF_OFF;
+  $byte = [$addr + $slot].bu;
+
+  @<Smoke hook: latch the first byte any reader pops@>
+
+  $tail = $tail + 1;
+  [$entry + PIPE_TAIL_OFF].o = $tail;
+  $tmp = [&PollWaiters].o;
+  goto GetPollersDone if $tmp is zero;
+  call ProcessWakeChannel(&PollWaiters);
+  GetPollersDone:
+
+  $waiter = [$entry + PIPE_WRITER_WAITER_OFF].o;
+  $tmp = $waiter cmp PIPE_NO_WAITER;
+  goto Done if $tmp is zero;
+  $used = [$entry + PIPE_HEAD_OFF].o;
+  $used = $used - $tail;
+  $room = PIPE_BUF_SIZE - $used;
+  $need = [$entry + PIPE_WRITER_NEED_OFF].o;
+  $tmp = $room cmp $need;
+  goto Done if $tmp is neg;
+
+  call ProcessWakeChannel($entry + PIPE_WRITER_WAITER_OFF);
+
+  Done:
+  return $byte;
+end
+
+@ |PipeReadOrBlock| is the reading side. Its caller, |FsReadRing| (see {\it
+Reading\/}), has already answered end of file and the non-blocking case. So
+here a ring that holds a byte gives it at once, and an empty one parks the
+caller on the pipe's read wait channel, armed to run its read again. The
+woken read enters |FsRead| afresh and finds the byte in the ring, or end of
+file, by itself.
+
+@<Procedures@>=
+def PipeReadOrBlock($id) -> $byte:
+  register $entry, $avail, $tmp;
+
+  $avail = call PipeHasBytes($id);
+  goto HaveByte if $avail is pos;
+
+  $entry = call PipeEntryAddr($id);
+  call ProcessParkRunAgain($entry + PIPE_READER_WAITER_OFF);
+
+  HaveByte:
+  $byte = call PipeGetByte($id);
+  return $byte;
+end
+
+@ A writer parks in the same way, armed to run its write again, and that
+settles what a write may have done before it parks: nothing. A write that
+parked after queueing some of its bytes would queue them twice when it ran
+again. So |PipeWrite| decides at the start how much it can write, and writes
+that much or parks having written none.
+
+How much is enough to go ahead follows POSIX. A write of at most
+|PIPE_BUF_SIZE| bytes waits until the whole of it fits and then goes in at
+once, never interleaved with another writer's bytes. A larger write can never
+fit whole, so it goes ahead as soon as there is room for a byte, writes what
+fits, and answers that count. The caller writes the rest with another call,
+as it must after any short write. A descriptor marked |O_NONBLOCK| follows
+the same rule but never parks: where a blocking write would wait, it fails
+with |ERR_AGAIN| and writes nothing.
+
+|FsWritePipe| and |FsWriteSocket| call |PipeWrite| with the descriptor's
+non-blocking flag in |$nonblock|.
+
+@<Procedures@>=
+def PipeWrite($id, $buf, $len, $nonblock) -> $count:
+  register $entry, $addr, $space, $want, $need, $i, $tmp, $byte;
+
+  @<Refuse the write if no reader is left@>
+  @<Decide whether the write fits now@>
+  @<Park the writer on the write-waiter slot to run its write again@>
+  @<Copy the bytes that fit into the ring@>
+end
+
+@ A pipe whose read ends are all closed takes no more bytes, since none could
+ever be read. The write fails with |ERR_PIPE|, the broken pipe of POSIX, but
+no |SIGPIPE| signal is sent.
+
+@<Refuse the write if no reader is left@>=
+$entry = call PipeEntryAddr($id);
+$tmp = [$entry + PIPE_READ_REFS_OFF].o;
+goto Readers if $tmp is nonzero;
+$count = -ERR_PIPE;
+return $count;
+Readers:
+
+@ The broken pipe has a code of its own, |ERR_PIPE|.
+
+@<Constants@>=
+const ERR_PIPE = 23;        # no reader is left on the pipe
+
+@ |$want| is the room the write needs before it may go ahead: all of it, or a
+single byte for a write larger than the ring. Without that room a blocking
+write parks and a non-blocking one fails.
+
+@<Decide whether the write fits now@>=
+$space = call PipeHasSpace($id);
+$want = $len;
+$tmp = $len cmp PIPE_BUF_SIZE;
+goto Decide if $tmp is nonpos;
+$want = 1;
+Decide:
+$tmp = $space cmp $want;
+goto Fits if $tmp is nonneg;
+goto Park if $nonblock is zero;
+$count = -ERR_AGAIN;
+return $count;
+
+@ The writer parks on the pipe's write wait channel, armed to run its write
+again. The pipe's |PIPE_WRITER_NEED_OFF| field keeps the least room any
+parked writer needs: the first writer to park sets it to its |$want|, and a
+later one lowers it when it needs less.
+
+@<Park the writer on the write-waiter slot to run its write again@>=
+Park:
+$entry = call PipeEntryAddr($id);
+$tmp = [$entry + PIPE_WRITER_WAITER_OFF].o;
+goto NeedSet if $tmp is zero;
+$need = [$entry + PIPE_WRITER_NEED_OFF].o;
+$tmp = $need cmp $want;
+goto NeedKept if $tmp is nonpos;
+NeedSet:
+[$entry + PIPE_WRITER_NEED_OFF].o = $want;
+NeedKept:
+call ProcessParkRunAgain($entry + PIPE_WRITER_WAITER_OFF);
+
+@ The write copies |$len| bytes, or |$space| when fewer fit, one
+|PipePutByte| at a time; the first byte wakes any parked reader.
+
+@<Copy the bytes that fit into the ring@>=
+Fits:
+$count = $len;
+$tmp = $space cmp $len;
+goto Copy if $tmp is nonneg;
+$count = $space;
+Copy:
+$i = 0;
+CopyLoop:
+$tmp = $i cmp $count;
+goto Copied if $tmp is nonneg;
+$addr = $buf + $i;
+$byte = [$addr].bu;
+call PipePutByte($id, $byte);
+$i = $i + 1;
+goto CopyLoop;
+Copied:
+return $count;
+
+@ Last comes |FsPipe|, the body of the |pipe| call. It allocates a pipe and
+claims a descriptor for each end. The two descriptors go into the caller's
+two octabytes at |$fdsAddr|, the read end first. It fails with |ERR_NOSPC|
+when no pipe is free, and with |ERR_MFILE| when no descriptor or no open-file
+description is. Each descriptor names the pipe by its id in the object field.
+
+@<Procedures@>=
+def FsPipe($fdsAddr) -> $err:
+  register $id, $rfd, $wfd, $entry, $tmp;
+
+  $id = call PipeAlloc();
+  $tmp = $id cmp PIPE_ERR_NONE;
+  goto NoPipe if $tmp is zero;
+
+  @<Claim the read end@>
+  @<Claim the write end@>
+
+  [$fdsAddr].o = $rfd;
+  [$fdsAddr + 8].o = $wfd;
+
+  $err = 0;
+  return $err;
+
+  @<Roll back a partially-created pipe on failure@>
+
+  NoPipe:
+  $err = -ERR_NOSPC;
+  return $err;
+end
+
+@ |ERR_MFILE| says there is no free descriptor in the process, or no free
+open-file description in the system.
+
+@<Constants@>=
+const ERR_MFILE = 19;       # no free descriptor or open-file description
+
+@ The read end comes first, a descriptor granting read access, and the read
+end gets its one holder.
+
+@<Claim the read end@>=
+$rfd = call FsFdClaimOpen($id, FD_KIND_PIPE_RD, FS_PERM_R);
+goto FreePipe if $rfd is neg;
+call PipeAddRef($id, FD_KIND_PIPE_RD);
+
+@ Then the write end, granting write access, and its one holder.
+
+@<Claim the write end@>=
+$wfd = call FsFdClaimOpen($id, FD_KIND_PIPE_WR, FS_PERM_W);
+goto CloseRfd if $wfd is neg;
+call PipeAddRef($id, FD_KIND_PIPE_WR);
+
+@ Two failures need two rollbacks, and both end in the |ERR_MFILE| return. If
+the write end could not be claimed, the read end is already live, its
+descriptor open and its count at one, so it is closed. |FsClose| releases it
+through |PipeReleaseFd|, which frees the pipe, since neither end has a holder
+left; it is exactly as if a program had made the pipe and closed it. If the
+read end could not be claimed, nothing is open yet, and clearing the in-use
+mark gives the slot back.
+
+@<Roll back a partially-created pipe on failure@>=
+CloseRfd:
+$tmp = call FsClose($rfd);
+goto NoFd;
+
+FreePipe:
+$entry = call PipeEntryAddr($id);
+[$entry + PIPE_INUSE_OFF].o = 0;
+NoFd:
+$err = -ERR_MFILE;
+return $err;

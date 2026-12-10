@@ -1,0 +1,884 @@
+@* Exec loader.
+
+Fork gives a process a copy of its parent's program, but a shell that runs a
+command wants the child to run the command instead. Exec@^exec@> lets a
+process replace the program it runs and stay the same process. It keeps its
+pid, its page-table root, its register stack, and its descriptors except
+those marked close-on-exec. What changes is segment~0, which gets the new
+program's pages, and the registers the program starts with.
+
+The new program comes from a file in the {\it NNIXMO01\/}
+format@^NNIXMO01 format@>. Such a file lists the program's pages and the
+virtual address of each, gives the entry point and the initial values of
+global registers, and may ask for a BSS. The loader reads the file into frames
+of its own while the old program is still intact. Only when nothing more can
+go wrong does it give up the old image and install the new one, so an exec
+that fails leaves its caller exactly as it was.
+
+@ An image opens with a header of ten octas, 80 bytes
+(|NNIXMO01_HEADER_SIZE|):
+\medskip
+\halign{\quad #\hfil&\quad #\hfil\cr
+byte&contents\cr
+0&|NNIXMO01_MAGIC|, the eight bytes ``NNIXMO01''\cr
+8&the entry point\cr
+16&the page count, and the BSS flag in bit 32\cr
+24, 32&page 0: its base, and the file offset of its payload\cr
+40, 48&page 1: the same\cr
+56, 64&page 2: the same\cr
+72&the length of the GREG list\cr}
+\medskip
+\noindent
+The page count is the low 32 bits of its octa. It must lie between 1 and 256,
+|NNIXMO01_MAX_PAGES|, so a program brings at most 2~MB of pages. A page's
+{\it base\/} is the virtual address it is mapped at. Its {\it offset\/} is
+the place in the file where the |PAGE_SIZE| bytes it is loaded with begin.
+Only the first three pages have slots of their own. Each page from the fourth
+on continues the third: its base and its offset are each one page past those
+of the page before. So a program of 256 pages still needs only ten octas of
+header.
+
+@<Constants@>=
+const NNIXMO01_MAGIC              = #4E4E49584D4F3031;
+const NNIXMO01_HEADER_SIZE        = 80;
+const NNIXMO01_MAX_GREGS          = 224;
+const NNIXMO01_MAX_PAGES          = 256;
+
+@ A program with a large BSS should not pay for it in file bytes or in frames
+it has not touched. So the image only describes its BSS. When bit 32 of the
+page-count octa, |NNIXMO01_BSS_FLAG_BIT|, is set, a {\it BSS
+descriptor\/}@^BSS descriptor@> of two octas follows the header: the base of
+the BSS and its length in pages. The loader backs none of it. It makes the
+range valid on fault, as {\it Zero-fill-on-demand\/} described, so each page
+of the BSS gets a zeroed frame at its first touch. A BSS of megabytes thus
+costs nothing until it is used. With the descriptor the header is 96 bytes
+long, |NNIXMO01_HEADER_SIZE_BSS|; an image without the flag has the 80-byte
+header alone.
+
+@<Constants@>=
+const NNIXMO01_BSS_FLAG_BIT       = 32;
+const NNIXMO01_BSS_DESC_SIZE      = 16;
+const NNIXMO01_HEADER_SIZE_BSS    = 96;
+
+@ The {\it GREG list\/}@^GREG list@> follows the header, at file offset 80
+or 96. It holds as many pairs of octas as octa~9 of the header says. Each pair
+is a register number and the value the program wants in that register when it
+starts. The numbers lie from 32 to 255, so a list has at most 224 pairs,
+|NNIXMO01_MAX_GREGS|. The smallest number listed becomes |rG|: the program
+starts with every register from there to |$255| global, each holding the
+value the list gives it, or zero. The payloads of the pages come after the
+list, wherever the header's offsets put them.
+
+@ The loader's procedures name a page by its index. |ExecPageField| finds one
+of that page's two header values: the base when |$which| is 0, and the
+payload's file offset when it is 8. Page $i<3$ takes them from its
+slot, at byte $24+16i$ of the header. A later page takes them from page~2's
+slot, at byte 56, and adds $(i-2)$ pages. In a five-page image whose page~2
+lies at |#8000| with its payload at file offset |#4060|, page~3 lies at
+|#A000| and is loaded from |#6060|, and page~4 at |#C000| from |#8060|. For
+$i=2$ both rules give the same answer.
+
+@<Procedures@>=
+def ExecPageField($hdr, $idx, $which) -> $val:
+  register $addr, $tmp;
+  $tmp = $idx cmp 3;
+  goto Contig if $tmp is nonneg;
+  $addr = $idx << 4;
+  $addr = $addr + 24;
+  $addr = $addr + $which;
+  $addr = $hdr + $addr;
+  $val = [$addr].o;
+  return $val;
+  Contig:
+  $addr = $hdr + 56;
+  $addr = $addr + $which;
+  $val = [$addr].o;
+  $tmp = $idx - 2;
+  $tmp = $tmp << PAGE_BITS;
+  $val = $val + $tmp;
+  return $val;
+end
+
+@* Staging a new image.
+
+An exec that fails must leave its caller as it was, yet loading can fail at
+almost every step. So |ExecStageNnixmoByPath|, which loads the image named by
+a path into the running process, works in two halves. Everything that can
+fail comes first, and it changes nothing the process can see. The pages are
+read into frames taken from the pool for this exec alone. The new program's
+registers go into exec's register frame, which the process gets only once the
+exec has succeeded. Then the old image is released and the new one installed,
+and none of that can fail.
+
+The first half opens the file and checks that the caller may execute it. It
+reads and checks the header, and takes a frame for the {\it staging table\/},
+which records the frames the exec takes. It writes the GREG list into exec's
+register frame, reads every page into a frame of its own, and registers the
+zero-fill ranges that go into the global table. A failure anywhere gives back
+what was taken before it, closes the file, and answers a negative error code.
+A path the open refuses fails with the code |FsOpenPathObject| answered. A
+file the caller may not execute fails with |ERR_ACCES|, and a pool with no
+frame for the staging table with |ERR_NOMEM|. Anything else fails with
+|ERR_NOEXEC|, not a program the loader can run: a header, list or page that
+is malformed or cut short, an entry point outside the image's pages, or a
+page frame or zero-fill range the kernel cannot supply. Success answers the
+entry point the header gives, which is always positive.
+
+@<Constants@>=
+const ERR_NOEXEC = 22;      # not a program the loader can run
+
+@ The header is read into |NnixmoHeaderBufAddr|, a fixed scratch area of 96
+bytes in the kernel window, with room for the header and the BSS descriptor
+after it.
+
+@<Kernel data@>=
+loc NnixmoHeaderBufAddr;
+reserve NNIXMO01_HEADER_SIZE_BSS;
+
+@ The BSS descriptor is needed again after the old image is released, so it
+is kept from the moment it is read, in the two octas |ExecBssBase| and
+|ExecBssPages|. A page count of zero means that this exec has no BSS.
+
+@<Kernel data@>=
+loc ExecBssCellsAddr;
+octa ExecBssBase 0;
+octa ExecBssPages 0;
+
+@ @<Procedures@>=
+def ExecStageNnixmoByPath($pathAddr, $pathLen) -> $entry:
+  register $fd, $hdr, $tmp, $magic, $pageCount;
+  register $read, $addr, $table;
+  register $gregCount, $gregBytes, $cursor, $end;
+  register $reg, $val, $initG, $slot;
+  register $bss, $bssBase, $bssPages, $bssEnd, $pid, $pcb, $field;
+  register $rsKaddr;
+
+  @<Open the file, and check that the caller may execute it@>
+  @<Read the header, and check its magic, page count and BSS descriptor@>
+  @<Take a frame for the staging table@>
+  @<Write the GREG list into exec's register frame@>
+  @<Read every page into a frame of its own@>
+  @<Register the zero-fill ranges of the global table@>
+  @<Release the old image and install the new one@>
+  @<Find the new program's register-stack page, and return the entry@>
+  @<Undo a failed exec@>
+end
+
+@ The open is |FsOpenPathObject|, not |FsOpenPath|. The loader is the kernel
+reading on its own account, not the caller asking for a descriptor to read
+through. Before the loader runs, the path has already been checked against
+the caller's unveiled paths for the right to execute, not to read, so a path
+unveiled for execution alone can still be loaded.
+
+|FsOpenPathObject| looks only at read and write permission, as any open does.
+Exec also wants execute permission, so the path is looked up a second time,
+for its inode, and |FsCheckPerm| asks for |FS_PERM_X|; root passes, as it
+passes every check. A file off NNFS has no inode. Its lookup fails, and the
+failure stands for inode~0, which is never allocated and so grants nothing to
+anyone but root. A refusal closes the file and fails.
+
+@<Open the file, and check that the caller may execute it@>=
+$entry = call FsOpenPathObject($pathAddr, $pathLen);
+goto Fail if $entry is neg;
+$fd = $entry;
+$tmp = call FsLookupPath($pathAddr, $pathLen);
+goto HaveInode if $tmp is nonneg;
+$tmp = 0;
+HaveInode:
+$addr = call NnfsInodeAddr($tmp);
+$entry = call FsCheckPerm($addr, FS_PERM_X);
+goto Refused if $entry is nonzero;
+
+@ The header must arrive whole and begin with the magic. Its next two octas
+are the entry point and the page count.
+
+@<Read the header, and check its magic, page count and BSS descriptor@>=
+$hdr = NnixmoHeaderBufAddr;
+$read = call FsRead($fd, $hdr, NNIXMO01_HEADER_SIZE);
+$tmp = $read cmp NNIXMO01_HEADER_SIZE;
+goto ClosedFail if $tmp is neg;
+
+$magic = [$hdr].o;
+$tmp = NNIXMO01_MAGIC;
+$tmp = $magic cmp $tmp;
+goto BadMagic if $tmp is nonzero;
+@<Smoke hook: record an executable header with valid magic@>
+
+$addr = $hdr + 8;
+$entry = [$addr].o;
+@<Smoke hook: record the executable entry point@>
+
+$addr = $hdr + 16;
+$pageCount = [$addr].o;
+
+@ The BSS flag is bit 32 of the page-count octa. The count is the low 32
+bits, which a shift left by 32 and back again keeps. |ExecBssPages| starts at
+zero, for an image without a BSS. A count outside 1~to~|NNIXMO01_MAX_PAGES|
+fails the exec.
+
+@<Read the header, and check its magic, page count and BSS descriptor@>=
+$tmp = NNIXMO01_BSS_FLAG_BIT;
+$bss = $pageCount >>u $tmp;
+$bss = $bss & 1;
+$pageCount = $pageCount << $tmp;
+$pageCount = $pageCount >>u $tmp;
+[&ExecBssPages].o = 0;
+@<Smoke hook: record the executable page count@>
+$tmp = $pageCount cmp 1;
+goto ClosedFail if $tmp is neg;
+$tmp = $pageCount cmp NNIXMO01_MAX_PAGES;
+goto ClosedFail if $tmp is pos;
+
+@ A flagged image has its BSS descriptor next in the file, and reading it
+moves the file's offset from 80 to 96, where the GREG list begins. The
+descriptor must arrive whole. A page count of zero means no BSS after all.
+Otherwise the count must be positive, and its pages must cover no more than
+|VM_WALK_LIMIT| bytes, so that shifting it into a length cannot wrap. Then
+|VmUserRangeOk| must accept the range. Any other descriptor fails the exec.
+An accepted one goes into |ExecBssBase| and |ExecBssPages|.
+
+@<Read the header, and check its magic, page count and BSS descriptor@>=
+goto NoBss if $bss is zero;
+$addr = $hdr + NNIXMO01_HEADER_SIZE;
+$read = call FsRead($fd, $addr, NNIXMO01_BSS_DESC_SIZE);
+$tmp = $read cmp NNIXMO01_BSS_DESC_SIZE;
+goto ClosedFail if $tmp is nonzero;
+$bssBase = [$addr].o;
+$bssPages = [$addr + 8].o;
+goto NoBss if $bssPages is zero;
+goto ClosedFail if $bssPages is neg;
+$tmp = VM_WALK_LIMIT >> PAGE_BITS;
+$tmp = $bssPages cmp $tmp;
+goto ClosedFail if $tmp is pos;
+$tmp = $bssPages << PAGE_BITS;
+$tmp = call VmUserRangeOk($bssBase, $tmp);
+goto ClosedFail if $tmp is zero;
+[&ExecBssBase].o = $bssBase;
+[&ExecBssPages].o = $bssPages;
+NoBss:
+
+@ The {\it staging table\/}@^staging table@> is one pool frame, held only
+while the exec runs, and |$table| keeps its physical address. Its first 256
+octas record the frame each page is read into, so that a failure knows what
+to give back. They start cleared, and a zero marks a page not yet read. The
+GREG list is read into the upper half of the frame, from offset 4096,
+|EXEC_TABLE_GREGS_OFF|. That half holds the longest list allowed, 224 pairs or
+3584 bytes.
+
+@<Constants@>=
+const EXEC_TABLE_GREGS_OFF = 4096;
+
+@<Take a frame for the staging table@>=
+$table = call FrameAlloc();
+goto HaveTable if $table is nonzero;
+$entry = -ERR_NOMEM;
+goto Refused;
+HaveTable:
+$addr = call FrameKernelAddr($table);
+$tmp = NNIXMO01_MAX_PAGES << 3;
+call MemZeroOctas($addr, $tmp);
+
+@ The new program's registers are staged in exec's register frame, at
+|ExecFrameAddr|, laid out as {\it Returning to a process\/} described. The
+local count comes first, at offset 0. A slot for each global from |$32| up
+follows, then the specials, and last the packed word, at offset 1896
+(|RS_BOOTSTRAP_PACKED_OFF|), whose address is |ExecFrameRsAddr|. Register $r$
+has its slot at offset $8+8(r-32)$, so |$32| is at 8 and |$255| at 1792. Once
+the exec has succeeded, the system call that asked for it copies the whole
+frame, all 1904 bytes, into the process's own register-stack page. The
+|UNSAVE| on the way back to the program then installs it. An exec that fails
+never copies it.
+
+The list is read whole into the staging table. A negative length, or one
+above |NNIXMO01_MAX_GREGS|, fails the exec. So does a list cut short, rather
+than leave the rest of its pairs to whatever the staging table last held. An
+empty list reads nothing, but the frame is still cleared and the packed word
+stamped. The new program then starts with |rG| at 255, and with nothing of
+the registers its predecessor left in the frame.
+
+@<Constants@>=
+const RS_BOOTSTRAP_LOWEST_GREG    = 32;
+const RS_BOOTSTRAP_HIGHEST_GREG   = 255;
+const RS_BOOTSTRAP_GREG_BASE_OFF  = 8;
+const RS_BOOTSTRAP_PACKED_OFF     = 1896;
+const RS_BOOTSTRAP_FRAME_SIZE_WIDE = 1904;
+
+@<Write the GREG list into exec's register frame@>=
+$addr = $hdr + 72;
+$gregCount = [$addr].o;
+goto TableFail if $gregCount is neg;
+$tmp = $gregCount cmp NNIXMO01_MAX_GREGS;
+goto TableFail if $tmp is pos;
+
+$gregBytes = $gregCount << 4;
+
+$cursor = call FrameKernelAddr($table);
+$cursor = $cursor + EXEC_TABLE_GREGS_OFF;
+goto GregsRead if $gregBytes is zero;
+$read = call FsRead($fd, $cursor, $gregBytes);
+$tmp = $read cmp $gregBytes;
+goto TableFail if $tmp is nonzero;
+GregsRead:
+
+$initG = 255;
+$end = $cursor + $gregBytes;
+
+@ The frame is shared by every exec, so it is cleared first, from offset 0 up
+to the packed word, and only then are the pairs written. The octa at offset~0
+matters as much as the globals: |UNSAVE| takes it as the number of local
+registers, and a previous program's value there would start the new one with
+a deep stack of locals, shadowing its own high globals.
+
+The loop takes the pairs in turn. A register number outside 32 to 255 fails
+the exec: below |$32| the frame has no global slots, and past |$255| lie the
+specials and then other kernel memory. The smallest number seen is kept in
+|$initG|, which starts at 255.
+
+@<Write the GREG list into exec's register frame@>=
+$slot = ExecFrameAddr;
+call MemZeroOctas($slot, RS_BOOTSTRAP_PACKED_OFF);
+
+GregLoop:
+$tmp = $cursor cmp $end;
+goto GregLoopDone if $tmp is zero;
+$reg = [$cursor].o;
+$addr = $cursor + 8;
+$val = [$addr].o;
+$cursor = $cursor + 16;
+
+$tmp = $reg cmp RS_BOOTSTRAP_LOWEST_GREG;
+goto TableFail if $tmp is neg;
+$tmp = $reg cmp RS_BOOTSTRAP_HIGHEST_GREG;
+goto TableFail if $tmp is pos;
+
+$tmp = $reg cmp $initG;              # initG = min(initG, reg)
+goto GregSkipUpdate if $tmp is nonneg;
+$initG = $reg;
+
+GregSkipUpdate:
+
+@ Each value goes into its register's slot. When the list is done, the packed
+word gets the smallest register in its top byte and zero below, so that
+|UNSAVE| sets |rG| to it and |rA| to zero. A list of the two pairs (255,~$v$)
+and (40,~$w$) leaves $w$ at offset 72 and $v$ at 1792, every other slot zero,
+and |#2800000000000000| in the packed word. The program starts with |rG| at
+40, $w$ in |$40|, $v$ in |$255|, zero in the globals between them, and no
+locals.
+
+@<Write the GREG list into exec's register frame@>=
+$slot = $reg - RS_BOOTSTRAP_LOWEST_GREG;
+$slot = $slot << 3;
+$slot = $slot + RS_BOOTSTRAP_GREG_BASE_OFF;
+$addr = ExecFrameAddr;
+$addr = $addr + $slot;
+[$addr].o = $val;
+goto GregLoop;
+
+GregLoopDone:
+$tmp = $initG << 56;
+$addr = ExecFrameRsAddr;
+[$addr].o = $tmp;
+
+@ The pages come next, while the old image is still in place. Every base must
+pass |ExecCheckPageBases|, and the entry point must pass |ExecEntryInImage|,
+so that an image whose program would start outside its own code fails here,
+with the caller intact. |ExecLoadPages| then reads every page into a fresh
+frame, recording each frame in the staging table as it takes it. A page the
+pool cannot back, or one the file cannot deliver, fails the exec, and
+|StagedFail| gives back every frame the table records.
+
+@<Read every page into a frame of its own@>=
+$tmp = call ExecCheckPageBases($hdr, $pageCount);
+goto TableFail if $tmp is zero;
+$tmp = call ExecEntryInImage($hdr, $pageCount, $entry);
+goto TableFail if $tmp is zero;
+$addr = call FrameKernelAddr($table);
+$tmp = call ExecLoadPages($fd, $hdr, $pageCount, $addr);
+goto StagedFail if $tmp is nonzero;
+
+@ Two zero-fill ranges go into the global table. The table is bounded, so a
+registration can fail, and both are made while a failure still leaves the
+caller intact. The first is the BSS when no process is running: with no PCB to
+hold it, the range goes into the global table, which serves the one address
+space there is. The second is the heap
+window, |USER_HEAP_BASE| to |USER_HEAP_MAX|, which lets a program's first
+touch of its heap fault in a fresh frame. The window is the same for every
+process, and |VmZeroFillRegister| passes over a range it already holds, so
+registering it on every exec costs nothing, even for an exec that then fails.
+Should the table be full, the exec fails rather than start a program whose
+heap or BSS cannot fault in.
+
+@<Register the zero-fill ranges of the global table@>=
+$pid = [&CurrentPid].o;
+goto BssGlobal if $pid is neg;
+$tmp = $pid cmp MAX_PROCS;
+goto BssDone if $tmp is neg;
+BssGlobal:
+$bssPages = [&ExecBssPages].o;
+goto BssDone if $bssPages is zero;
+$bssEnd = $bssPages << PAGE_BITS;
+$bssBase = [&ExecBssBase].o;
+$bssEnd = $bssBase + $bssEnd;
+$tmp = call VmZeroFillRegister($bssBase, $bssEnd);
+goto StagedFail if $tmp is nonzero;
+BssDone:
+$tmp = call VmZeroFillRegister(USER_HEAP_BASE, USER_HEAP_MAX);
+goto StagedFail if $tmp is nonzero;
+
+@ The failure exits differ only in how far the exec got. Each runs on into
+the ones below it, except that |TableFail| jumps past |BadMagic| to
+|ClosedFail|. |StagedFail| gives back the page frames the staging table
+records, and |TableFail| the table itself. |ClosedFail| sets the answer to
+$-$|ERR_NOEXEC|, and |Refused| closes the file with the answer already
+chosen. |Fail|, where a refused open comes straight in, has no file to close.
+Every failure ends there, and records its answer for debugging under
+|DEBUG_TAG_EXEC_FAIL| ({\it Debugging aids\/}). The caller reads any negative
+answer as a failed exec, its own image untouched.
+
+@<Undo a failed exec@>=
+StagedFail:
+$addr = call FrameKernelAddr($table);
+call ExecFreeStaged($addr, $pageCount);
+TableFail:
+call FrameFree($table);
+goto ClosedFail;
+BadMagic:
+@<Smoke hook: record an executable header with invalid magic@>
+ClosedFail:
+$entry = -ERR_NOEXEC;
+Refused:
+$tmp = call FsClose($fd);
+Fail:
+call DebugTrace(DEBUG_TAG_EXEC_FAIL, $entry);
+return $entry;
+
+@ An image page must lie where the loader can map it without failing and
+without hiding another mapping. So |ExecCheckPageBases| wants every base
+page-aligned and in |[0, USER_ARGV_BASE)|. That is the one-level part of
+segment~0, where |VmMapPage| needs no second-level table and so cannot fail.
+It lies below the page of arguments and the heap window. The bases must also
+be distinct, since a second page at the same address would replace the first
+and leak its frame. Pages from the third on form one ascending run, so only
+the first two can repeat a base, and each of them is compared with every later
+page. The answer is 1 for an acceptable image, else 0.
+
+@<Procedures@>=
+def ExecCheckPageBases($hdr, $count) -> $ok:
+  register $i, $j, $base, $other, $tmp;
+  $ok = 0;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $count;
+  goto Distinct if $tmp is nonneg;
+  $base = call ExecPageField($hdr, $i, 0);
+  $tmp = PAGE_SIZE - 1;
+  $tmp = $base & $tmp;
+  goto Done if $tmp is nonzero;
+  goto Done if $base is neg;
+  $tmp = USER_ARGV_BASE;
+  $tmp = $base cmp $tmp;
+  goto Done if $tmp is nonneg;
+  $i = $i + 1;
+  goto Loop;
+
+  Distinct:
+  $i = 0;
+  Outer:
+  $tmp = $i cmp 2;
+  goto Ok if $tmp is nonneg;
+  $base = call ExecPageField($hdr, $i, 0);
+  $j = $i + 1;
+  Inner:
+  $tmp = $j cmp $count;
+  goto NextI if $tmp is nonneg;
+  $other = call ExecPageField($hdr, $j, 0);
+  $tmp = $base cmp $other;
+  goto Done if $tmp is zero;
+  $j = $j + 1;
+  goto Inner;
+  NextI:
+  $i = $i + 1;
+  goto Outer;
+
+  Ok:
+  $ok = 1;
+  Done:
+  return $ok;
+end
+
+@ |ExecEntryInImage| answers 1 when the entry point is positive and lies in
+one of the image's pages, else 0. The bases are page-aligned by now, so the
+entry lies in a page exactly when clearing its low |PAGE_BITS| bits gives
+that page's base. A positive entry is also what tells the exec call's caller
+that the load succeeded, so an entry of 0 is refused even in a page at
+address~0.
+
+@<Procedures@>=
+def ExecEntryInImage($hdr, $count, $entry) -> $ok:
+  register $i, $page, $base, $tmp;
+  $ok = 0;
+  goto Done if $entry is nonpos;
+  $tmp = PAGE_SIZE - 1;
+  $page = $entry andn $tmp;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $count;
+  goto Done if $tmp is nonneg;
+  $base = call ExecPageField($hdr, $i, 0);
+  $tmp = $base cmp $page;
+  goto Found if $tmp is zero;
+  $i = $i + 1;
+  goto Loop;
+  Found:
+  $ok = 1;
+  Done:
+  return $ok;
+end
+
+@ |ExecLoadPages| takes a fresh pool frame for each page and records it in
+the staging table at |$table|, a kernel-window address, before it does
+anything that can fail. It seeks to the page's payload and reads up to
+|PAGE_SIZE| bytes into the frame's kernel-window alias. A short read may be a
+disk error after some bytes arrived, so the cache's error flag is cleared
+before each read, and a flag set afterwards fails the load. A short payload
+is accepted on the last page, where the image format allows trailing zeros to
+be omitted, and its unread tail is filled with zeros. A failed seek or read,
+or an empty pool, answers $-1$; 0 means every page is read.
+
+@<Procedures@>=
+def ExecLoadPages($fd, $hdr, $count, $table) -> $rc:
+  register $idx, $phys, $kaddr, $off, $got, $tmp, $end;
+  $rc = -1;
+  $idx = 0;
+  Loop:
+  $tmp = $idx cmp $count;
+  goto Staged if $tmp is nonneg;
+  $phys = call FrameAlloc();
+  goto Done if $phys is zero;
+  $tmp = $idx << 3;
+  $tmp = $table + $tmp;
+  [$tmp].o = $phys;
+  $kaddr = call FrameKernelAddr($phys);
+  $off = call ExecPageField($hdr, $idx, 8);
+  $tmp = call FsSeek($fd, $off);
+  goto Done if $tmp is neg;
+  [&BufCacheError].o = 0;
+  $got = call FsRead($fd, $kaddr, PAGE_SIZE);
+  goto Done if $got is neg;
+  $tmp = [&BufCacheError].o;
+  goto Done if $tmp is nonzero;
+  $tmp = $got cmp PAGE_SIZE;
+  goto NextPage if $tmp is zero;
+  $tmp = $idx + 1;
+  $tmp = $tmp cmp $count;
+  goto Done if $tmp is nonzero;
+
+  # Zero the frame past a short read: bytes up to an octa boundary, then octas.
+  $end = $kaddr + PAGE_SIZE;
+  $kaddr = $kaddr + $got;
+  ZeroBytes:
+  $tmp = $kaddr & 7;
+  goto ZeroOctas if $tmp is zero;
+  [$kaddr].bu = 0;
+  $kaddr = $kaddr + 1;
+  goto ZeroBytes;
+  ZeroOctas:
+  $tmp = $end - $kaddr;
+  call MemZeroOctas($kaddr, $tmp);
+
+  NextPage:
+  $idx = $idx + 1;
+  goto Loop;
+  Staged:
+  $rc = 0;
+  Done:
+  return $rc;
+end
+
+@ |ExecFreeStaged| gives back the frames a failed exec took: every nonzero
+entry among the first |$count| of the staging table at |$table|.
+
+@<Procedures@>=
+def ExecFreeStaged($table, $count):
+  register $idx, $phys, $tmp;
+  $idx = 0;
+  Loop:
+  $tmp = $idx cmp $count;
+  goto Done if $tmp is nonneg;
+  $tmp = $idx << 3;
+  $tmp = $table + $tmp;
+  $phys = [$tmp].o;
+  goto Next if $phys is zero;
+  call FrameFree($phys);
+  Next:
+  $idx = $idx + 1;
+  goto Loop;
+  Done:
+  return;
+end
+
+@* The point of no return.
+
+Once the zero-fill ranges are registered, the new image is complete in
+frames of its own, and the rest of the exec cannot fail. It closes the file
+and releases the old image. It maps the staged pages, flushing what the
+machine may still hold of the old ones, and gives back the staging table. It
+records the BSS range in the process's PCB. Last, it finds the process's
+register-stack page, where the exec call will copy exec's register frame, and
+answers the entry point.
+
+While no process is running there is no PCB and no old image, so the steps
+that need one are passed over: the release and the BSS record. A
+|CurrentPid| outside 0 to |MAX_PROCS|${}-1$ is taken to mean this.
+
+@ |ProcessReleaseUserImage| releases every page of segment~0, the heap and
+the |mmap| regions included, and resets the heap break, the |mmap| cursor and
+the BSS range in the PCB, so a program that grew its heap or mapped regions
+hands neither to the program that replaces it. Segment~1 is not touched, so
+the register stack survives; it belongs to the process, not to the program.
+
+A caught signal's handler is an address in the old program, so the exec
+forgets it with |SignalForgetHandler|. The mask of blocked signals, a pending
+signal and an armed alarm carry over to the new program. A failed exec never
+gets here, so its caller keeps all of them.
+
+@<Release the old image and install the new one@>=
+$tmp = call FsClose($fd);
+$pid = [&CurrentPid].o;
+goto SkipFreeOld if $pid is neg;
+$tmp = $pid cmp MAX_PROCS;
+goto SkipFreeOld if $tmp is nonneg;
+call ProcessReleaseUserImage($pid);
+
+call SignalForgetHandler($pid);
+SkipFreeOld:
+
+@ |ExecMapPages| installs the staged frames, and the staging table goes back
+to the pool. The BSS range, from |ExecBssBase| for |ExecBssPages| pages, then
+goes into the process's PCB, at |PCB_BSS_LO_OFF|, where the release has just
+cleared the old program's. There it holds for this process and this program
+only, and its pages are backed one at a time as they are first touched. With
+no process running, the range is already in the global table.
+
+@<Release the old image and install the new one@>=
+$addr = call FrameKernelAddr($table);
+call ExecMapPages($hdr, $pageCount, $addr);
+call FrameFree($table);
+
+$bssPages = [&ExecBssPages].o;
+goto NoBssRegister if $bssPages is zero;
+$bssEnd = $bssPages << PAGE_BITS;
+$bssBase = [&ExecBssBase].o;
+$bssEnd = $bssBase + $bssEnd;
+$pid = [&CurrentPid].o;
+goto NoBssRegister if $pid is neg;
+$tmp = $pid cmp MAX_PROCS;
+goto NoBssRegister if $tmp is nonneg;
+$pcb = call ProcessPcbAddr($pid);
+$field = $pcb + PCB_BSS_LO_OFF;
+[$field].o = $bssBase;
+$field = $pcb + PCB_BSS_HI_OFF;
+[$field].o = $bssEnd;
+NoBssRegister:
+
+@ The exec call copies exec's register frame into the process's
+register-stack page through the page's kernel-window alias, which
+|ProcessUserRsKernelAddr| finds and |ExecUserRsKernelAddr| keeps. A forked
+process has that page in a pool frame of its own, so the fixed alias of the
+first process's page would be wrong for it. The entry point is recorded for
+debugging, and is the answer.
+
+@<Kernel data@>=
+loc ExecRsPageCellAddr;
+octa ExecUserRsKernelAddr 0;
+
+@ @<Find the new program's register-stack page, and return the entry@>=
+$pid = [&CurrentPid].o;
+$rsKaddr = call ProcessUserRsKernelAddr($pid);
+[&ExecUserRsKernelAddr].o = $rsKaddr;
+
+call DebugTrace(DEBUG_TAG_EXEC_ENTRY, $entry);
+return $entry;
+
+@ |ExecMapPages| maps each staged page at its base, with |VmMapPage|, into
+the table of the running process, or into the static table while none runs.
+Each base passed |ExecCheckPageBases|, so |VmMapPage| writes a one-level
+entry and cannot fail. Two things the machine may still hold must then go.
+
+The first is a translation. A process that execs again may have had another
+frame at the same address a moment ago, and the translation cache may still
+hold it; the new program would then fetch from the old frame. |VmLdvtsFlush|
+evicts it, with |rV| giving the running process's ASN.
+
+The second is the instruction cache. Exec stages the new image before it
+releases the caller's old frames. A staging frame can still contain
+instructions cached by a previous owner: a pipeline's reader might receive
+a frame its sibling just freed. |VmPrimeIcache| drops those instructions
+through the user address at which the program will fetch.
+
+@<Procedures@>=
+def ExecMapPages($hdr, $count, $table):
+  register $idx, $base, $phys, $tmp;
+  $idx = 0;
+  Loop:
+  $tmp = $idx cmp $count;
+  goto Done if $tmp is nonneg;
+  $base = call ExecPageField($hdr, $idx, 0);
+  $tmp = $idx << 3;
+  $tmp = $table + $tmp;
+  $phys = [$tmp].o;
+  $tmp = call VmMapPage($base, $phys, PTE_VALID);
+  call VmLdvtsFlush($base, $rV);
+  call VmPrimeIcache($base);
+  $idx = $idx + 1;
+  goto Loop;
+  Done:
+  return;
+end
+
+@* The argument page.
+
+A new program needs the arguments its caller gave to exec, such as the file
+names a shell passes to a command. It finds them in one
+page@^argument page@>, mapped at |USER_ARGV_BASE|. The page begins with
+|argc|, the number of arguments, at offset 0. A table of |argc| descriptors
+follows, each a pointer and a length in 16 bytes, |USER_ARGV_STRIDE|. The
+bytes of the arguments come after the table, packed end to end. Each pointer
+is a user address, not an offset, so the program can use it as it stands.
+The lengths delimit the arguments, and no terminator is stored.
+
+For example, a shell running |cat /etc/motd| hands over two arguments of three
+and nine bytes. The page then opens with an |argc| of 2. The table runs from
+offset 8 to offset 39, so the bytes start at offset 40: slot~0, at offset 8,
+holds the pointer |#0000000000400028| and the length 3, and slot~1, at
+offset 24, holds |#000000000040002B| and the length 9. The twelve bytes
+|cat/etc/motd| follow, run together.
+
+The page has to be built from the caller's memory, while the caller's page
+table is still active, so the exec call builds it before it loads the new
+image. The frame is taken from the pool but not mapped, so the release of the
+old image leaves it alone; the exec call maps it into the new image once the
+image is in place, and gives it back if the load fails.
+
+@<Constants@>=
+const USER_ARGV_STRIDE = 16;
+const USER_ARGV_MAX_ARGC = 511;
+
+@ |ExecPrepareArgPage| builds the page from |$argv|, an array of |$argc|
+pointer-and-length pairs in the caller's memory, and answers the frame's
+physical address, which is never 0, or a negative error code. At most 511
+descriptors of 16 bytes, |USER_ARGV_MAX_ARGC|, fit in the 8184 bytes of the
+page after |argc|.
+
+@<Procedures@>=
+def ExecPrepareArgPage($argv, $argc) -> $phys:
+  register $kaddr, $strOff, $i, $srcPtr, $len, $err;
+  register $addr, $room, $tmp, $base;
+
+  @<Check the argument count and descriptor array@>
+  @<Allocate and clear the argument page@>
+  @<Copy each argument into the page@>
+  @<Return the page or release the frame on failure@>
+end
+
+@ An |argc| below zero or above |USER_ARGV_MAX_ARGC| fails with |ERR_INVAL|
+before any frame is taken, so every store into the table lands inside the
+page. The whole aligned array must pass |VmUserRecordReady|, or the call
+fails with |ERR_FAULT|.
+
+@<Check the argument count and descriptor array@>=
+  $phys = -ERR_INVAL;
+  goto Done if $argc is neg;
+  $tmp = $argc cmp USER_ARGV_MAX_ARGC;
+  goto Done if $tmp is pos;
+  $phys = -ERR_FAULT;
+  $tmp = $argc * USER_ARGV_STRIDE;
+  $tmp = call VmUserRecordReady($argv, $tmp, 0);
+  goto Done if $tmp is zero;
+
+@ |ERR_FAULT| says the caller handed the kernel memory it could not use itself.
+
+@<Constants@>=
+const ERR_FAULT = 15;       # memory the caller could not use itself
+
+@ An empty pool fails with |ERR_NOMEM|. The frame is cleared before anything
+is written into it: the whole page is mapped into the new program, and a
+frame from the pool still holds whatever its last holder left there, perhaps
+another process's data. The count goes at offset zero, and the argument bytes
+begin after the count and the table of descriptors.
+
+@<Allocate and clear the argument page@>=
+  $phys = call FrameAlloc();
+  goto HaveFrame if $phys is nonzero;
+  $phys = -ERR_NOMEM;
+  goto Done;
+  HaveFrame:
+
+  $kaddr = call FrameKernelAddr($phys);
+  call MemZeroOctas($kaddr, PAGE_SIZE);
+
+  [$kaddr].o = $argc;
+
+  $strOff = $argc * USER_ARGV_STRIDE;
+  $strOff = $strOff + 8;
+
+  $base = USER_ARGV_BASE;
+  $i = 0;
+
+@ Each argument is one pointer-and-length pair. A negative length fails with
+|ERR_INVAL|, and so does one longer than the room left in the page; the
+length is compared with that room rather than added to the offset first, so
+that a huge length cannot wrap the sum past the test. The bytes must pass
+|VmUserBufferReady|, or the call fails with |ERR_FAULT|. The descriptor then
+gets the bytes' address in the new image, |USER_ARGV_BASE| plus their offset
+in the page, and their length. |FsCopyBytes| copies the bytes into the page,
+just after those of the argument before.
+
+@<Copy each argument into the page@>=
+  Loop:
+  $tmp = $i cmp $argc;
+  goto Ok if $tmp is nonneg;
+
+  $addr = $i * USER_ARGV_STRIDE;
+  $addr = $addr + $argv;
+  $srcPtr = [$addr].o;
+  $addr = $addr + 8;
+  $len = [$addr].o;
+
+  $err = -ERR_INVAL;
+  goto Overflow if $len is neg;
+  $room = PAGE_SIZE;
+  $room = $room - $strOff;
+  $tmp = $len cmp $room;
+  goto Overflow if $tmp is pos;
+  $err = -ERR_FAULT;
+  $tmp = call VmUserBufferReady($srcPtr, $len, 0);
+  goto Overflow if $tmp is zero;
+
+  $addr = $i * USER_ARGV_STRIDE;
+  $addr = $addr + 8;
+  $addr = $addr + $kaddr;
+  $tmp = $base + $strOff;
+  [$addr].o = $tmp;
+  $addr = $addr + 8;
+  [$addr].o = $len;
+
+  $addr = $kaddr + $strOff;
+  call FsCopyBytes($addr, $srcPtr, $len);
+
+  $strOff = $strOff + $len;
+  $i = $i + 1;
+  goto Loop;
+
+@ A failure after the frame is taken gives it back. Otherwise the physical
+address identifies the page to install in the new image.
+
+@<Return the page or release the frame on failure@>=
+  Overflow:
+  call FrameFree($phys);
+  $phys = $err;
+  goto Done;
+
+  Ok:
+  Done:
+  return $phys;

@@ -1,0 +1,691 @@
+{
+  "regions": [
+    {
+      "name": "LowKernelDataArena",
+      "base": "0xFFFFFFFF90000000",
+      "size_bytes": 3072,
+      "band": "KDATA_ARENA",
+      "base_expr": "KDataBase",
+      "size_expr": "KDataBase + 3072 - KDataBase",
+      "source_consts": [
+        "KDataBase"
+      ]
+    },
+    {
+      "name": "KernelRStackArena",
+      "base": "0xFFFFFFFF90200000",
+      "size_bytes": 4194304,
+      "band": "KDATA_ARENA",
+      "base_expr": "KernelRStackBaseAddr",
+      "size_expr": "ExecFrameAddr - KernelRStackBaseAddr",
+      "source_consts": [
+        "KernelRStackBaseAddr",
+        "ExecFrameAddr"
+      ],
+      "debug_guard": {
+        "lo": "0xFFFFFFFF905FFC00",
+        "hi": "0xFFFFFFFF90600000"
+      }
+    },
+    {
+      "name": "ExecFrameArena",
+      "base": "0xFFFFFFFF90600000",
+      "size_bytes": 4096,
+      "band": "KDATA_ARENA",
+      "base_expr": "ExecFrameAddr",
+      "size_expr": "FreePcbFrameAddr - ExecFrameAddr",
+      "source_consts": [
+        "ExecFrameAddr",
+        "FreePcbFrameAddr"
+      ]
+    },
+    {
+      "name": "FreePcbFrameArena",
+      "base": "0xFFFFFFFF90601000",
+      "size_bytes": 4096,
+      "band": "KDATA_ARENA",
+      "base_expr": "FreePcbFrameAddr",
+      "size_expr": "FreePcbFrameAddr - ExecFrameAddr",
+      "source_consts": [
+        "FreePcbFrameAddr",
+        "ExecFrameAddr"
+      ]
+    },
+    {
+      "name": "TtyInputRing",
+      "base": "0xFFFFFFFF90002000",
+      "size_bytes": 4096,
+      "band": "KDATA_ARENA",
+      "base_expr": "TtyInputRingAddr",
+      "size_expr": "TTY_INPUT_RING_SIZE",
+      "source_consts": [
+        "TtyInputRingAddr"
+      ],
+      "size_note": "De-miser: 4 KB cooked-tty input ring (Linux N_TTY_BUF_SIZE), relocated out of the 3 KB LowKernelDataArena to its own page in the free #90000C00..#90012000 gap."
+    },
+    {
+      "name": "InputRing",
+      "base": "0xFFFFFFFF90042000",
+      "size_bytes": 4096,
+      "band": "KDATA_ARENA",
+      "base_expr": "InputRingAddr",
+      "size_expr": "INPUT_RING_BYTES",
+      "source_consts": [
+        "InputRingAddr"
+      ],
+      "size_note": "GUI G2: 512-event (4 KB) ring InputRxDrain fills from the G1 input-event MMIO device; placed in the free gap between FrameAllocCursorWord (ends #90041008) and DebugArena (starts #90070000)."
+    },
+    {
+      "name": "BlockIoScratchArena",
+      "base": "0xFFFFFFFF90012000",
+      "size_bytes": 8192,
+      "band": "KDATA_ARENA",
+      "base_expr": "BlockTestBufAddr",
+      "size_expr": "#FFFFFFFF90014000 - BlockTestBufAddr",
+      "source_consts": [
+        "BlockTestBufAddr"
+      ]
+    },
+    {
+      "name": "StorageScratchArena",
+      "base": "0xFFFFFFFF90014000",
+      "size_bytes": 49152,
+      "band": "KDATA_ARENA",
+      "base_expr": "#FFFFFFFF90014000",
+      "size_expr": "#FFFFFFFF90020000 - #FFFFFFFF90014000",
+      "size_note": "De-miser Phase 3b: end anchored to the fixed #90020000 boundary (was PcbTableAddr, which moved out to #98000000 when PcbTable got its own region). #90020000..#9002FF60 is now unused KDATA.",
+      "debug_guard": {
+        "lo": "0xFFFFFFFF9001FC00",
+        "hi": "0xFFFFFFFF90020000"
+      }
+    },
+    {
+      "name": "SchedWeightTable",
+      "base": "0xFFFFFFFF90021000",
+      "size_bytes": 320,
+      "band": "KDATA_ARENA",
+      "base_expr": "SchedWeightTableAddr",
+      "size_expr": "SCHED_WEIGHT_ENTRIES * 8",
+      "size_note": "S3 (SOTA level-ups, EEVDF scheduler): nice(-20..19) -> weight lookup table, 40 octas, an initialised octa list. Carved from the #90020000..#9002FF78 free KDATA window noted in StorageScratchArena's size_note, offset +0x1000 past the window's start to stay clear of HOSTILE_FAULT_ADDR (=#90020000 exactly -- the hostile-proc smoke's deliberately-unmapped kernel-space probe address, in 00-hal.plw).",
+      "source_consts": [
+        "SchedWeightTableAddr"
+      ]
+    },
+    {
+      "name": "SchedHeap",
+      "base": "0xFFFFFFFF90022000",
+      "size_bytes": 8192,
+      "band": "KDATA_ARENA",
+      "base_expr": "SchedHeapAddr",
+      "size_expr": "MAX_PROCS * 8",
+      "size_note": "S3.3 (SOTA level-ups, EEVDF scheduler): array-backed binary min-heap of ready pids, MAX_PROCS slots. Carved from the same #90020000..#9002FF78 free KDATA window as SchedWeightTable, offset +0x2000 past the window's start (past SchedWeightTable's own #90021000..#90021140 span).",
+      "source_consts": [
+        "SchedHeapAddr"
+      ]
+    },
+    {
+      "name": "ForkFieldLists",
+      "base": "0xFFFFFFFF90025000",
+      "size_bytes": 208,
+      "band": "KDATA_ARENA",
+      "base_expr": "ForkFieldListsAddr",
+      "size_expr": "(12 + 14) * 8",
+      "source_consts": [
+        "ForkFieldListsAddr"
+      ],
+      "size_note": "The PCB offsets a fork copies (12 octas) and clears (14 octas). Carved from the free #90020000..#9002FF60 KDATA window, past SchedHeap and its count."
+    },
+    {
+      "name": "FsKinds",
+      "base": "0xFFFFFFFF90025100",
+      "size_bytes": 520,
+      "band": "KDATA_ARENA",
+      "base_expr": "FsKindsAddr",
+      "size_expr": "FD_KIND_COUNT * FD_ROW_SIZE",
+      "source_consts": [
+        "FsKindsAddr"
+      ],
+      "size_note": "One row of five octas per descriptor kind: the read, write, poll and stat procedures and the seek flag."
+    },
+    {
+      "name": "BufCacheSlots",
+      "base": "0xFFFFFFFF96100000",
+      "size_bytes": 16842752,
+      "band": "KDATA_ARENA",
+      "base_expr": "BufCacheSlotsAddr",
+      "size_expr": "BUFCACHE_SLOTS * BUFCACHE_SLOT_STRIDE",
+      "source_consts": [
+        "BufCacheSlotsAddr"
+      ],
+      "size_note": "De-miser Phase 2: 4096 slots. BLOCK_SIZE 4K widened the per-slot stride 528 -> 4112 B (16 B header + 4096 B data), growing the region ~2 MB -> ~16.8 MB -- too big for the old #97000000 slot (would overrun PcbTableAddr #98000000 by 64 KB), so moved down to #96100000, still clear of the pipe pool end (~#96010000)."
+    },
+    {
+      "name": "BufCacheTestBuf",
+      "base": "0xFFFFFFFF98100000",
+      "size_bytes": 4096,
+      "band": "KDATA_ARENA",
+      "base_expr": "BufCacheTestBufAddr",
+      "size_expr": "BLOCK_SIZE",
+      "source_consts": [
+        "BufCacheTestBufAddr"
+      ],
+      "size_note": "BLOCK_SIZE 4K: no longer fits the ~640 B StorageScratchArena gap before BufCacheHintAddr, so it moved to its own address past the (now ~16.8 MB) BufCacheSlots region, above PcbTable (#98000000+256 KB) and below FsFdTable (#99000000)."
+    },
+    {
+      "name": "FsFdTable",
+      "base": "0xFFFFFFFF99000000",
+      "size_bytes": 10485760,
+      "band": "KDATA_ARENA",
+      "base_expr": "FsFdTableAddr",
+      "size_expr": "FS_FD_TABLE_SIZE * MAX_PROCS",
+      "source_consts": [
+        "FsFdTableAddr"
+      ],
+      "size_note": "De-miser Phase 3b: 1024 procs * (256 fds * 32 B) = 8 MB, grown by M2.8 to 1024 * (256 fds * 40 B) = 10 MB when FS_FD_ENTRY_SIZE grew for the new per-fd flags octa (O_NONBLOCK/FD_CLOEXEC). Own sparse high-KDATA region above PcbTable (#98000000+256 KB); mmmix backs only touched per-pid slices."
+    },
+    {
+      "name": "UnveilTable",
+      "base": "0xFFFFFFFF99A00000",
+      "size_bytes": 999424,
+      "band": "KDATA_ARENA",
+      "base_expr": "UnveilTableAddr",
+      "size_expr": "UNVEIL_TABLE_STRIDE * MAX_PROCS",
+      "source_consts": [
+        "UnveilTableAddr"
+      ],
+      "size_note": "S1 (SOTA level-ups, 2026-07-05): per-process unveil() side table -- PCB is full, so this is its own sparse high-KDATA region, same shape as FsFdTable just below (plain-multiply indexed, not shift, since UNVEIL_TABLE_STRIDE=976 is not a power of two). 1024 procs * 976 B = 976 KB (an entry holds a name of up to 103 bytes for a missing last component), placed right after FsFdTable's end (#99000000+10 MB = #99A00000); mmmix backs only touched per-pid slices."
+    },
+    {
+      "name": "FsOpenTable",
+      "base": "0xFFFFFFFF99B00000",
+      "size_bytes": 49213,
+      "band": "KDATA_ARENA",
+      "base_expr": "FsOpenTableAddr",
+      "size_expr": "FS_MAX_OPEN * OPEN_ENTRY_SIZE + 16 + DEVFS_TABLE_SIZE",
+      "source_consts": [
+        "FsOpenTableAddr"
+      ],
+      "size_note": "System-wide open-file descriptions (shared offset, flags and reference count for dup/fork copies): 1024 entries * 48 B, then the FsOpenHigh and PollWaiters octas and the DEVFS name table (5 rows of 9 bytes). Placed in the free range after UnveilTable (ends #99AF4000)."
+    },
+    {
+      "name": "PcbTable",
+      "base": "0xFFFFFFFF98000000",
+      "size_bytes": 524288,
+      "band": "KDATA_ARENA",
+      "base_expr": "PcbTableAddr",
+      "size_expr": "PCB_SIZE * MAX_PROCS",
+      "source_consts": [
+        "PcbTableAddr"
+      ],
+      "size_note": "S0 sizing arc (SOTA level-ups, 2026-07-05): PCB_SIZE 256->512 to make room for pledge/futex/scheduler fields, growing this region 256 KB -> 512 KB. Still 1024 procs * 512 B. Own sparse high-KDATA region (was co-located with the resume/GREG-guard block in SchedulerArena at #90020000); mmmix backs only the touched PCBs (pids 0/1 at boot). 16 MB of headroom below FsFdTable (#99000000) absorbs the growth with no relocation."
+    },
+    {
+      "name": "VmBoundsSmokeObs",
+      "base": "0xFFFFFFFF9003A000",
+      "size_bytes": 512,
+      "band": "KDATA_ARENA",
+      "base_expr": "FrameRefcountLoop",
+      "size_expr": "64 * 8",
+      "source_symbols": [
+        "FrameRefcountLoop"
+      ],
+      "size_note": "Observation octas for the virtual-memory bounds smokes (frame-refcount's wide-count check and its successors), in the free KDATA gap above CowForkSmokeObs; room for 64 octas."
+    },
+    {
+      "name": "StorageSmokeObs",
+      "base": "0xFFFFFFFF9003B000",
+      "size_bytes": 1024,
+      "band": "KDATA_ARENA",
+      "base_expr": "NnfsCapMountErr",
+      "size_expr": "128 * 8",
+      "source_symbols": [
+        "NnfsCapMountErr"
+      ],
+      "size_note": "Observation octas for the storage-layer smokes (capacity, cache and journal failures, superblock checks, transaction undo, chunked writes), in the free KDATA gap above VmBoundsSmokeObs; room for 128 octas."
+    },
+    {
+      "name": "SmokeBlockStore",
+      "base": "0xFFFFFFFF906FF000",
+      "size_bytes": 528384,
+      "band": "KDATA_ARENA",
+      "base_expr": "SmokeBlockStoreAddr - BLOCK_SIZE",
+      "size_expr": "BLOCK_SIZE * (SMOKE_STORE_BLOCKS + 1)",
+      "source_consts": [
+        "SmokeBlockStoreAddr",
+        "BLOCK_SIZE",
+        "SMOKE_STORE_BLOCKS"
+      ],
+      "size_note": "The smoke harness's block store (90-smoke-harness.plw): SMOKE_STORE_BLOCKS = 128 blocks of 4 KB from SmokeBlockStoreAddr #90700000, for the smokes that run without a disk (the deepest block they touch is 115), plus the page below it that the block-negative smoke watches. The kernel has no block store of its own; a transfer beyond the bound latches SmokeBlockStoreOverrun and halts. Placed in the free gap between the harness latches at #90602000 and FrameBitmap (#91000000)."
+    },
+    {
+      "name": "CowForkSmokeObs",
+      "base": "0xFFFFFFFF90039000",
+      "size_bytes": 200,
+      "band": "KDATA_ARENA",
+      "base_expr": "CowForkParentPte",
+      "size_expr": "25 * 8",
+      "source_symbols": [
+        "CowForkParentPte"
+      ],
+      "size_note": "25 smoke-only octas at #90039000: ten original cow-fork observations, twelve futex-basic observations and scratch cells, then three cow-fork count observations."
+    },
+    {
+      "name": "FrameRefcount",
+      "base": "0xFFFFFFFF91100000",
+      "size_bytes": 262144,
+      "band": "KDATA_ARENA",
+      "base_expr": "FrameRefcount",
+      "size_expr": "USER_FRAME_POOL_COUNT * 2",
+      "source_symbols": [
+        "FrameRefcount"
+      ],
+      "size_note": "De-miser Phase 1: own sparse high-KDATA region above the bitmap. One wyde per frame of the 131072-frame pool = 256 KB (a byte wrapped at 256 sharers while MAX_PROCS is 1024).",
+      "debug_guard": {
+        "lo": "0xFFFFFFFF91140000",
+        "hi": "0xFFFFFFFF91140080"
+      }
+    },
+    {
+      "name": "FrameAllocCursorWord",
+      "base": "0xFFFFFFFF90041000",
+      "size_bytes": 8,
+      "band": "KDATA_ARENA",
+      "base_expr": "FrameAllocCursorWord",
+      "size_expr": "8",
+      "source_symbols": [
+        "FrameAllocCursorWord"
+      ],
+      "size_note": "E1 next-fit cursor (one octa). Above the FrameRefcount guard band (ends #90040880), in the free KDATA gap below DebugArena (#90070000)."
+    },
+    {
+      "name": "ZeroFillRanges",
+      "base": "0xFFFFFFFF91200000",
+      "size_bytes": 4096,
+      "band": "KDATA_ARENA",
+      "base_expr": "ZeroFillRanges",
+      "size_expr": "ZEROFILL_MAX_RANGES * 16",
+      "source_symbols": [
+        "ZeroFillRanges"
+      ],
+      "size_note": "De-miser Phase 2: 256 {lo,hi} zero-fill ranges = 4 KB. Own sparse high-KDATA page above the frame metadata."
+    },
+    {
+      "name": "FsPathScratch",
+      "base": "0xFFFFFFFF90017F00",
+      "size_bytes": 256,
+      "band": "KDATA_ARENA",
+      "base_expr": "FsPathRootInum",
+      "size_expr": "256",
+      "source_symbols": [
+        "FsPathRootInum"
+      ],
+      "within": "StorageScratchArena",
+      "intentional_overlaps": [
+        "BootInitNnixmoFileBuf"
+      ]
+    },
+    {
+      "name": "NnixmoHeaderBuf",
+      "base": "0xFFFFFFFF90019018",
+      "size_bytes": 96,
+      "band": "KDATA_ARENA",
+      "base_expr": "NnixmoHeaderBufAddr",
+      "size_expr": "NNIXMO01_HEADER_SIZE_BSS",
+      "source_consts": [
+        "NnixmoHeaderBufAddr"
+      ],
+      "within": "StorageScratchArena"
+    },
+    {
+      "name": "BootInitNnixmoFileBuf",
+      "base": "0xFFFFFFFF90017F80",
+      "size_bytes": 4096,
+      "band": "KDATA_ARENA",
+      "base_expr": "BootInitNnixmoFileBufAddr",
+      "size_expr": "4096",
+      "source_consts": [
+        "BootInitNnixmoFileBufAddr"
+      ],
+      "within": "StorageScratchArena",
+      "intentional_overlaps": [
+        "FsPathScratch",
+        "ExecLoaderStateScratch"
+      ]
+    },
+    {
+      "name": "PipePool",
+      "base": "0xFFFFFFFF92000000",
+      "size_bytes": 67174400,
+      "band": "KDATA_ARENA",
+      "base_expr": "PipePoolAddr",
+      "size_expr": "NUM_PIPES * PIPE_ENTRY_SIZE",
+      "source_consts": [
+        "PipePoolAddr"
+      ],
+      "size_note": "De-miser Phase 2: 1024 pipes * 65600 B = 64 MB. Own sparse high-KDATA region (mmmix backs only touched buffers); moved out of the 48 KB StorageScratchArena."
+    },
+    {
+      "name": "SocketPool",
+      "base": "0xFFFFFFFF96010000",
+      "size_bytes": 81920,
+      "band": "KDATA_ARENA",
+      "base_expr": "SocketPoolAddr",
+      "size_expr": "NUM_SOCKETS * SOCKET_ENTRY_SIZE",
+      "source_consts": [
+        "SocketPoolAddr"
+      ],
+      "size_note": "M2.12: 256 sockets * 320 B = 80 KB. Placed in the free gap right after PipePool's end (0x92000000 + 67174400 = 0x96010000), well clear of BufCacheSlots (starts 0x96100000, ~960 KB of headroom in that gap)."
+    },
+    {
+      "name": "PortTable",
+      "base": "0xFFFFFFFF96024000",
+      "size_bytes": 8192,
+      "band": "KDATA_ARENA",
+      "base_expr": "PortTableAddr",
+      "size_expr": "NUM_PORTS * 8",
+      "source_consts": [
+        "PortTableAddr"
+      ],
+      "size_note": "M2.12: 1024 ports * 8 B = 8 KB. Placed right after SocketPool's end (0x96010000 + 0x14000 = 0x96024000), still far short of BufCacheSlots (0x96100000)."
+    },
+    {
+      "name": "ExecLoaderStateScratch",
+      "base": "0xFFFFFFFF90018000",
+      "size_bytes": 88,
+      "band": "KDATA_ARENA",
+      "base_expr": "BootInitNnixmoEntry",
+      "size_expr": "11 * 8",
+      "source_symbols": [
+        "BootInitNnixmoEntry"
+      ],
+      "within": "StorageScratchArena",
+      "intentional_overlaps": [
+        "BootInitNnixmoFileBuf"
+      ]
+    },
+    {
+      "name": "FrameBitmap",
+      "base": "0xFFFFFFFF91000000",
+      "size_bytes": 16384,
+      "band": "KDATA_ARENA",
+      "base_expr": "FrameBitmap",
+      "size_expr": "FRAME_BITMAP_BYTES",
+      "source_symbols": [
+        "FrameBitmap"
+      ],
+      "size_note": "De-miser Phase 1: 1 bit per 131072-frame pool = 16 KB. Own sparse high-KDATA page above the kernel RS arenas (top #90602000); no longer overlaps exec scratch."
+    },
+    {
+      "name": "ExecArgPagePhysSlot",
+      "base": "0xFFFFFFFF90019000",
+      "size_bytes": 8,
+      "band": "KDATA_ARENA",
+      "base_expr": "ExecArgPagePhys",
+      "size_expr": "8",
+      "source_symbols": [
+        "ExecArgPagePhys"
+      ],
+      "within": "StorageScratchArena"
+    },
+    {
+      "name": "NnfsJournalScratch",
+      "base": "0xFFFFFFFF90031000",
+      "size_bytes": 4096,
+      "band": "KDATA_ARENA",
+      "base_expr": "NnfsJournalScratchAddr",
+      "size_expr": "BLOCK_SIZE",
+      "source_consts": [
+        "NnfsJournalScratchAddr"
+      ],
+      "size_note": "M2.11 journaling: stages a commit record before NnfsTxnCommit writes it to the journal region's block 0. M2.11 journaling: relocated out of StorageScratchArena to the free #90030100..#90039000 KDATA window -- the arena's apparent gaps hold undeclared smoke-harness buffers (FsIndSrcBufAddr collision)."
+    },
+    {
+      "name": "NnfsJournalReplayBuf",
+      "base": "0xFFFFFFFF90032000",
+      "size_bytes": 4096,
+      "band": "KDATA_ARENA",
+      "base_expr": "NnfsJournalReplayBufAddr",
+      "size_expr": "BLOCK_SIZE",
+      "source_consts": [
+        "NnfsJournalReplayBufAddr"
+      ],
+      "size_note": "M2.11 journaling: stages one journal data slot's content during NnfsRecover replay. M2.11 journaling: relocated out of StorageScratchArena to the free #90030100..#90039000 KDATA window -- the arena's apparent gaps hold undeclared smoke-harness buffers (FsIndSrcBufAddr collision)."
+    },
+    {
+      "name": "NnfsTxnBlockList",
+      "base": "0xFFFFFFFF90033000",
+      "size_bytes": 512,
+      "band": "KDATA_ARENA",
+      "base_expr": "NnfsTxnBlockListAddr",
+      "size_expr": "NNFS_JOURNAL_MAX_BLOCKS * 8",
+      "source_consts": [
+        "NnfsTxnBlockListAddr"
+      ],
+      "size_note": "M2.11 journaling: the open transaction's list of dirtied block numbers, deduplicated by NnfsTxnMarkDirty. M2.11 journaling: relocated out of StorageScratchArena to the free #90030100..#90039000 KDATA window -- the arena's apparent gaps hold undeclared smoke-harness buffers (FsIndSrcBufAddr collision)."
+    },
+    {
+      "name": "NnfsTxnOrderedList",
+      "base": "0xFFFFFFFF90036000",
+      "size_bytes": 4096,
+      "band": "KDATA_ARENA",
+      "base_expr": "NnfsTxnOrderedListAddr",
+      "size_expr": "NNFS_TXN_ORDERED_MAX * 8",
+      "source_consts": [
+        "NnfsTxnOrderedListAddr"
+      ],
+      "size_note": "The open transaction's ordered list: new data blocks NnfsTxnCommit writes home before the commit record. In the free KDATA window above BufCacheSink."
+    },
+    {
+      "name": "NnfsDiskBitmap",
+      "base": "0xFFFFFFFF90037000",
+      "size_bytes": 4096,
+      "band": "KDATA_ARENA",
+      "base_expr": "NnfsDiskBitmapAddr",
+      "size_expr": "BLOCK_SIZE",
+      "source_consts": [
+        "NnfsDiskBitmapAddr"
+      ],
+      "size_note": "The disk's copy of one data-bitmap block, read by NnfsAllocBlock after a free in the open transaction so that a freed block is not claimed again before its checkpoint."
+    },
+    {
+      "name": "BufCacheSink",
+      "base": "0xFFFFFFFF90035000",
+      "size_bytes": 4096,
+      "band": "KDATA_ARENA",
+      "base_expr": "BufCacheSinkAddr",
+      "size_expr": "BLOCK_SIZE",
+      "source_consts": [
+        "BufCacheSinkAddr"
+      ],
+      "size_note": "The zeroed block a failed BufCacheGet returns instead of publishing a slot; in the free KDATA window above the journal buffers (VfsResolve scratch sits at #90034000)."
+    },
+    {
+      "name": "SchedulerArena",
+      "base": "0xFFFFFFFF9002FF60",
+      "size_bytes": 184,
+      "band": "KDATA_ARENA",
+      "base_expr": "DtRsScratch",
+      "size_expr": "HaltDetailB + 8 - DtRsScratch",
+      "size_note": "De-miser Phase 3b: PcbTable moved out to #98000000, so this region now covers only the context-switch/resume kernel-data block -- the DtRsScratch scratch (loc #9002FF60, 104 B) and the context-switch, resume and fail-loud octas (loc #9002FFC8, 10 octas) whose end is HaltDetailB+8 = #90030018. Sized to the real end so the linter rejects any region placed at #90030000.",
+      "source_symbols": [
+        "DtRsScratch",
+        "HaltDetailB"
+      ],
+      "debug_guard": {
+        "lo": "0xFFFFFFFF90030050",
+        "hi": "0xFFFFFFFF900300D0"
+      }
+    },
+    {
+      "name": "VmSegRoots",
+      "base": "0x8000000000010000",
+      "size_bytes": 24576,
+      "band": "KDATA_ARENA",
+      "base_expr": "VmSegRootsAddr",
+      "size_expr": "PAGE_SIZE * 3",
+      "source_consts": [
+        "VmSegRootsAddr"
+      ]
+    },
+    {
+      "name": "DebugArena",
+      "base": "0xFFFFFFFF90070000",
+      "size_bytes": 131072,
+      "band": "KDATA_ARENA",
+      "base_expr": "DebugTraceLogAddr",
+      "size_expr": "#FFFFFFFF90090000 - DebugTraceLogAddr",
+      "source_consts": [
+        "DebugTraceLogAddr"
+      ],
+      "debug_guard": {
+        "lo": "0xFFFFFFFF9008FC00",
+        "hi": "0xFFFFFFFF90090000"
+      },
+      "size_note": "End anchored to the fixed #90090000 boundary: was UserlandBlobArenaBase, which M2.11 moved to #8F000000 (outside the 1 GB block backing store reserve the kernel then had) after journal checkpoints started clobbering blob images in place -- block homes spanned #90050000..#D0050000 and the old blob base #90090000 was block 64's home. That in-kernel store has since been removed."
+    },
+    {
+      "name": "UserlandBlobArena",
+      "base": "0xFFFFFFFF8F000000",
+      "size_bytes": 393216,
+      "band": "BLOB",
+      "base_expr": "UserlandBlobArenaBase",
+      "size_expr": "UserlandBlobArenaLimit - UserlandBlobArenaBase",
+      "source_consts": [
+        "UserlandBlobArenaBase",
+        "UserlandBlobArenaLimit"
+      ],
+      "size_note": "M2.11: moved #90090000 -> #8F000000, below the block backing store reserve the kernel then had (#90050000..#D0050000, since removed) so no reachable block-home write could land on a blob image, while staying inside the #FFFFFFFF[89]xxxxxxx window the kernel-window rewrite pass recognizes. See USERLAND_BLOB_ARENA_BASE in run-reimpl.py for the full story."
+    },
+    {
+      "name": "UserFramePool",
+      "base": "0x0000000000100000",
+      "size_bytes": 1073741824,
+      "band": "FRAME_POOL",
+      "base_expr": "USER_FRAME_POOL_PHYS_BASE",
+      "size_expr": "USER_FRAME_POOL_COUNT * PAGE_SIZE",
+      "source_consts": [
+        "USER_FRAME_POOL_PHYS_BASE",
+        "USER_FRAME_POOL_PHYS_END"
+      ]
+    },
+    {
+      "name": "FirstRegisterStackPage",
+      "base": "0x0000000000006000",
+      "size_bytes": 8192,
+      "band": "USER_RS",
+      "base_expr": "FIRST_RS_PHYS",
+      "size_expr": "PAGE_SIZE",
+      "source_consts": [
+        "FIRST_RS_PHYS"
+      ]
+    },
+    {
+      "name": "RegisterStackCatchPage",
+      "base": "0x0000000000018000",
+      "size_bytes": 8192,
+      "band": "USER_RS",
+      "base_expr": "RS_CATCH_PHYS",
+      "size_expr": "PAGE_SIZE",
+      "source_consts": [
+        "RS_CATCH_PHYS"
+      ]
+    },
+    {
+      "name": "MultiPageNnixmoFileBuf",
+      "base": "0xFFFFFFFF90100000",
+      "size_bytes": 16384,
+      "band": "KDATA_ARENA",
+      "base_expr": "MultiPageNnixmoFileBufAddr",
+      "size_expr": "PAGE_SIZE * 2",
+      "source_consts": [
+        "MultiPageNnixmoFileBufAddr"
+      ]
+    },
+    {
+      "name": "SyscallDispatchTables",
+      "base": "0xFFFFFFFF90020A00",
+      "size_bytes": 704,
+      "band": "KDATA_ARENA",
+      "base_expr": "SyscallTargetsAddr",
+      "size_expr": "8 * (SYSCALL_COUNT + 1 + SIM_COUNT)",
+      "source_consts": [
+        "SyscallTargetsAddr"
+      ],
+      "size_note": "SyscallTargets (one octa per call plus the SYSCALL_COUNT row), then SimTargets."
+    },
+    {
+      "name": "SyscallGateTables",
+      "base": "0xFFFFFFFF90020D00",
+      "size_bytes": 352,
+      "band": "KDATA_ARENA",
+      "base_expr": "SyscallGatesAddr",
+      "size_expr": "4 * (SYSCALL_COUNT + 1 + SIM_COUNT)",
+      "source_consts": [
+        "SyscallGatesAddr"
+      ],
+      "size_note": "SyscallGates then SimGates, four bytes a row."
+    },
+    {
+      "name": "FsPathCells",
+      "base": "0xFFFFFFFF90033200",
+      "size_bytes": 32,
+      "band": "KDATA_ARENA",
+      "base_expr": "FsSplitCellsAddr",
+      "size_expr": "FsDirFoundBlockAddr + 8 - FsSplitCellsAddr",
+      "source_consts": [
+        "FsSplitCellsAddr",
+        "FsDirFoundBlockAddr"
+      ],
+      "size_note": "FsSplitParentLen/LeafAddr/LeafLen, then FsDirFoundBlock."
+    },
+    {
+      "name": "VfsResolveCells",
+      "base": "0xFFFFFFFF90034000",
+      "size_bytes": 40,
+      "band": "KDATA_ARENA",
+      "base_expr": "VfsResolveCellsAddr",
+      "size_expr": "FsClimbNameCellAddr + 8 - VfsResolveCellsAddr",
+      "source_consts": [
+        "VfsResolveCellsAddr",
+        "FsClimbNameCellAddr"
+      ],
+      "size_note": "The four outputs of VfsResolveMount and FsClimbNameAddr."
+    },
+    {
+      "name": "VfsMountTable",
+      "base": "0xFFFFFFFF90034100",
+      "size_bytes": 1176,
+      "band": "KDATA_ARENA",
+      "base_expr": "VfsMountTableAddr",
+      "size_expr": "VFS_MAX_MOUNTS * VFS_MOUNT_ENTRY_SIZE + 3 * 8",
+      "source_consts": [
+        "VfsMountTableAddr"
+      ],
+      "size_note": "Mount rows, VfsMountCount and the two built-in mount names."
+    },
+    {
+      "name": "InputRingCells",
+      "base": "0xFFFFFFFF90044000",
+      "size_bytes": 24,
+      "band": "KDATA_ARENA",
+      "base_expr": "InputRingCellsAddr",
+      "size_expr": "3 * 8",
+      "source_consts": [
+        "InputRingCellsAddr"
+      ],
+      "size_note": "InputRingHead, InputRingTail, InputWaiters."
+    },
+    {
+      "name": "RamfsArena",
+      "base": "0xFFFFFFFF98200000",
+      "size_bytes": 66560,
+      "band": "KDATA_ARENA",
+      "base_expr": "RamfsArenaAddr",
+      "size_expr": "RAMFS_MAX_FILES * RAMFS_SLOT_SIZE",
+      "source_consts": [
+        "RamfsArenaAddr"
+      ],
+      "size_note": "RAMFS file slots."
+    }
+  ]
+}

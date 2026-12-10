@@ -1,0 +1,178 @@
+@* storewait — stores that wait for their value and for their translation.
+
+The |store-wait| smoke's program. A store can go down the machine's pipeline
+before the value it stores has been computed. If the value comes from a load
+that misses the data cache, and the store misses the translation cache, the
+store sleeps through a page-table walk while the load finishes and retires,
+and the instructions that follow fill the reorder buffer behind it. The store
+must still get the loaded value when it wakes.
+
+So each round loads an octabyte from a source too large for the data cache,
+stores it at once to a different page from the last, and then runs a stretch
+of plain jumps, which use up reorder-buffer entries and nothing else. Every
+store is checked afterwards. The exit status is the number of wrong bytes,
+capped at 100, and the program prints a line when there are none.
+
+@<Program@>=
+@<Declare storewait constants@>
+data $DataBase:
+  @<Reserve storewait static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-mem.plw";
+@<Define storewait procedures@>
+
+@ The source is two pages, twice the data cache, read a block at a time, so
+that every load misses. The target pages outnumber the entries of the
+translation cache.
+
+@<Declare storewait constants@>=
+const SYS_HALT = 0;
+const SW_PAGE_BYTES = 8192;
+const SW_SRC_BYTES = 16384;
+const SW_SRC_STEP = 32;
+const SW_ROUNDS = 512;
+const SW_PAGES = 16;
+const SW_PAGE_MASK = 15;
+const SW_DST_BYTES = SW_PAGE_BYTES * SW_PAGES;
+const SW_MAX_STATUS = 100;
+
+@<Reserve storewait static data@>=
+octa SwSrc 0;
+octa SwDst 0;
+byte SwOk "wait ok", 10, 0;
+
+@ Every page has to be in place before the rounds start: a page taken on first
+touch would stop the store for a trap rather than for a walk of the page table.
+
+@<Define storewait procedures@>=
+def SwPrepare():
+  register $addr, $i, $tmp, $val;
+
+  $addr = [&SwSrc].o;
+  $i = 0;
+  Fill:
+  $val = $i + 1;
+  [$addr].o = $val;
+  $addr = $addr + SW_SRC_STEP;
+  $i = $i + 1;
+  $tmp = SW_ROUNDS;
+  $tmp = $i cmp $tmp;
+  goto Fill if $tmp is neg;
+
+  $addr = [&SwDst].o;
+  $i = 0;
+  Touch:
+  [$addr].bu = $i;
+  $tmp = SW_PAGE_BYTES;
+  $addr = $addr + $tmp;
+  $i = $i + 1;
+  $tmp = $i cmp SW_PAGES;
+  goto Touch if $tmp is neg;
+  return;
+end
+
+@ |SwTarget| names the byte a round stores to: its own byte in a page that
+changes every round, so no two rounds share a byte.
+
+@<Define storewait procedures@>=
+def SwTarget($i) -> $addr:
+  register $tmp;
+  $addr = $i & SW_PAGE_MASK;
+  $tmp = SW_PAGE_BYTES;
+  $addr = $addr * $tmp;
+  $addr = $addr + $i;
+  $tmp = [&SwDst].o;
+  $addr = $addr + $tmp;
+  return $addr;
+end
+
+@ The target's address is worked out before the load, so that nothing stands
+between the load and the store. Twenty jumps are more than the reorder buffer
+holds.
+
+@<Define storewait procedures@>=
+def SwRounds():
+  register $src, $dst, $val, $i, $tmp;
+
+  $src = [&SwSrc].o;
+  $i = 0;
+  Round:
+  $dst = call SwTarget($i);
+  $val = [$src].o;
+  [$dst].bu = $val;
+  goto J1;
+  J1: goto J2;
+  J2: goto J3;
+  J3: goto J4;
+  J4: goto J5;
+  J5: goto J6;
+  J6: goto J7;
+  J7: goto J8;
+  J8: goto J9;
+  J9: goto J10;
+  J10: goto J11;
+  J11: goto J12;
+  J12: goto J13;
+  J13: goto J14;
+  J14: goto J15;
+  J15: goto J16;
+  J16: goto J17;
+  J17: goto J18;
+  J18: goto J19;
+  J19: goto J20;
+  J20:
+  $src = $src + SW_SRC_STEP;
+  $i = $i + 1;
+  $tmp = SW_ROUNDS;
+  $tmp = $i cmp $tmp;
+  goto Round if $tmp is neg;
+  return;
+end
+
+@ @<Define storewait procedures@>=
+def SwCheck() -> $fails:
+  register $i, $addr, $tmp, $want;
+  $fails = 0;
+  $i = 0;
+  Next:
+  $addr = call SwTarget($i);
+  $tmp = [$addr].bu;
+  $want = $i + 1;
+  $want = $want & #FF;
+  $tmp = $tmp cmp $want;
+  goto Good if $tmp is zero;
+  $fails = $fails + 1;
+  Good:
+  $i = $i + 1;
+  $tmp = SW_ROUNDS;
+  $tmp = $i cmp $tmp;
+  goto Next if $tmp is neg;
+  return $fails;
+end
+
+@ @<Define storewait procedures@>=
+def ProgramMain():
+  register $tmp, $fails;
+
+  $tmp = call StdlibMem_Malloc(SW_SRC_BYTES);
+  [&SwSrc].o = $tmp;
+  $tmp = call StdlibMem_Malloc(SW_DST_BYTES);
+  [&SwDst].o = $tmp;
+
+  call SwPrepare();
+  call SwRounds();
+  $fails = call SwCheck();
+
+  goto Report if $fails is nonzero;
+  call StdlibCore_Puts(&SwOk, len SwOk);
+  Report:
+  $tmp = $fails cmp SW_MAX_STATUS;
+  $fails = SW_MAX_STATUS if $tmp is pos;
+  call StdlibCore_Exit($fails);
+  return;
+end

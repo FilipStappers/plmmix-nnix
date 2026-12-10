@@ -1,0 +1,138 @@
+@* ctrlztest — a job stopped by Ctrl-Z in mid-computation.
+
+The |ctrlz-wide| smoke's program. It forks a child into a process group of its
+own and gives that group the console, as a shell does for a foreground job.
+The child computes without ever blocking or yielding, and Ctrl-Z arrives while
+it does, so the console's interrupt stops it at whatever instruction it has
+reached. The parent, waiting with |WUNTRACED|, sees the stop, continues the
+child with |SIG_CONT|, as a shell's |fg| does, and waits again for its exit.
+
+The child's computation keeps counts in its registers, as |preempttest|'s
+does, and checks them after every round, so it can tell whether the registers
+it had when it was stopped are the ones it has when it goes on. It prints a
+line saying so. The parent prints a line when it saw the stop and then the
+exit.
+
+@<Program@>=
+@<Declare ctrlztest constants@>
+data $DataBase:
+  @<Reserve ctrlztest static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, CZ_SIM_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-proc.plw";
+@<Define ctrlztest procedures@>
+
+@ A round is a thousand trips round a short loop, about two timer quanta, so
+the child's rounds span many ticks; Ctrl-Z arrives at the first of them that
+finds the child running in the foreground.
+
+@<Declare ctrlztest constants@>=
+const CZ_SIM_HALT     = 0;
+const CZ_SIG_CONT     = 19;
+const CZ_SPIN         = 1000;
+const CZ_ROUNDS       = 40;
+
+@<Reserve ctrlztest static data@>=
+byte CzOk "spin ok", 10, 0;
+byte CzBad "spin X", 10, 0;
+byte CzDone "ctrlz ok", 10, 0;
+byte CzFail "ctrlz X", 10, 0;
+
+@ Both sides move the child into its own group, so that neither order of
+running after the fork leaves it in the parent's.
+
+@<Define ctrlztest procedures@>=
+def ProgramMain():
+  register $pid;
+
+  $pid = call StdlibProc_Fork();
+  goto Child if $pid is zero;
+  call CzParent($pid);
+  return;
+
+  Child:
+  call StdlibProc_Setpgid(0, 0);
+  call CzChild();
+  return;
+end
+
+@ |CzSpin| is |preempttest|'s computation: a count down, with two more counts
+kept beside it, which must come out exactly right. It answers 1 if they did.
+
+@<Define ctrlztest procedures@>=
+def CzSpin($n) -> $ok:
+  register $i, $up, $twice, $tmp;
+  $i = $n;
+  $up = 0;
+  $twice = 0;
+  Loop:
+  $up = $up + 1;
+  $twice = $twice + 2;
+  $i = $i - 1;
+  goto Loop if $i is pos;
+  $ok = 0;
+  $tmp = $up cmp $n;
+  goto Done if $tmp is nonzero;
+  $tmp = $n + $n;
+  $tmp = $twice cmp $tmp;
+  goto Done if $tmp is nonzero;
+  $ok = 1;
+  Done:
+  return $ok;
+end
+
+@ The child counts its rounds in a register of its own as well, and checks it
+at the end.
+
+@<Define ctrlztest procedures@>=
+def CzChild():
+  register $round, $done, $ok;
+  $round = CZ_ROUNDS;
+  $done = 0;
+  Round:
+  $ok = call CzSpin(CZ_SPIN);
+  goto Bad if $ok is zero;
+  $done = $done + 1;
+  $round = $round - 1;
+  goto Round if $round is pos;
+  $ok = $done cmp CZ_ROUNDS;
+  goto Bad if $ok is nonzero;
+  call StdlibCore_Puts(&CzOk, len CzOk);
+  call StdlibCore_Exit(0);
+  return;
+
+  Bad:
+  call StdlibCore_Puts(&CzBad, len CzBad);
+  call StdlibCore_Exit(1);
+  return;
+end
+
+@ The first wait must report a stop, and the second an exit.
+
+@<Define ctrlztest procedures@>=
+def CzParent($pid):
+  register $tmp;
+  call StdlibProc_Setpgid($pid, $pid);
+  call StdlibProc_Tcsetpgrp($pid);
+  call StdlibProc_Waitpid($pid, WUNTRACED);
+  $tmp = call StdlibProc_Waitstopped();
+  goto Bad if $tmp is zero;
+  $tmp = 0;
+  $tmp = $tmp - $pid;
+  call StdlibProc_Kill($tmp, CZ_SIG_CONT);
+  call StdlibProc_Waitpid($pid, WUNTRACED);
+  $tmp = call StdlibProc_Waitstopped();
+  goto Bad if $tmp is nonzero;
+  call StdlibCore_Puts(&CzDone, len CzDone);
+  call StdlibCore_Exit(0);
+  return;
+
+  Bad:
+  call StdlibCore_Puts(&CzFail, len CzFail);
+  call StdlibCore_Exit(1);
+  return;
+end

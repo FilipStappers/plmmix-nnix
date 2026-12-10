@@ -1,0 +1,79 @@
+@* splash: the NNIX title screen.
+
+|splash| draws the NNIX wordmark of |nnixlogo|, centered, in black on a white
+screen, with a caption under it, presents that one frame, and exits. It has
+no event loop: once the frame is shown its work is done. Without a
+framebuffer it says so and exits with status~1.
+
+@<Program@>=
+@<Declare splash constants@>
+data $DataBase:
+  @<Reserve splash static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-mem.plw";
+include "gfx.plw";
+include "nnixlogo.plw";
+@<Declare splash layout constants@>
+@<Define splash procedures@>
+
+@ In RGB332, |#00| is black, and |#FF|, with every bit of red, green and blue
+set, is the whitest color there is.
+
+@<Declare splash constants@>=
+const SYS_HALT = 0;
+const SPLASH_BG_WHITE = #FF;
+const SPLASH_FG_BLACK = #00;
+
+@ The layout is reckoned from |GFX_WIDTH| and |LOGO_WIDTH|, so its constants
+come after the includes that declare those. To center a thing, the margin is
+the screen's width less the thing's, and the thing starts at half the margin;
+the caption is 8 pixels a character wide.
+
+@<Declare splash layout constants@>=
+const SPLASH_LOGO_MARGIN = GFX_WIDTH - LOGO_WIDTH;
+const SPLASH_LOGO_X = SPLASH_LOGO_MARGIN / 2;
+const SPLASH_LOGO_Y = 84;
+
+const SPLASH_CAPTION_PX = len SplashCaption * 8;
+const SPLASH_CAPTION_MARGIN = GFX_WIDTH - SPLASH_CAPTION_PX;
+const SPLASH_CAPTION_X = SPLASH_CAPTION_MARGIN / 2;
+const SPLASH_CAPTION_Y = 268;
+
+@<Reserve splash static data@>=
+byte SplashCaption "a literate operating system for MMIX", 0;
+byte SplashNoDevice "splash: no framebuffer", 10, 0;
+
+@ |ProgramMain| fills the screen with white, draws the mark over it, writes
+the caption, and presents. |GfxBlitMask| leaves the pixels where the mark's
+bits are clear as they were, so the white shows through between the strokes.
+The caption is drawn with white as its background too, so its character cells
+do not show.
+
+@<Define splash procedures@>=
+def ProgramMain():
+  register $tmp;
+
+  $tmp = call GfxOpen();
+  goto NoDevice if $tmp is neg;
+  call GfxFillRect(0, 0, GFX_WIDTH, GFX_HEIGHT, SPLASH_BG_WHITE);
+  call GfxBlitMask(SPLASH_LOGO_X, SPLASH_LOGO_Y, LOGO_WIDTH, LOGO_HEIGHT,
+  &NnixLogoData, LOGO_STRIDE, SPLASH_FG_BLACK);
+  call GfxStr(SPLASH_CAPTION_X, SPLASH_CAPTION_Y, &SplashCaption,
+  len SplashCaption, SPLASH_FG_BLACK, SPLASH_BG_WHITE);
+  $tmp = call GfxPresent();
+  call GfxClose();
+  goto NoDevice if $tmp is nonzero;
+  call StdlibCore_Exit(0);
+  return;
+
+  NoDevice:
+  call StdlibCore_Puts(&SplashNoDevice, len SplashNoDevice);
+  call StdlibCore_Exit(1);
+  return;
+end

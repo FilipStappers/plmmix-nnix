@@ -1,0 +1,48 @@
+@* sigtest — a program that catches a signal it raises against itself.
+
+The |hook-signal-stdlib| smoke's program. It installs a handler with
+|StdlibProc_Signal| and raises a signal against itself with
+|StdlibProc_SigRaise|, which is how the library's two wrappers are exercised
+without a second process. The handler does nothing but return from the
+signal; the program then says so, and a failed install or raise says nothing
+and exits 1.
+
+@<Program@>=
+@<Declare sigtest constants@>
+data $DataBase:
+  byte StOk "signal ok", 10, 0;
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-proc.plw";
+@<Define sigtest procedures@>
+
+@<Declare sigtest constants@>=
+const SYS_HALT = 0;
+const ST_SIGNAL = 10;
+
+@ The handler runs on a register frame of its own, with no call behind it,
+so it cannot return: it asks the kernel to resume the program and goes no
+further.
+
+@<Define sigtest procedures@>=
+def StHandler():
+  call StdlibProc_SigReturn();
+  return;
+end
+
+@ @<Define sigtest procedures@>=
+def ProgramMain():
+  register $rc;
+
+  $rc = call StdlibProc_Signal(&StHandler);
+  call StdlibCore_Exit(1) if $rc is nonzero;
+  $rc = call StdlibProc_SigRaise(ST_SIGNAL);
+  call StdlibCore_Exit(1) if $rc is nonzero;
+  call StdlibCore_Puts(&StOk, len StOk);
+  call StdlibCore_Exit(0);
+  return;
+end

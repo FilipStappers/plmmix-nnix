@@ -1,0 +1,296 @@
+@* gfxclip — draws off every edge of the screen, between canaries.
+
+The |gfx-clip| smoke's program. After |GfxOpen| it swaps the back buffer for a
+frame of its own with |GC_GUARD_BYTES| of known bytes on either side, draws
+with every |gfx| routine across, at and past each edge, and then checks a
+handful of pixels and every guard byte. The guards reach further than any draw
+here would stray if it were not clipped, so a stray store lands on a canary
+rather than on something that would crash. The enormous rectangles come last,
+once the moderate cases have had their say.
+
+The exit status is the number of failed checks, capped at 100, and the program
+prints a line when there are none. The frame it presents carries the pixels at
+the two extreme corners, so the frame file checks the dirty band as well.
+
+Last of all it uses up the heap and opens |gfx| again, which must fail cleanly.
+
+@<Program@>=
+@<Declare gfxclip constants@>
+data $DataBase:
+  @<Reserve gfxclip static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-mem.plw";
+include "gfx.plw";
+@<Define gfxclip procedures@>
+
+@ The colors are arbitrary but distinct, and the blit source is a 4x4 block
+whose every byte differs, so a clipped row taken from the wrong source column
+shows up. The stencil is 16x16 with only the pixel at (1,1) set.
+
+@<Declare gfxclip constants@>=
+const SYS_HALT = 0;
+const GC_GUARD_BYTES = 16384;
+const GC_CANARY = #A5;
+const GC_A = #11;
+const GC_B = #22;
+const GC_C = #33;
+const GC_D = #44;
+const GC_FG = #E0;
+const GC_BG = #1C;
+const GC_FRAME_BYTES = 256000;
+const GC_TOTAL_BYTES = GC_GUARD_BYTES + GC_FRAME_BYTES + GC_GUARD_BYTES;
+const GC_END_OFF = GC_GUARD_BYTES + GC_FRAME_BYTES;
+const GC_MAX_STATUS = 100;
+const GC_FAR = #4000000000000000;
+
+@<Reserve gfxclip static data@>=
+octa GcFails 0;
+octa GcBase 0;
+byte GcBlit #10,#11,#12,#13,#14,#15,#16,#17,#18,#19,#1A,#1B,#1C,#1D,#1E,#1F;
+byte GcMask #00,#00,#40,#00,#00,#00,#00,#00,#00,#00,#00,#00,#00,#00,#00,#00;
+byte GcMask2 #00,#00,#00,#00,#00,#00,#00,#00,#00,#00,#00,#00,#00,#00,#00,#00;
+byte GcOk "clip ok", 10, 0;
+
+@ A pixel check reads the back buffer directly, so it sees what the drawing
+routine did and nothing else.
+
+@<Define gfxclip procedures@>=
+def GcFail():
+  register $gfN;
+  $gfN = [&GcFails].o;
+  $gfN = $gfN + 1;
+  [&GcFails].o = $gfN;
+  return;
+end
+
+def GcExpect($px, $py, $val):
+  register $addr, $tmp;
+  $tmp = GFX_WIDTH;
+  $addr = $py * $tmp;
+  $addr = $addr + $px;
+  $tmp = [&GcBase].o;
+  $addr = $addr + $tmp;
+  $tmp = GC_GUARD_BYTES;
+  $addr = $addr + $tmp;
+  $tmp = [$addr].bu;
+  $tmp = $tmp cmp $val;
+  goto Done if $tmp is zero;
+  call GcFail();
+  Done:
+  return;
+end
+
+@ |GcFill| sets a run of bytes and |GcGuardOk| checks one for the canary.
+
+@<Define gfxclip procedures@>=
+def GcFill($addr, $gaN, $val):
+  register $i, $tmp;
+  $i = 0;
+  Loop:
+  $tmp = $i cmp $gaN;
+  goto Done if $tmp is nonneg;
+  $tmp = $addr + $i;
+  [$tmp].bu = $val;
+  $i = $i + 1;
+  goto Loop;
+  Done:
+  return;
+end
+
+def GcCheckGuard($addr):
+  register $i, $tmp, $limit;
+  $i = 0;
+  $limit = GC_GUARD_BYTES;
+  Loop:
+  $tmp = $i cmp $limit;
+  goto Done if $tmp is nonneg;
+  $tmp = $addr + $i;
+  $tmp = [$tmp].bu;
+  $tmp = $tmp cmp GC_CANARY;
+  goto Bad if $tmp is nonzero;
+  $i = $i + 1;
+  goto Loop;
+  Bad:
+  call GcFail();
+  Done:
+  return;
+end
+
+@ Each of these names a rectangle crossing one edge, and the pixels checked
+are the ones a store with no clip would have hit by wrapping into the next
+row, or the visible corner of the rectangle itself. A negative coordinate has
+to be a value in a register, since a call argument takes only a small
+constant.
+
+@<Define gfxclip procedures@>=
+def GcDrawRects():
+  register $m1, $m3, $m5, $m50;
+
+  $m1 = -1;
+  $m3 = -3;
+  $m5 = -5;
+  $m50 = -50;
+
+  call GfxFillRect($m5, $m5, 10, 10, GC_A);
+  call GcExpect(0, 0, GC_A);
+  call GcExpect(4, 4, GC_A);
+  call GcExpect(5, 0, 0);
+  call GcExpect(0, 5, 0);
+
+  call GfxFillRect(639, 399, 2, 2, GC_B);
+  call GcExpect(639, 399, GC_B);
+  call GcExpect(638, 399, 0);
+  call GcExpect(639, 398, 0);
+
+  call GfxFillRect($m3, 100, 6, 1, GC_C);
+  call GcExpect(2, 100, GC_C);
+  call GcExpect(637, 99, 0);
+  call GcExpect(3, 100, 0);
+
+  call GfxFillRect(636, 200, 8, 1, GC_D);
+  call GcExpect(639, 200, GC_D);
+  call GcExpect(0, 201, 0);
+
+  call GfxFillRect(700, 10, 5, 5, GC_A);
+  call GfxFillRect(10, 500, 5, 5, GC_A);
+  call GfxFillRect($m50, 10, 5, 5, GC_A);
+  call GfxFillRect(10, $m50, 5, 5, GC_A);
+  call GfxFillRect(20, 20, $m1, 5, GC_A);
+  call GfxFillRect(20, 20, 5, 0, GC_A);
+  call GcExpect(20, 20, 0);
+  return;
+end
+
+@ The bit-pattern routines take the same path, and here the content matters as
+well as the bounds: the pixel at (0,0) of a block drawn from (-2,-2) is its
+own (2,2).
+
+@<Define gfxclip procedures@>=
+def GcDrawBlocks():
+  register $m2;
+
+  $m2 = -2;
+
+  call GfxBlitRows($m2, 300, 4, 4, &GcBlit);
+  call GcExpect(0, 300, #12);
+  call GcExpect(1, 303, #1F);
+  call GcExpect(639, 299, 0);
+
+  call GfxBlitRows(638, 396, 4, 8, &GcBlit);
+  call GcExpect(639, 396, #11);
+  call GcExpect(638, 399, #1C);
+
+  return;
+end
+
+@ The stencil and the glyphs clip by the same rule.
+
+@<Define gfxclip procedures@>=
+def GcDrawGlyphs():
+  register $m1, $m4, $m8;
+
+  $m1 = -1;
+  $m4 = -4;
+  $m8 = -8;
+
+  call GfxBlitMask($m1, 318, 16, 16, &GcMask, 2, GC_FG);
+  call GcExpect(0, 319, GC_FG);
+  call GcExpect(1, 319, 0);
+
+  call GfxChar($m4, 340, #41, GC_FG, GC_BG);
+  call GfxChar(636, 340, #41, GC_FG, GC_BG);
+  call GcExpect(0, 341, GC_BG);
+  call GcExpect(636, 341, GC_BG);
+  call GcExpect(639, 341, GC_BG);
+  call GcExpect(0, 340, GC_BG);
+
+  call GfxChar(100, $m8, #41, GC_FG, GC_BG);
+  call GcExpect(107, 0, GC_BG);
+
+  call GfxStr(630, 360, &GcOk, 7, GC_FG, GC_BG);
+  call GcExpect(0, 361, 0);
+  call GcExpect(639, 360, GC_BG);
+  return;
+end
+
+@ Last, sizes large enough to wrap a signed sum. The first must stop at the
+screen's edge, the second is wholly above it, whatever its length.
+
+@<Define gfxclip procedures@>=
+def GcDrawHuge():
+  register $huge, $far;
+  $huge = GC_FAR;
+  $huge = $huge + $huge;
+  $huge = $huge - 1;
+  $far = 0 - $huge;
+  call GfxFillRect(600, 390, $huge, $huge, GC_C);
+  call GcExpect(639, 398, GC_C);
+  call GfxFillRect($far, $far, 10, 10, GC_D);
+  call GcExpect(0, 0, GC_A);
+  return;
+end
+
+@ Taking chunks of halving size from the break leaves less than a page of the
+heap window, whatever its size, without touching a byte of it. |GfxOpen| then
+cannot have its back buffer and must say so.
+
+@<Define gfxclip procedures@>=
+def GcExhaustHeap():
+  register $size, $rc;
+  $size = 1;
+  $size = $size << 46;
+  Loop:
+  $rc = 4096;
+  $rc = $size cmp $rc;
+  goto Done if $rc is neg;
+  call StdlibMem_Sbrk($size);
+  $size = $size >> 1;
+  goto Loop;
+  Done:
+  $rc = call GfxOpen();
+  goto Refused if $rc is neg;
+  call GcFail();
+  Refused:
+  return;
+end
+
+@ @<Define gfxclip procedures@>=
+def ProgramMain():
+  register $base, $tmp, $fails;
+
+  $tmp = call GfxOpen();
+  $base = call StdlibMem_Malloc(GC_TOTAL_BYTES);
+  [&GcBase].o = $base;
+  call GcFill($base, GC_TOTAL_BYTES, GC_CANARY);
+  $tmp = GC_GUARD_BYTES;
+  $tmp = $base + $tmp;
+  call GcFill($tmp, GC_FRAME_BYTES, 0);
+  [&GfxBackBuf].o = $tmp;
+
+  call GcDrawRects();
+  call GcDrawBlocks();
+  call GcDrawGlyphs();
+  call GcDrawHuge();
+
+  call GcCheckGuard($base);
+  $tmp = GC_END_OFF;
+  $tmp = $base + $tmp;
+  call GcCheckGuard($tmp);
+  call GfxPresent();
+  call GcExhaustHeap();
+
+  $fails = [&GcFails].o;
+  goto Report if $fails is nonzero;
+  call StdlibCore_Puts(&GcOk, len GcOk);
+  Report:
+  $tmp = $fails cmp GC_MAX_STATUS;
+  $fails = GC_MAX_STATUS if $tmp is pos;
+  call StdlibCore_Exit($fails);
+  return;
+end

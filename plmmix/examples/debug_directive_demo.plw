@@ -1,0 +1,14 @@
+@* Debug directive demo.
+
+This tiny literate source exercises the debug-only block used by the
+bootstrap tangler and weaver.
+
+@ Program chunk.
+@<Program@>=
+const Visible = 1;
+@debug
+const DebugOnly = 2;
+@end
+main:
+  trap 0, Halt, 0;
+end

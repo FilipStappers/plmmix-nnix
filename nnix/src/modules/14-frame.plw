@@ -1,0 +1,529 @@
+@* Page frames.
+
+Every page a program uses needs physical memory behind it, and so does every
+page table that maps one. The kernel deals out that memory in {\it page
+frames\/}@^page frame@>: blocks of 8192 bytes, the size of a page, each
+beginning at a multiple of 8192. All of them come from one {\it frame
+pool\/}@^frame pool@>, and the {\it frame allocator\/}@^frame allocator@> of
+this chapter keeps track of which are free.
+
+A frame can have more than one holder. After a fork, parent and child read the
+same frames until one of them writes, and a region that processes map as
+shared stays shared for good. So each frame carries a {\it reference
+count\/}@^reference count@>, the number of its holders, and goes back to the
+pool only when the last holder lets it go.
+
+@ The pool must keep clear of the low physical pages that the boot path claims
+for itself: the initial register stack at |#6000|, the static page table at
+|#10000|, and the
+pages just above it. The base is the first megabyte boundary above all of
+them, physical address |#100000|. From there the pool runs for 131072 frames,
+a contiguous gigabyte, up to |#40100000|, the address just past its last
+frame. The three numbers are |USER_FRAME_POOL_PHYS_BASE|,
+|USER_FRAME_POOL_COUNT| and |USER_FRAME_POOL_PHYS_END|. The pool can be this
+large because the simulator allocates physical memory on first touch, so the
+pool and the tables that describe it cost memory only for the frames a run
+writes.
+
+A process's own frames lie in the half-open range from base to end, and the
+static page table and the initial register stack lie below it. Tearing down an
+address space frees the first kind and leaves the second alone, and the range
+is how it tells them apart. The frame bitmap of the next section, one bit per
+frame, takes 131072 bits, which is 16384 bytes or 2048 octas.
+
+@<Constants@>=
+const USER_FRAME_POOL_PHYS_BASE   = #0000000000100000;
+const USER_FRAME_POOL_COUNT       = 131072;
+const USER_FRAME_POOL_PHYS_END    = #0000000040100000;
+const FRAME_BITMAP_OCTAS          = USER_FRAME_POOL_COUNT / 64;
+const FRAME_BITMAP_BYTES          = USER_FRAME_POOL_COUNT / 8;
+
+@ The {\it frame bitmap\/}@^frame bitmap@> |FrameBitmap| records which frames
+are taken, one bit apiece. Frame |i| is bit |i & 63| of octa |i >> 6|, and a
+set bit means taken. Frame 70, for instance, is bit 6 of octa 1, and it lies
+70 pages above the base, at physical address |#18C000|. Packing the bits this
+way lets a search pass over sixty-four taken frames with a single test of one
+octa.
+
+No frame lies at physical address zero, since the pool begins at |#100000|. So
+zero is free to mean ``no frame'', and every allocator in this chapter returns
+it when the pool cannot satisfy a request.
+
+@<Kernel data@>=
+loc FrameBitmapAddr;
+octa FrameBitmap 0;
+reserve (FRAME_BITMAP_BYTES - 8);
+
+@ |FrameRefcount| holds the reference counts, one per frame. Each count is a
+{\it wyde\/}, two bytes, so frame |i|'s count lives at byte offset |2i| and
+the table takes 262144 bytes. Allocation sets a count to 1, a fork that shares
+the page adds one, and a free takes one away. A process maps a pool frame at
+most once, so the holders of one frame number at most 1024, the most processes
+the kernel allows (|MAX_PROCS|). A byte would wrap to zero at the 256th
+holder, and the next free would return a frame that live processes still map;
+a wyde holds every count the process table allows.
+
+@<Kernel data@>=
+loc FrameRefcountAddr;
+octa FrameRefcount 0;
+reserve (USER_FRAME_POOL_COUNT * 2 - 8);
+
+@ A search that always began at word 0 would pass again over every taken frame
+below the first free one. So each search begins where the last one ended, at
+the bitmap word that the {\it next-fit cursor\/}@^next-fit cursor@>
+|FrameAllocCursorWord| names. |FrameAlloc| leaves it on the word that
+satisfied the request, and |FrameFree| moves it back to a lower word that has
+just gained a free frame. The search wraps around the end of the bitmap, so no
+free frame is ever missed; the cursor decides only where the search starts.
+Since it lies on the word that served the last request, or on one that has
+just gained a free frame, a request seldom looks at more than one or two words
+instead of sweeping 2048, and low frames are used again before higher ones.
+
+@<Kernel data@>=
+loc FrameAllocCursorAddr;
+octa FrameAllocCursorWord 0;
+
+@ A pool frame has two names: its physical address, and its {\it index\/}, the
+number of pages between it and the base of the pool. The index picks out the
+frame's bit and its count. |FrameIndex($phys)| turns an address into an index.
+It answers $-1$ for an address outside the pool, which has neither bit nor
+count, and every caller that may meet such an address tests the sign.
+|FrameRefAddr($idx)| gives the address of frame |idx|'s count, the wyde that
+lies |2idx| bytes into |FrameRefcount|. Frame 70 at |#18C000|, for instance,
+has its count at byte 140.
+
+@<Procedures@>=
+def FrameIndex($phys) -> $idx:
+  register $tmp;
+  $idx = -1;
+  $tmp = $phys cmp USER_FRAME_POOL_PHYS_BASE;
+  goto Done if $tmp is neg;
+  $tmp = $phys cmp USER_FRAME_POOL_PHYS_END;
+  goto Done if $tmp is nonneg;
+  $idx = $phys - USER_FRAME_POOL_PHYS_BASE;
+  $idx = $idx >> PAGE_BITS;
+  Done:
+  return $idx;
+end
+
+def FrameRefAddr($idx) -> $addr:
+  register $tmp;
+  $tmp = $idx << 1;
+  $addr = &FrameRefcount;
+  $addr = $addr + $tmp;
+  return $addr;
+end
+
+@ A fresh pool needs no initialization pass. The bitmap is a single octa
+followed by a reserved run, and the simulator reads any untouched octa as
+zero, so every frame reads free in the loaded image. Clearing it would be 2048
+stores of zero over zero. The counts need no clearing either: allocation sets
+a fresh frame's count to 1, and the count of a free frame is never read. The
+cursor starts on word 0 in the loaded image, so boot does nothing for the
+pool at all.
+
+|FrameAlloc| returns the physical address of a free frame, now taken and
+with one holder, or zero when the pool is exhausted. It finds a bitmap word
+that is not all ones, finds the lowest free bit in that word, and claims it.
+
+The trap handler needs a frame at a moment when it may not call, as {\it
+Growing the user register stack\/} explains. So the work is done by
+|FrameTake|, which is not a procedure but a stretch of code that serves the
+trap handler as well as |FrameAlloc|. It is entered with |GO|, the machine's
+plain jump-and-link, which leaves the return address in |$255| and touches no
+register window. |FrameTake| works in |$1| to |$9| of whoever enters it and
+leaves the frame's address, or zero, in |$1|. It moves its return address to
+|$9| at once, since the compiler uses |$255| as scratch. |FrameAlloc| only
+enters it and returns what it leaves.
+
+@<Procedures@>=
+def FrameAlloc() -> $phys:
+  register $take = $1;
+  $take = &FrameTake;
+  goto [$take];
+  $phys = $take;
+  return $phys;
+end
+
+code:
+  register $frame = $1;
+  register $nWords = $2;
+  register $addr = $3;
+  register $bits = $4;
+  register $tmp = $5;
+  register $mask = $6;
+  register $word = $7;
+  register $seen = $8;
+  register $link = $9;
+
+  FrameTake:
+  $link = $255;
+  @<Scan the bitmap from the next-fit cursor for a word with a free bit@>
+  @<Find the lowest free bit of the word without a loop@>
+  @<Claim the frame with one holder and return its address@>
+  @<Report an exhausted pool@>
+end
+
+@ The scan starts at the cursor, wraps from the last word to word 0, and gives
+up after |FRAME_BITMAP_OCTAS| words, when it has seen every word once. |$word|
+is the index of the word under the scan, |$addr| its address, and |$bits| its
+contents. A word with a free bit is not all ones, so adding one to it does not
+give zero; the sum is kept in |$mask| for the next step.
+
+@<Scan the bitmap from the next-fit cursor for a word with a free bit@>=
+  $nWords = FRAME_BITMAP_OCTAS;
+  $addr = &FrameAllocCursorWord;
+  $word = [$addr].o;
+  $seen = 0;
+frameTakeWord:
+  $tmp = $seen cmp $nWords;
+  goto frameTakeNone if $tmp is nonneg;
+  $addr = $word << 3;
+  $tmp = &FrameBitmap;
+  $addr = $addr + $tmp;
+  $bits = [$addr].o;
+  $mask = $bits + 1;
+  goto frameTakeFound if $mask is nonzero;
+frameTakeNext:
+  $word = $word + 1;
+  $tmp = $word cmp $nWords;
+  goto frameTakeNoWrap if $tmp is neg;
+  $word = 0;
+frameTakeNoWrap:
+  $seen = $seen + 1;
+  goto frameTakeWord;
+
+@ The obvious way to find the lowest clear bit of |$bits| is to shift a probe
+left until it lands on a zero, up to 64 steps. MMIX lets us do it with no loop
+at all, using two of the operations Knuth built into the machine for this kind
+of work (see \S~7.1.3 of {\it The Art of Computer Programming\/}).
+
+Adding one to |$bits| turns its lowest run of set bits into carries and sets
+the first clear bit; ANDing the sum with the complement of |$bits|, which is
+the |andn| operator, leaves that one bit alone. So |mask = (bits + 1) andn
+bits| marks the lowest free frame, and it is also the mask the claim needs.
+For |bits = #...0111|, |bits + 1| is |#...1000| and |mask| is |#8|.
+
+The bits below the isolated bit are |mask - 1|. The {\it sideways
+add\/}@^sideways add@> |a sadd b| counts the bits set in |a| and clear in |b|;
+with |b = 0| it is a plain population count, and so |(mask - 1) sadd 0| is the
+bit's index within the word. In the example it is 3. Adding 64 times the
+word's index gives the frame's index in the pool, in |$frame|.
+
+@<Find the lowest free bit of the word without a loop@>=
+frameTakeFound:
+  $mask = $mask andn $bits;
+  $frame = $mask - 1;
+  $tmp = 0;
+  $frame = $frame sadd $tmp;
+  $tmp = $word << 6;
+  $frame = $frame + $tmp;
+
+@ Should the pool size ever stop being a multiple of 64, the last word would
+have bits past the end of the pool. If the lowest free bit lies there, every
+bit of the pool below it is taken, so we treat the word as full and move on.
+With 131072 frames the test never succeeds. Otherwise we set the bit, leave
+the cursor on this word so that the next request resumes here, give the frame
+one holder, and turn its index into an address. |FrameTake| cannot call, so it
+finds the count by the shift that |FrameRefAddr| makes.
+
+@<Claim the frame with one holder and return its address@>=
+  $tmp = USER_FRAME_POOL_COUNT;
+  $tmp = $frame cmp $tmp;
+  goto frameTakeNext if $tmp is nonneg;
+  $bits = $bits | $mask;
+  [$addr].o = $bits;
+  $tmp = &FrameAllocCursorWord;
+  [$tmp].o = $word;
+  $tmp = $frame << 1;
+  $mask = &FrameRefcount;
+  $tmp = $tmp + $mask;
+  $mask = 1;
+  [$tmp].wu = $mask;
+  $frame = $frame << PAGE_BITS;
+  $tmp = USER_FRAME_POOL_PHYS_BASE;
+  $frame = $frame + $tmp;
+  goto [$link];
+
+@ An exhausted pool answers zero, the no-frame value.
+
+@<Report an exhausted pool@>=
+frameTakeNone:
+  $frame = 0;
+  goto [$link];
+
+@ The machine expects the top-level tables of all segments to lie one after
+another, in segment order, starting at the frame named in |rV|; that is how
+{\tt mmix-pipe.w} computes their addresses. So a process's {\it page-table
+root\/}@^page-table root@> must be physically adjacent frames, three of them,
+|PT_ROOT_FRAMES|. With the segment boundaries NNIX puts in |rV|, 2 in the
+field |b[1]| and 3 in |b[2]|, frame |r| of the root is segment~0's
+first-level table, covering the addresses below 8~MB; frame |r+1| is
+segment~0's directory for addresses from 8~MB up; and frame |r+2| is
+segment~1's table, which maps the register stack.
+{\it Page tables\/} finds the directory at |r + PAGE_SIZE| and segment 1's
+table at |r + RS_SEG_ROOT_OFF|. |FrameAllocPtRoot| finds the lowest index |i|
+at which frames |i| through |i+2| are all free, takes them with one holder
+each, and returns the address of frame |i|, or zero if no such run is left.
+
+@<Procedures@>=
+def FrameAllocPtRoot() -> $phys:
+  register $idx, $end, $word, $bit, $addr, $bits, $mask;
+  register $one, $tmp, $k, $cur, $base, $n;
+  register $run, $next, $allOnes, $zero;
+
+  @<Scan for the first run of PT_ROOT_FRAMES free frames@>
+  @<Mark the run taken and return its first frame@>
+  @<Move the run scan to the next word, or report that no run is left@>
+end
+
+@ We search a word at a time, so that a nearly full pool costs one pass over
+2048 words and not a test of every frame. The complement of a word has its
+free frames as set bits. Shifting that pattern down one place and ANDing it
+back in, twice, leaves bit |i| set exactly when frames |i|, |i+1| and |i+2|
+are all free. Each shift brings the next word's lowest free bit in at the top,
+so a run that straddles two words is found too; past the last word nothing
+comes in.
+
+The lowest bit left standing is the first frame of the lowest run, and we read
+off its index much as |FrameAlloc| does: the bits below the lowest set bit of
+|x| are |(x - 1) andn x|, and |sadd| counts them. A run must also end inside
+the pool, so its first frame must lie below |USER_FRAME_POOL_COUNT - 2|, the
+bound |$end|. Runs are found in increasing order, so the first one past that
+bound means there is none.
+
+@<Scan for the first run of PT_ROOT_FRAMES free frames@>=
+  $one = 1;
+  $zero = 0;
+  $allOnes = #FFFFFFFFFFFFFFFF;
+  $base = &FrameBitmap;
+  $n = PT_ROOT_FRAMES;
+  $word = 0;
+  $end = USER_FRAME_POOL_COUNT - PT_ROOT_FRAMES;
+  $end = $end + 1;
+Loop:
+  $tmp = $word cmp FRAME_BITMAP_OCTAS;
+  goto Fail if $tmp is nonneg;
+  $addr = $word << 3;
+  $addr = $base + $addr;
+  $bits = [$addr].o;
+  $run = $allOnes andn $bits;
+  goto Next if $run is zero;
+
+  # The free frames of the following word, none past the last one.
+  $next = 0;
+  $tmp = $word + 1;
+  $tmp = $tmp cmp FRAME_BITMAP_OCTAS;
+  goto HaveNext if $tmp is nonneg;
+  $next = [$addr + 8].o;
+  $next = $allOnes andn $next;
+HaveNext:
+
+  $cur = $run;
+  $k = 1;
+SlideLoop:
+  $tmp = $k cmp $n;
+  goto SlideDone if $tmp is nonneg;
+  $cur = $cur >>u 1;
+  $tmp = $next <<u 63;
+  $cur = $cur | $tmp;
+  $next = $next >>u 1;
+  $run = $run & $cur;
+  $k = $k + 1;
+  goto SlideLoop;
+SlideDone:
+  goto Next if $run is zero;
+
+  $tmp = $run - 1;
+  $tmp = $tmp andn $run;
+  $bit = $tmp sadd $zero;
+  $idx = $word << 6;
+  $idx = $idx + $bit;
+  $tmp = $idx cmp $end;
+  goto Fail if $tmp is nonneg;
+
+@ We set the three bits one at a time, each with a fresh load of its word, so
+that frames in the same word and frames in two adjacent words are handled
+alike. Each frame of the root starts with one holder, the process that owns
+it.
+
+@<Mark the run taken and return its first frame@>=
+  $k = 0;
+MarkLoop:
+  $tmp = $k cmp $n;
+  goto MarkDone if $tmp is nonneg;
+  $cur = $idx + $k;
+  $word = $cur >> 6;
+  $bit = $cur & #3F;
+  $word = $word << 3;
+  $addr = $base + $word;
+  $bits = [$addr].o;
+  $mask = $one << $bit;
+  $bits = $bits | $mask;
+  [$addr].o = $bits;
+  $tmp = call FrameRefAddr($cur);
+  [$tmp].wu = $one;
+  $k = $k + 1;
+  goto MarkLoop;
+MarkDone:
+  $tmp = $idx << PAGE_BITS;
+  $phys = USER_FRAME_POOL_PHYS_BASE + $tmp;
+  return $phys;
+
+@ A word with no run sends the scan on to the next word, and a scan that runs
+out of words, or of room in the pool, returns zero.
+
+@<Move the run scan to the next word, or report that no run is left@>=
+Next:
+  $word = $word + 1;
+  goto Loop;
+Fail:
+  $phys = 0;
+  return $phys;
+
+@ |FrameFree| drops one holder of the frame at physical address |$phys|, which
+must be page-aligned. When the last holder goes, the frame returns to the
+pool. An address outside the pool is ignored, by the rule that also governs
+|FrameIncRef| below: frames outside the pool have no bit and no count.
+
+@<Procedures@>=
+def FrameFree($phys):
+  register $addr, $bits, $idx, $word, $bit, $mask, $one;
+  register $tmp, $refAddr, $rc;
+  register $wordIdx, $curAddr, $cur;
+
+  @<Ignore a phys outside the frame pool@>
+  @<Drop one holder, keeping a frame that is still shared@>
+  @<Return the frame to the pool@>
+  @<Pull the next-fit cursor back to the freed word@>
+end
+
+@ A process may hold frames that lie outside the pool, such as the initial
+register stack |FIRST_RS_PHYS| at |#6000| or the static page table at
+|#10000|, and the code that releases a process's frames passes them here like
+any other. Without this check such an address would give a bit index far
+outside the bitmap, and clearing it would corrupt unrelated memory.
+
+@<Ignore a phys outside the frame pool@>=
+  $idx = call FrameIndex($phys);
+  goto Skip if $idx is neg;
+
+@ A frame whose count is above 1 is still shared; we take one away and leave
+the frame taken. A count of 1 means the last holder is letting go. A count of
+0 means a frame freed twice, or one never counted, and we free it anyway
+rather than let the count wrap to |#FFFF|, which would keep the frame from the
+pool for good.
+
+@<Drop one holder, keeping a frame that is still shared@>=
+  $refAddr = call FrameRefAddr($idx);
+  $rc = [$refAddr].wu;
+  $tmp = $rc cmp 1;
+  goto ActualFree if $tmp is nonpos;
+  $rc = $rc - 1;
+  [$refAddr].wu = $rc;
+  goto Skip;
+
+@ Returning the frame sets its count to 0 and clears its bit, which is bit
+|idx & 63| of word |idx >> 6|.
+
+@<Return the frame to the pool@>=
+ActualFree:
+  $one = 0;
+  [$refAddr].wu = $one;
+  $wordIdx = $idx >> 6;
+  $bit = $idx & #3F;
+  $one = 1;
+  $mask = $one << $bit;
+
+  $addr = &FrameBitmap;
+  $word = $wordIdx << 3;
+  $addr = $addr + $word;
+  $bits = [$addr].o;
+  $bits = $bits andn $mask;
+  [$addr].o = $bits;
+
+@ If the cursor lies above the freed frame's word, we move it back to that
+word, so the next search finds the frame at once and low frames are used
+first. A shared frame and an address outside the pool reach |Skip| directly
+and leave the cursor alone.
+
+@<Pull the next-fit cursor back to the freed word@>=
+  $curAddr = &FrameAllocCursorWord;
+  $cur = [$curAddr].o;
+  $tmp = $wordIdx cmp $cur;
+  goto Skip if $tmp is nonneg;
+  [$curAddr].o = $wordIdx;
+Skip:
+  return;
+
+@ |FrameIncRef| adds one holder to the frame at |$phys|. A fork calls it for
+each page it shares between parent and child. An address outside the pool is
+ignored, as in |FrameFree|.
+
+@<Procedures@>=
+def FrameIncRef($phys):
+  register $idx, $refAddr, $rc;
+
+  $idx = call FrameIndex($phys);
+  goto Skip if $idx is neg;
+  $refAddr = call FrameRefAddr($idx);
+  $rc = [$refAddr].wu;
+  $rc = $rc + 1;
+  [$refAddr].wu = $rc;
+  Skip:
+  return;
+end
+
+@ The kernel reaches a frame's contents through the kernel window. Setting the
+sign bit of a physical address gives an address that bypasses translation, so
+ordinary loads and stores reach the frame without mapping it anywhere. The
+frame at |#18C000| is read and written at |#800000000018C000|. |KERNEL_WINDOW|
+is that sign bit, and |FrameKernelAddr| makes the one OR.
+
+@<Constants@>=
+const KERNEL_WINDOW = #8000000000000000;
+
+@<Procedures@>=
+def FrameKernelAddr($phys) -> $kvaddr:
+  register $mask;
+  $mask = KERNEL_WINDOW;
+  $kvaddr = $phys | $mask;
+  return $kvaddr;
+end
+
+@ Fresh frames are cleared and shared frames are copied, a page at a time, in
+many places of the kernel. |MemZeroOctas($addr, $len)| zeroes |$len| bytes
+from |$addr| one octa at a time, and |MemCopyOctas($dst, $src, $len)| copies
+|$len| bytes from |$src| to |$dst| the same way, working upward, so the two
+regions must not overlap. |$len| must be a multiple of 8; every caller passes
+a page or another whole number of octas.
+
+@<Procedures@>=
+def MemZeroOctas($addr, $len):
+  register $end, $zero, $tmp;
+  $end = $addr + $len;
+  $zero = 0;
+  Loop:
+  $tmp = $addr cmp $end;
+  goto Done if $tmp is nonneg;
+  [$addr].o = $zero;
+  $addr = $addr + 8;
+  goto Loop;
+  Done:
+  return;
+end
+
+def MemCopyOctas($dst, $src, $len):
+  register $end, $word, $tmp;
+  $end = $src + $len;
+  Loop:
+  $tmp = $src cmp $end;
+  goto Done if $tmp is nonneg;
+  $word = [$src].o;
+  [$dst].o = $word;
+  $src = $src + 8;
+  $dst = $dst + 8;
+  goto Loop;
+  Done:
+  return;
+end

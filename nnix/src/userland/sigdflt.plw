@@ -1,0 +1,130 @@
+@* sigdflt — a signal no handler catches ends the process.
+
+The |signal-default-action| smoke's program. The parent makes a pipe and
+forks three children:
+
+\item{A.} reads the empty pipe and waits;
+\item{B.} spins without ever calling the kernel;
+\item{C.} sets |SIG_IGN| and reads the pipe too.
+
+The parent sends |SIG_USR| to A and waits for it: the signal ends A's read,
+and the default action ends A. It sends |SIG_USR| to C, which ignores it,
+then writes one byte into the pipe; C, the only reader left, takes it, prints
+a line and exits normally. Last it sends |SIG_USR| to B, which a timer
+interrupt delivers, and waits for it. The parent prints a line, and halts the
+machine, so that B's exit status, $128+10$, is the last one the kernel
+recorded. A child that the signal fails to end prints a line with a question
+mark, or never ends at all.
+
+@<Program@>=
+@<Declare sigdflt constants@>
+data $DataBase:
+  @<Reserve sigdflt static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, DF_SIM_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-file.plw";
+include "lib/stdlib-proc.plw";
+@<Define sigdflt procedures@>
+
+@ @<Declare sigdflt constants@>=
+const DF_SIM_HALT  = 0;
+const DF_SIG_USR   = 10;
+const DF_SLEEP     = 3;
+
+@<Reserve sigdflt static data@>=
+octa DfRfd 0;
+octa DfWfd 0;
+octa DfBuf 0;
+byte DfByte "c", 0;
+byte DfOk "dflt ok", 10, 0;
+byte DfIgn "ign  ok", 10, 0;
+byte DfBadA "A  ?   ", 10, 0;
+byte DfBadB "B  ?   ", 10, 0;
+byte DfBadC "C  ?   ", 10, 0;
+
+@ Each child is a procedure that never returns.
+
+@<Define sigdflt procedures@>=
+def DfReader():
+  register $rfd, $n;
+  $rfd = [&DfRfd].o;
+  $n = call StdlibFile_Read($rfd, &DfBuf, 1);
+  call StdlibCore_Puts(&DfBadA, len DfBadA);
+  call StdlibCore_Exit(1);
+  return;
+end
+
+def DfSpinner():
+  register $i;
+  $i = 0;
+  Spin:
+  $i = $i + 1;
+  goto Spin;
+  return;
+end
+
+def DfIgnorer():
+  register $rfd, $n, $tmp;
+  $tmp = call StdlibProc_Signal(SIG_IGN);
+  $rfd = [&DfRfd].o;
+  $n = call StdlibFile_Read($rfd, &DfBuf, 1);
+  $tmp = $n cmp 1;
+  goto Bad if $tmp is nonzero;
+  call StdlibCore_Puts(&DfIgn, len DfIgn);
+  call StdlibCore_Exit(0);
+  return;
+  Bad:
+  call StdlibCore_Puts(&DfBadC, len DfBadC);
+  call StdlibCore_Exit(1);
+  return;
+end
+
+@ The parent waits for each child by its pid, and sleeps first so that each
+reader is waiting, and the ignoring child has set |SIG_IGN|, before its
+signal comes.
+
+@<Define sigdflt procedures@>=
+def ProgramMain():
+  register $a, $b, $c, $n, $tmp;
+
+  call StdlibFile_Pipe(&DfRfd);
+  $a = call StdlibProc_Fork();
+  goto ChildA if $a is zero;
+  $b = call StdlibProc_Fork();
+  goto ChildB if $b is zero;
+  $c = call StdlibProc_Fork();
+  goto ChildC if $c is zero;
+
+  call StdlibProc_Sleep(DF_SLEEP);
+  $n = call StdlibProc_Kill($a, DF_SIG_USR);
+  $n = call StdlibProc_Waitpid($a, 0);
+
+  $n = call StdlibProc_Kill($c, DF_SIG_USR);
+  call StdlibProc_Sleep(DF_SLEEP);
+  $tmp = [&DfWfd].o;
+  call StdlibFile_Write($tmp, &DfByte, 1);
+  $n = call StdlibProc_Waitpid($c, 0);
+
+  $n = call StdlibProc_Kill($b, DF_SIG_USR);
+  $n = call StdlibProc_Waitpid($b, 0);
+
+  call StdlibCore_Puts(&DfOk, len DfOk);
+  call StdlibProc_Halt();
+  return;
+
+  ChildA:
+  call DfReader();
+  return;
+  ChildB:
+  call DfSpinner();
+  call StdlibCore_Puts(&DfBadB, len DfBadB);
+  call StdlibCore_Exit(1);
+  return;
+  ChildC:
+  call DfIgnorer();
+  return;
+end
