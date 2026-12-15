@@ -28,4 +28,5 @@ const WriteNnixmoBlobAddr = #FFFFFFFF8F046000;
 const MallocTestNnixmoBlobAddr = #FFFFFFFF8F04B000;
 const AsmNnixmoBlobAddr = #FFFFFFFF8F050000;
 const TangleNnixmoBlobAddr = #FFFFFFFF8F059000;
-const UserlandBlobArenaLimit = #FFFFFFFF8F060000;
+const RsUnsaveNnixmoBlobAddr = #FFFFFFFF8F060000;
+const UserlandBlobArenaLimit = #FFFFFFFF8F061000;

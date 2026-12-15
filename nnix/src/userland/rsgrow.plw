@@ -4,10 +4,12 @@
 register stack must grow.
 A process starts with one page of register stack, which ends at
 |#2000000000006000|. As the recursion deepens, |PUSHJ| spills registers
-upward through that page, and the first spill past its end faults; the
-kernel maps a fresh page there and lets the spill run again, as {\it Step
-one: growing the user register stack\/} describes. The program never learns
-that anything happened.
+upward through that page. A call that would take the stack past its
+ceiling, half a page before the end of what is mapped, traps before it
+happens; the kernel maps the next page, raises the ceiling and lets the call
+run, as {\it Growing the
+user register stack\/} describes. The program never learns that anything
+happened.
 
 |Sum(n)| is |n + Sum(n-1)|, and |Sum(0)| is 0, so |Sum(n)| is $n(n+1)/2$;
 |Sum(300)| is 45150. Each frame keeps several locals alive across its
@@ -17,8 +19,8 @@ call returns, so a register lost on its way out to memory and back is caught
 where it happens. The deepest frame makes a system call, whose entry saves
 the whole register ring at rS. The program runs |Sum| for every fourth depth
 from 300 to 412, a little more than one page's worth of frames, so several of
-those saves start close enough to the end of the highest mapped page to need
-the next one.
+those saves start close to the stack ceiling and run past it, into the
+reserve the machine keeps between the ceiling and the top of the bounds.
 
 After the last recursion unwinds, the program writes |Y| and exits with
 status |EXIT_OK|, 42, if the sums and locals still agree with their expected

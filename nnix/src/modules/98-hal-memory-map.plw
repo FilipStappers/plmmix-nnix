@@ -48,9 +48,8 @@ name&\rm address&size&what lives there\cr
 |SyscallGatesAddr|&90020D00&356&the system-call gate tables\cr
 |SchedWeightTableAddr|&90021000&320&the nice-to-weight table\cr
 |SchedHeapAddr|&90022000&8 KB&the scheduler's heap\cr
-|ForkFieldListsAddr|&90025000&208&the fields a fork copies and clears\cr
+|ForkFieldListsAddr|&90025000&216&the fields a fork copies and clears\cr
 |FsKindsAddr|&90025100&520&the descriptor kinds' procedures\cr
-|DtRsScratchAddr|&9002FF60&104&the register-stack repair's scratch\cr
 |SwitchCellsAddr|&9002FFC8&16&the running context's kind and window\cr
 |SleeperIdlingAddr|&9002FFD8&8&whether the kernel idles for sleepers\cr
 |SyscallReturnCellsAddr|&9002FFE0&16&the mask and rXX of a call's return\cr
@@ -130,7 +129,6 @@ const SchedWeightTableAddr   = #FFFFFFFF90021000;
 const SchedHeapAddr          = #FFFFFFFF90022000;
 const ForkFieldListsAddr     = #FFFFFFFF90025000;
 const FsKindsAddr            = #FFFFFFFF90025100;
-const DtRsScratchAddr        = #FFFFFFFF9002FF60;
 const SwitchCellsAddr        = #FFFFFFFF9002FFC8;
 const SleeperIdlingAddr      = #FFFFFFFF9002FFD8;
 const SyscallReturnCellsAddr = #FFFFFFFF9002FFE0;
@@ -206,18 +204,6 @@ const FirstRsKernelAddr = #8000000000006000;
 const UserStartRsVaddr = #2000000000004768;
 const USER_RS_GROW_LO = #2000000000006000;
 const USER_RS_GROW_HI = #2000000000086000;
-
-@ While the repair of a growth fault works ({\it Growing the user register
-stack\/}), it points rC at a continuation page of its own, |RS_CATCH_PHYS|.
-That is the physical page at |#18000|, which nothing else uses.
-|RS_CATCH_TRANS| is the value rC takes: the page with read and write
-permission, in the form of a translation-cache entry. |RsCatchKernelAddr| is
-the page's kernel-window alias.
-
-@<Constants@>=
-const RS_CATCH_PHYS = #0000000000018000;
-const RS_CATCH_TRANS = #0000000000018006;
-const RsCatchKernelAddr = #8000000000018000;
 
 @ |FORK_ICACHE_SCRATCH_VADDR| is the page, 7~MB into segment~1, through which
 a fork primes the instruction cache for the child's code frames ({\it

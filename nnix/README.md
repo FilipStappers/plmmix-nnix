@@ -55,6 +55,9 @@ and `/weave`.
     toolchain/          plmmix-tangle.o, plmmix-compiler.o: the golden
                         PL/MMIX toolchain as MMIX objects, executed by
                         Knuth's mmix simulator
+    tests/stackbounds/  edge tests for the register-stack bounds in rC,
+                        run on the bare simulator (Python 3; see the
+                        top-level README of this branch)
     src/
       kernel-modules.txt  concatenation manifest for build-kernel.sh
       modules/            the kernel, one literate module per subsystem

@@ -31,15 +31,15 @@ interval timer running out. All of them arrive at |DynTrapHandler| through
 sets one bit per cause. More than one bit can be set at once; a keystroke
 and a timer tick can arrive together.
 
-The handler runs seven steps in order. It repairs a register-stack growth
-fault, enters the kernel, repairs a page fault, drains input and runs the
-timer tick, each of the middle three doing nothing if its own bits of rQ are
-clear; then it judges whatever is left, and returns:
+The handler runs seven steps in order. It enters the kernel, grows the
+register stack, repairs a page fault, drains input and runs the timer tick,
+each of the middle four doing nothing if its own bits of rQ are clear; then
+it judges whatever is left, and returns:
 
 @<Procedures@>=
 def DynTrapHandler():
-  @<Repair a register-stack growth fault in place@>
   @<Enter the kernel@>
+  @<Grow the register stack at its ceiling@>
   @<Repair a copy-on-write or zero-fill page fault@>
   @<Drain the keyboard and the input device@>
   @<Run the timer tick@>
@@ -105,372 +105,133 @@ octa TrapCause 0;
 
 @* Growing the user register stack.
 
-As a call chain deepens, |PUSHJ| spills the oldest registers to memory at rS,
-climbing the user register stack in segment~1. When the spill crosses onto a
-page nothing has mapped yet, it takes a protection fault. This case has to be
-handled before anything else, because the entry dance begins with a |SAVE|,
-and a |SAVE| would write the process's registers to that same unmapped page.
-Inside the handler rK is zero, so the hardware does not trap on those stores.
-It drops them and only latches a bit in rQ, and the registers would be lost
-without a trace. So the repair runs ahead of the dance and obeys the call rule
-in its strictest form: no |PUSHJ|, no |SAVE|, only loads, stores and
-arithmetic.
+As a call chain deepens, each |PUSHJ| moves the register stack's offset rO
+up, and the oldest registers are spilled to memory below it, climbing the
+user register stack in segment~1. The machine keeps the stack inside the
+{\it stack bounds\/} in rC: an address~$u$, a multiple of 8192, with the
+number of pages less one in its low 13 bits, so that the {\it floor\/} lies
+that many pages and one more below~$u$. The kernel promises that everything from the floor up to~$u$ is
+mapped. The machine stops rO 2160 bytes short of~$u$, at the {\it ceiling},
+because above rO a trap's entry |SAVE| may write the local registers, their
+count, the global registers and thirteen special registers: since there are
+never more local registers than the global threshold allows, at most 270
+octas, however large the machine's register ring. A |PUSHJ|, |PUSHGO| or
+|SAVE| that would take rO past the ceiling does not happen. Instead the bit
+|STACK_LIMIT_BIT| goes to rQ, and the instruction is interrupted before it
+has done anything, so that |RESUME| runs it again.
 
-An example fixes the numbers. A user process starts with rS at
-|#2000000000004768|, and its bootstrap stack page ends at |#2000000000006000|.
-The spill that first reaches that address faults. That address is
-|USER_RS_GROW_LO|, the bottom of the growth window, so the repair maps a fresh
-frame there and lets the spill run again. The recursion never learns anything
-happened. The window runs 64 pages up to |USER_RS_GROW_HI|, room for about
-65536 spilled registers. A fault above it, still in segment~1, is a runaway
-recursion, and the process is killed. That too must happen here: letting the
-fault reach the entry dance would drop the |SAVE| exactly as described above,
-and the process would later be resumed with registers that were never saved.
+The floor guards the other end. A |POP| that would refill registers from
+below it is stopped the same way, and so is an |UNSAVE| whose saved context
+lies outside the bounds. A program does that only by popping more than it
+pushed or by making up a context of its own; its stack would leave the
+memory the kernel promised, and the next trap's entry |SAVE| would write
+where nothing is mapped. Such a program is killed.
 
-@<Repair a register-stack growth fault in place@>=
-register $mapped = $1;
-@<Leave unless rQ shows a protection fault@>
-@<Catch the repair's own spills on a page of ours@>
-@<Stash |$0| to |$12| in |DtRsScratch|@>
-@<Leave unless the address lies in the growth window@>
-$mapped = &RsMapPage;
-goto [$mapped];
-goto RsRestoreFall if $mapped is zero;
-@<Re-run the faulting spill@>
-@<Kill a process whose register stack overflowed the window@>
-RsRestoreFall:
-@<Restore |$0| to |$12| from |DtRsScratch|@>
-NormalEntry:
+The bounds are what make the trap harmless. A trap does not switch register
+stacks, so the handler starts on the interrupted program's stack, and its
+first act, the |SAVE| of the entry, writes the register stack out. Inside
+the handler rK is zero, nothing is stopped, and the |SAVE| lands between the
+floor and~$u$. So the entry needs no care at all, and the growth is an
+ordinary step after it, free to call.
 
-@ Every timer tick and keystroke passes through here first, so the common case
-must cost almost nothing. Three instructions isolate the r, w and x protection
-bits of rQ (bits 37 to 39), and if none is set we go straight to the entry
-dance. They use only |$255|, which is free at trap entry: the user's own
-|$255| is waiting in rBB, and |RESUME| puts it back.
-
-@<Leave unless rQ shows a protection fault@>=
-$255 = $rQ;
-$255 = $255 << 24;
-$255 = $255 >> 61;
-goto NormalEntry if $255 is zero;
-
-@ The repair needs working registers, and they do not come free. A spill fault
-means the register ring is full, so every register the repair writes above the
-process's rL pushes one more of the process's oldest registers out to rS, and
-rS is the start of the very page that is missing. Those stores would be
-dropped like the |SAVE|'s, and the registers lost: with rL at 2, eleven of
-them would go, a return address among them. The machine has a provision for
-this case. A spill that finds its page unwritable is sent instead to the {\it
-continuation page\/} that rC names, at the same offset within the page. So for
-the length of the repair rC names a page of our own, |RS_CATCH_PHYS|, and once
-the frame is mapped we copy what landed there into it. Every way out of the
-repair puts rC back to zero, so that a spill by the process itself still
-faults.
-
-@<Catch the repair's own spills on a page of ours@>=
-$255 = RS_CATCH_TRANS;
-$rC = $255;
-
-@ The interrupted process's |$0| to |$12| are still live, so before the repair
-uses them we park them in |DtRsScratch|, with |$255| as the moving pointer.
-
-@<Stash |$0| to |$12| in |DtRsScratch|@>=
-$255 = &DtRsScratch;
-[$255].o = $0;
-$255 = $255 + 8;
-[$255].o = $1;
-$255 = $255 + 8;
-[$255].o = $2;
-$255 = $255 + 8;
-[$255].o = $3;
-$255 = $255 + 8;
-[$255].o = $4;
-$255 = $255 + 8;
-[$255].o = $5;
-$255 = $255 + 8;
-[$255].o = $6;
-$255 = $255 + 8;
-[$255].o = $7;
-$255 = $255 + 8;
-[$255].o = $8;
-$255 = $255 + 8;
-[$255].o = $9;
-$255 = $255 + 8;
-[$255].o = $10;
-$255 = $255 + 8;
-[$255].o = $11;
-$255 = $255 + 8;
-[$255].o = $12;
-
-@ |DtRsScratch| has room for those thirteen octabytes.
-
-@<Kernel data@>=
-loc DtRsScratchAddr;
-octa DtRsScratch 0;
-reserve 96;
-
-@ The faulting address is in rYY. Anything below |USER_RS_GROW_LO| is not
-ours, and we restore the scratch registers and go on to the entry dance as if
-nothing had happened. An address at or above |USER_RS_GROW_HI| goes to the
-overflow check at the end of this step. An address inside the window goes to
-|RsMapPage|, described next, which maps its page. That fails only when the
-frame pool is exhausted, and then we give up and let the fault be judged with
-the others that nothing repaired.
-
-@<Leave unless the address lies in the growth window@>=
-register $cause = $0;
-register $fault_addr = $0;
-register $test = $1;
-$cause = $rQ;
-$test = PROT_FAULT_MASK;
-$test = $cause & $test;
-goto RsRestoreFall if $test is zero;
-$fault_addr = $rYY;
-$test = USER_RS_GROW_LO;
-$test = $fault_addr cmp $test;
-goto RsRestoreFall if $test is neg;
-$test = USER_RS_GROW_HI;
-$test = $fault_addr cmp $test;
-goto RsOverflow if $test is nonneg;
-
-@ |PROT_FAULT_MASK| picks the three protection bits out of rQ.
+An example fixes the numbers. A user process starts with rO at
+|#2000000000004768|, in the page from |#2000000000004000| to
+|USER_RS_GROW_LO|, and its bounds |RS_BOUNDS_INIT| are that one page. The
+call that would first take rO past |USER_RS_GROW_LO| less 2160 bytes traps.
+We map the page at~$u$, add it to the bounds and resume; the recursion never
+learns anything happened. The window runs 64 pages up to |USER_RS_GROW_HI|,
+room for about 65536 registers. When the page to map would lie at or above
+it, the recursion has run away, and the process is killed like one that made
+an illegal access.
 
 @<Constants@>=
-const PROT_FAULT_MASK = #E000000000;
+const RS_BOUNDS_INIT = USER_RS_GROW_LO;
+const RS_BOUNDS_COUNT_MASK = #1FFF;
+const STACK_RESERVE = 2160;
+const STACK_LIMIT_BIT = #80;
+const POP_OPCODE = #F8;
+const UNSAVE_OPCODE = #FB;
 
-@ The mapping itself is a subroutine, because the entry needs it too, to make
-room for its |SAVE|. It cannot be a procedure, since a |PUSHJ| would break the
-call rule. So it is a stretch of code entered with |GO|, the machine's plain
-jump-and-link, which leaves the return address in |$255| and touches no
-register window. |RsMapPage| takes an address in the growth window in |$0|,
-its |$addr|, and makes sure its page is mapped. A page that is already there
-only has its stale translation flushed. A missing one gets a fresh frame,
-cleared, entered in the page table and flushed, with the caller's caught
-spills copied in. On return |$1| is 1, or 0 if no frame was free, and |$2| to
-|$12| are spent. In PL/MMIX the |GO| is written |goto [$mapped]|, with the
-target's address in |$mapped|, which is |$1|, and control comes back to the
-line after it, with the answer in the same register. The return address moves
-at once to |$link|, which is |$10|, since |$255| does not survive the code
-below, and the return is |goto [$link]|.
+@ The growth itself is |RsBoundsGrow|, below, which the delivery of a signal
+uses too ({\it Processes\/}). When it cannot add a page, the process is
+killed.
+
+@<Grow the register stack at its ceiling@>=
+register $fault_addr = $0;
+$trap_tmp = $trap_word & STACK_LIMIT_BIT;
+goto RsGrowDone if $trap_tmp is zero;
+@<Kill a process whose stack would leave its bounds@>
+$trap_tmp = call RsBoundsGrow();
+goto FaultKillProc if $trap_tmp is zero;
+@<Leave unless another cause is pending@>
+RsGrowDone:
+
+@ Which end was reached shows in the instruction that was stopped, whose
+opcode is the top byte of rXX's low half: only |POP| and |UNSAVE| reach the
+floor. An |UNSAVE| above the ceiling is killed as well, since a program that
+wants a second register stack must keep it inside its bounds.
+
+@<Kill a process whose stack would leave its bounds@>=
+$fault_addr = $rXX;
+$trap_tmp = 24;
+$fault_addr = $fault_addr >>u $trap_tmp;
+$fault_addr = $fault_addr & #FF;
+$trap_tmp = $fault_addr cmp POP_OPCODE;
+goto FaultKillProc if $trap_tmp is zero;
+$trap_tmp = $fault_addr cmp UNSAVE_OPCODE;
+goto FaultKillProc if $trap_tmp is zero;
+
+@ |RsBoundsGrow| adds the page at~$u$ to the bounds of the current process,
+raising~$u$ by a page and the count by one, and answers 1; it answers 0 when
+the page would lie at or above |USER_RS_GROW_HI| or no frame is left for it.
+The pages of the window are registered as zero-fill ({\it Processes\/}), so
+|VmZeroFillFault| backs the page. It declines a page that is mapped already,
+since an ordinary load or store may have touched it first; then we look the
+page up, and the bounds simply move on. The bounds belong to the process, so
+they go to the PCB as well as to rC, and the switch to a process puts them
+back ({\it Processes\/}). The window has 64 pages, so the count never comes
+near the 8192 pages that its 13 bits allow.
 
 @<Procedures@>=
-code:
-  register $addr = $0;
-  register $take = $1;
-  register $mapped = $1;
-  register $frame = $2;
-  register $pte = $6;
-  register $link = $10;
-  RsMapPage:
-  $link = $255;
-  @<Find the page's entry through |rV|@>
-  $pte = [$pte_addr].o;
-  goto rsMapFlush if $pte is nonzero;
-  $take = &FrameTake;
-  goto [$take];
-  goto rsMapNone if $take is zero;
-  $frame = $take;
-  @<Clear the frame@>
-  @<Write the page-table entry@>
-  @<Copy the caught spills into the frame@>
-  rsMapFlush:
-  @<Flush the stale translation@>
-  $mapped = 1;
-  goto [$link];
-  rsMapNone:
-  $mapped = 0;
-  goto [$link];
+def RsBoundsGrow() -> $ok:
+  register $u, $t;
+  $ok = 0;
+  $u = $rC;
+  $t = RS_BOUNDS_COUNT_MASK;
+  $u = $u andn $t;
+  $t = USER_RS_GROW_HI;
+  $t = $u cmp $t;
+  goto Done if $t is nonneg;
+  $t = call VmZeroFillFault($u);
+  goto Raise if $t is nonzero;
+  $t = call VmLookupPte($u);
+  goto Done if $t is zero;
+  Raise:
+  $u = $rC;
+  $u = $u + PAGE_SIZE;
+  $u = $u + 1;
+  $rC = $u;
+  $ok = 1;
+  $t = [&CurrentPid].o;
+  goto Done if $t is neg;
+  $t = call ProcessPcbAddr($t);
+  $t = $t + PCB_RS_BOUNDS_OFF;
+  [$t].o = $u;
+  Done:
+  return $ok;
 end
 
-@ The page belongs to the running process, so its table is the one the
-machine walks, and |rV| says where it is. The root field of |rV|, selected by
-|RV_ROOT_MASK|, holds the root's physical address already in position, and
-the |n| field holds the ASN. The
-register stack lives in segment~1, whose table sits |RS_SEG_ROOT_OFF| above
-the root. Every caller has confined the address to the growth window, inside
-segment~1, so we add the offset unconditionally, and the segment bits shift
-out of the slot index by themselves. The entry's address goes to |$pte_addr|
-and the ASN to |$asn|, which are |$11| and |$12|, where |FrameTake| leaves
-them alone. A nonzero entry means the page is mapped already.
+@ The call may have clobbered |$trap_word|, so we reload it, and take the
+bounds bit out of it and of |TrapCause|. If nothing else is pending we resume
+at once; otherwise the remaining steps see the rest.
 
-@<Find the page's entry through |rV|@>=
-register $rv_word = $3;
-register $tmp = $4;
-register $slot = $6;
-register $pte_addr = $11;
-register $asn = $12;
-$rv_word = $rV;
-$asn = ASN_MASK;
-$asn = $rv_word & $asn;
-$tmp = RV_ROOT_MASK;
-$pte_addr = $rv_word & $tmp;
-$tmp = KERNEL_WINDOW;
-$pte_addr = $pte_addr | $tmp;
-$pte_addr = $pte_addr + RS_SEG_ROOT_OFF;
-$slot = $addr >> PAGE_BITS;
-$slot = $slot & PT_MASK;
-$slot = $slot << 3;
-$pte_addr = $pte_addr + $slot;
-
-@ The frame comes from |FrameTake|, with one holder, its address in |$frame|.
-A frame fresh from the pool still holds whatever its last owner left in it,
-and the process can read every word of its register-stack page with an
-ordinary load, not only the words a spill writes. So we clear the whole frame
-through its kernel-window alias before it is mapped.
-
-@<Clear the frame@>=
-register $ptr = $3;
-register $end = $4;
-register $zero = $6;
-register $test = $1;
-$ptr = KERNEL_WINDOW;
-$ptr = $frame | $ptr;
-$end = PAGE_SIZE;
-$end = $ptr + $end;
-$zero = 0;
-rsMapZeroLoop:
-[$ptr].o = $zero;
-$ptr = $ptr + 8;
-$test = $ptr cmp $end;
-goto rsMapZeroLoop if $test is neg;
-
-@ The entry itself holds the frame's address, the ASN bits and the
-protection of a register-stack page, read-write without execute.
-
-@<Write the page-table entry@>=
-register $new_pte = $7;
-$new_pte = $frame | $asn;
-$new_pte = $new_pte | PTE_PROT_RW_NOEXEC;
-[$pte_addr].o = $new_pte;
-@<Smoke hook: count a register-stack growth page@>
-
-@ The spills the caller caused went out one octa at a time from where rS
-stood when it began, so on a page that was missing they fill the words from
-its start up to the current rS. We copy that stretch of the continuation page
-into the frame, clearing it behind us so that the next repair finds the page
-empty. If rS still lies below the page, nothing spilled and nothing is
-copied; the stretch never runs past the page's end.
-
-@<Copy the caught spills into the frame@>=
-register $left = $3;
-register $src = $4;
-register $dst = $5;
-register $word = $7;
-$left = $rS;
-$tmp = PAGE_SIZE - 1;
-$tmp = $addr andn $tmp;
-$left = $left - $tmp;
-$tmp = PAGE_SIZE;
-$test = $left cmp $tmp;
-goto rsCopyFits if $test is neg;
-$left = $tmp;
-rsCopyFits:
-$src = RsCatchKernelAddr;
-$dst = KERNEL_WINDOW;
-$dst = $frame | $dst;
-$zero = 0;
-rsCopyLoop:
-goto rsCopyDone if $left is nonpos;
-$word = [$src].o;
-[$dst].o = $word;
-[$src].o = $zero;
-$src = $src + 8;
-$dst = $dst + 8;
-$left = $left - 8;
-goto rsCopyLoop;
-rsCopyDone:
-
-@ The translation cache may still hold the empty translation that caused the
-fault, and until we flush it a retried spill will not see the entry. The
-flush operand must carry the ASN, or the search misses for any process whose
-ASN bits fall in the cache's tag (|VmLdvtsFlush| has the details).
-
-@<Flush the stale translation@>=
-register $mask = $8;
-register $key = $1;
-register $hit = $5;
-$mask = PAGE_SIZE - 1;
-$key = $addr andn $mask;
-$key = $key | $asn;
-ldvts $hit, $key;
-
-@ To re-run the spill we clear rQ, or the latched protection bits would fire
-again under the resume mask, then put back the user's scratch registers and
-resume. No entry dance has happened, so rO, rS and the user's window are just
-as the fault left them. We resume under |USER_UNMASK|.
-
-@<Re-run the faulting spill@>=
-register $zero = $3;
-$zero = 0;
-$rQ = $zero;
-@<Restore |$0| to |$12| from |DtRsScratch|@>
-$255 = USER_UNMASK;
-resume 1;
-
-@ A fault above the window kills the process, provided it is a wide context
-faulting in segment~1 (below twice |RS_SEG_BASE|, where segment~2 begins);
-anything else goes on to the entry dance. The process's registers are being
-thrown away, so instead of the entry dance we only load the kernel's register
-stack with |UNSAVE|, and never |SAVE| the user's. The kernel is then in the
-same state as after a normal entry, and we finish the entry by hand, through
-|$255|. We record the cause, clear rQ (whose latched fault bit would otherwise
-fire in the next process to run), and stop the interval timer by loading rI
-with |TIMER_PARKED| (see {\it Entering the kernel\/}). The process then
-leaves the same way as one that made an illegal access. rC is cleared first,
-as on every way out of the repair. The entry of either handler comes to
-|RsKill| as well when the process's registers have no room to be saved.
-
-@<Kill a process whose register stack overflowed the window@>=
-RsOverflow:
-$test = RS_SEG_BASE;
-$test = $test + $test;
-$test = $fault_addr cmp $test;
-goto RsRestoreFall if $test is nonneg;
-$test = [&UserWideContextActive].o;
-goto RsRestoreFall if $test is zero;
-RsKill:
-$255 = 0;
-$rC = $255;
-@<Restore the kernel stack root@>
-$255 = $rQ;
-[&TrapCause].o = $255;
-$255 = 0;
-$rQ = $255;
-$255 = TIMER_PARKED;
-$rI = $255;
-goto FaultKillProc;
-
-@ Putting the registers back is also the moment to clear rC again.
-
-@<Restore |$0| to |$12| from |DtRsScratch|@>=
-$255 = 0;
-$rC = $255;
-$255 = &DtRsScratch;
-$0 = [$255].o;
-$255 = $255 + 8;
-$1 = [$255].o;
-$255 = $255 + 8;
-$2 = [$255].o;
-$255 = $255 + 8;
-$3 = [$255].o;
-$255 = $255 + 8;
-$4 = [$255].o;
-$255 = $255 + 8;
-$5 = [$255].o;
-$255 = $255 + 8;
-$6 = [$255].o;
-$255 = $255 + 8;
-$7 = [$255].o;
-$255 = $255 + 8;
-$8 = [$255].o;
-$255 = $255 + 8;
-$9 = [$255].o;
-$255 = $255 + 8;
-$10 = [$255].o;
-$255 = $255 + 8;
-$11 = [$255].o;
-$255 = $255 + 8;
-$12 = [$255].o;
+@<Leave unless another cause is pending@>=
+$state_addr = &TrapCause;
+$trap_word = [$state_addr].o;
+$trap_tmp = STACK_LIMIT_BIT;
+$trap_word = $trap_word andn $trap_tmp;
+[$state_addr].o = $trap_word;
+goto NonTimer if $trap_word is zero;
 
 @* Entering the kernel.
 
@@ -494,7 +255,6 @@ corrupt it.
 $255 = &UserWideContextActive;
 $255 = [$255].o;
 goto SkipEntryDance if $255 is zero;
-@<Make room on the register stack for the |SAVE|@>
 
 save $255;
 [&UserSavedRs].o = $255;
@@ -534,66 +294,6 @@ begin:
   [$255].o = $word;
   unsave $255;
 end
-
-@ The |SAVE| writes upward from rS: the whole register ring, the global
-registers and thirteen special registers. Every one of those stores must find
-its page mapped, or it is dropped as in a growth fault and the process comes
-back later to registers that were never saved. The register stack only grows
-when a spill faults, so the page above the one rS is in is usually missing,
-and a |SAVE| that starts near the end of a page would run into it.
-
-How far can a |SAVE| reach? The ring holds 256 registers, the globals are at
-most the 224 from |$32| up, and with the thirteen specials that makes 493
-octas, 3944 bytes. So if rS lies between 8 and 4096 bytes into its page, the
-|SAVE| ends within that page, and the page is mapped, because a spill has
-already landed in it. That is the common case, and |$255| alone decides it:
-the offset is rS shifted left past the page number and back, and one
-subtraction and one shift test it against the range.
-
-Otherwise the |SAVE| may need the page rS is just entering, or the next one.
-Either way it is the page holding the address |SAVE_REACH| bytes above rS, and
-we let |RsMapPage| make sure it is there. Doing so needs registers, which we
-stash and catch exactly as the growth repair does. If rS is just entering a
-missing page, their own spills are copied into it. An address below the
-growth window lies in the bootstrap page, which is always mapped. An address
-above the window leaves no room to save the process at all, so the process is
-killed, like a recursion that ran out of the window. So is a process for which
-no frame is left.
-
-@<Constants@>=
-const SAVE_REACH = 4096;
-
-@ The forced-trap handler makes room in the same way, so the jumps to |RsKill|
-name the dynamic handler's label in full.
-
-@<Make room on the register stack for the |SAVE|@>=
-$255 = $rS;
-$255 = $255 <<u 51;
-$255 = $255 >>u 51;
-$255 = $255 - 8;
-$255 = $255 >>u 12;
-goto rsRoomOk if $255 is zero;
-begin:
-  register $reach = $0;
-  register $test = $1;
-  register $mapped = $1;
-  @<Catch the repair's own spills on a page of ours@>
-  @<Stash |$0| to |$12| in |DtRsScratch|@>
-  $reach = $rS;
-  $reach = $reach + SAVE_REACH;
-  $test = USER_RS_GROW_LO;
-  $test = $reach cmp $test;
-  goto rsRoomRestore if $test is neg;
-  $test = USER_RS_GROW_HI;
-  $test = $reach cmp $test;
-  goto DynTrapHandler::RsKill if $test is nonneg;
-  $mapped = &RsMapPage;
-  goto [$mapped];
-  goto DynTrapHandler::RsKill if $mapped is zero;
-  rsRoomRestore:
-  @<Restore |$0| to |$12| from |DtRsScratch|@>
-end
-rsRoomOk:
 
 @ The optional global-register check checksums the saved
 global registers now, so that a matching check on the way out can catch a
@@ -701,6 +401,11 @@ const PW_FAULT_BIT = #4000000000;
 
 @ Any of the three protection bits can be a zero-fill touch, and
 |VmZeroFillFault| decides from the address.
+|PROT_FAULT_MASK| picks those three bits, r, w and x, out of rQ.
+
+@<Constants@>=
+const PROT_FAULT_MASK = #E000000000;
+
 
 @<Back a zero-fill page on first touch@>=
 $state_addr = &ZeroFillRangeCount;

@@ -1,0 +1,46 @@
+@* rsunsave: a register stack that moves.
+
+|rsunsave| tries the two ways a program can move its register stack with
+|UNSAVE|. First it saves its registers and unsaves them again at once, the way
+a coroutine switch begins and ends, and leaves a mark in memory to show that
+it came through. Then it unsaves a context that is not on its stack at all,
+but in its own code. The stack would leave the memory the kernel keeps for
+it, so the machine stops the |UNSAVE| before it does anything, and the
+kernel kills the process with the status of an illegal access
+({\it Growing the user register stack\/}).
+
+Like |rsgrow|, the image is one page of code with no global registers.
+
+@<Program@>=
+@<Declare rsunsave constants@>
+main:
+  call ProgramMain();
+  trap 0, SYS_HALT, 0;
+end
+@<Define rsunsave procedures@>
+
+@<Declare rsunsave constants@>=
+const SYS_HALT = 0;
+const SYS_EXIT = 16;
+const RS_MARK = #5A5A5A5A5A5A5A5A;
+const RS_MARK_ADDR = #2000000000005F00;
+const FORGED_CONTEXT = #800;
+
+@ The mark goes near the top of the first register-stack page, far above
+anything this shallow program pushes. The forged context lies in the code
+page, which the program may read but not write.
+
+@<Define rsunsave procedures@>=
+def ProgramMain():
+  register $mark, $where;
+  save $255;
+  unsave $255;
+  $mark = RS_MARK;
+  $where = RS_MARK_ADDR;
+  [$where].o = $mark;
+  $255 = FORGED_CONTEXT;
+  unsave $255;
+  $255 = 0;
+  trap 1, 0, SYS_EXIT;
+  return;
+end

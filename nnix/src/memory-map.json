@@ -126,14 +126,14 @@
     {
       "name": "ForkFieldLists",
       "base": "0xFFFFFFFF90025000",
-      "size_bytes": 208,
+      "size_bytes": 216,
       "band": "KDATA_ARENA",
       "base_expr": "ForkFieldListsAddr",
-      "size_expr": "(12 + 14) * 8",
+      "size_expr": "(13 + 14) * 8",
       "source_consts": [
         "ForkFieldListsAddr"
       ],
-      "size_note": "The PCB offsets a fork copies (12 octas) and clears (14 octas). Carved from the free #90020000..#9002FF60 KDATA window, past SchedHeap and its count."
+      "size_note": "The PCB offsets a fork copies (13 octas) and clears (14 octas). Carved from the free #90020000..#9002FF60 KDATA window, past SchedHeap and its count."
     },
     {
       "name": "FsKinds",
@@ -501,14 +501,14 @@
     },
     {
       "name": "SchedulerArena",
-      "base": "0xFFFFFFFF9002FF60",
-      "size_bytes": 184,
+      "base": "0xFFFFFFFF9002FFC8",
+      "size_bytes": 80,
       "band": "KDATA_ARENA",
-      "base_expr": "DtRsScratch",
-      "size_expr": "HaltDetailB + 8 - DtRsScratch",
-      "size_note": "De-miser Phase 3b: PcbTable moved out to #98000000, so this region now covers only the context-switch/resume kernel-data block -- the DtRsScratch scratch (loc #9002FF60, 104 B) and the context-switch, resume and fail-loud octas (loc #9002FFC8, 10 octas) whose end is HaltDetailB+8 = #90030018. Sized to the real end so the linter rejects any region placed at #90030000.",
+      "base_expr": "UserWideContextActive",
+      "size_expr": "HaltDetailB + 8 - UserWideContextActive",
+      "size_note": "The context-switch, resume and fail-loud octas (loc #9002FFC8, 10 octas) whose end is HaltDetailB+8 = #90030018. Sized to the real end so the linter rejects any region placed at #90030000.",
       "source_symbols": [
-        "DtRsScratch",
+        "UserWideContextActive",
         "HaltDetailB"
       ],
       "debug_guard": {
@@ -546,7 +546,7 @@
     {
       "name": "UserlandBlobArena",
       "base": "0xFFFFFFFF8F000000",
-      "size_bytes": 393216,
+      "size_bytes": 397312,
       "band": "BLOB",
       "base_expr": "UserlandBlobArenaBase",
       "size_expr": "UserlandBlobArenaLimit - UserlandBlobArenaBase",
@@ -577,17 +577,6 @@
       "size_expr": "PAGE_SIZE",
       "source_consts": [
         "FIRST_RS_PHYS"
-      ]
-    },
-    {
-      "name": "RegisterStackCatchPage",
-      "base": "0x0000000000018000",
-      "size_bytes": 8192,
-      "band": "USER_RS",
-      "base_expr": "RS_CATCH_PHYS",
-      "size_expr": "PAGE_SIZE",
-      "source_consts": [
-        "RS_CATCH_PHYS"
       ]
     },
     {

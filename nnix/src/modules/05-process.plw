@@ -841,12 +841,15 @@ slot is never taken for a child of pid 0.
 [$pcb + PCB_EXIT_STATUS_OFF].o = 0;
 [$pcb + PCB_CWD_INUM_OFF].o = FS_ROOT_INUM;
 
-@ No page-table frame and no saved user window: both boot pids start flat.
+@ No page-table frame and no saved user window: both boot pids start flat,
+and their register stacks start with the initial ceiling.
 Pid 0's page table is set below.
 
 @<Clear the page-table fields@>=
 [$pcb + PCB_PT_FRAME_PHYS_OFF].o = 0;
 [$pcb + PCB_USER_SAVED_RS_OFF].o = 0;
+$tmp = $pcb + PCB_RS_BOUNDS_OFF;
+[$tmp].o = 0;
 
 @ The scheduler fields are where zero is not a neutral value. A heap index of
 zero reads as ``on the heap at slot 0'', so |SchedHeapInsert| would drop every
@@ -995,6 +998,18 @@ $asn = $pid << 3;
 $rv = $rv | $asn;
 AsnDone:
 $rV = $rv;
+@<Put the incoming stack bounds in rC@>
+
+@ The incoming process's stack bounds go to rC; a zero field stands for
+|RS_BOUNDS_INIT|.
+
+@<Put the incoming stack bounds in rC@>=
+$tmp = $pcb + PCB_RS_BOUNDS_OFF;
+$tmp = [$tmp].o;
+goto RsLimitSet if $tmp is nonzero;
+$tmp = RS_BOUNDS_INIT;
+RsLimitSet:
+$rC = $tmp;
 
 @ The incoming process becomes |CurrentPid| and |PS_RUNNING|. Its run is
 timed from the present tick, which the charge at the next switch measures
@@ -1052,6 +1067,13 @@ there means flat.
 
 @<Constants@>=
 const PCB_USER_SAVED_RS_OFF = 152;
+
+@ The bounds of the process's register stack, the value rC takes while it runs
+({\it Growing the user register stack\/}), have a field too. Zero there
+means the bounds a new register stack starts with, |RS_BOUNDS_INIT|.
+
+@<Constants@>=
+const PCB_RS_BOUNDS_OFF = 368;
 
 @ |ProcessResumeCurrentContext| resumes a flat |CurrentPid|. It loads the six
 trap specials, |rWW|, |rXX|, |rYY|, |rZZ|, |rBB| and |rJ|, from the PCB,
@@ -1473,12 +1495,16 @@ handler pushes can reach the window below. There are |256-rG| globals, and
 with the twelve special registers and the packed word the copy is
 |RS_FRAME_TAIL|${}-{}$rG octas, at most 237.
 
-The frame may cross onto a page of the register stack that nothing has touched
-yet, and the kernel's own store to a page that is not mapped is dropped, not
-trapped. So |VmZeroFillFault| first backs the page of the frame's last octa,
-which it does only if that page is missing. A frame that would lie above the
-growth window cannot be backed, and the signal then stays pending, for a later
-boundary. A flat context has no window: its handler runs on the registers it
+The handler then runs with rO just above the window, at |$base+8|, and that
+may be past the ceiling: the window itself may end anywhere below~$u$. The
+stack bounds must hold for the handler as for any user code, since its very
+first instruction may be interrupted and the entry |SAVE| may then write
+2160 bytes above rO. So when |$base+8|${}+{}$|STACK_RESERVE| passes~$u$,
+|RsBoundsGrow| adds the page at~$u$ first ({\it Growing the user register
+stack\/}). One page is enough, since the window ends below~$u$. The frame we
+write lies below that line too, so it lands on mapped pages; the kernel's own
+store to a page that is not mapped would be dropped, not trapped. When the
+page cannot be added, the signal stays pending, for a later boundary. A flat context has no window: its handler runs on the registers it
 interrupted, as the call rule of {\it The dynamic-trap handler\/} leaves them,
 and |$base| stays zero.
 
@@ -1497,8 +1523,14 @@ $len = $len - $tmp;
 $len = $len << 3;
 $top = $base + 8;
 $top = $top + $len;
-$tmp = call VmZeroFillFault($top);
-$tmp = call VmLookupPte($top);
+$field = $rC;
+$tmp = RS_BOUNDS_COUNT_MASK;
+$field = $field andn $tmp;
+$tmp = $base + 8;
+$tmp = $tmp + STACK_RESERVE;
+$tmp = $field cmp $tmp;
+goto RoomDone if $tmp is nonneg;
+$tmp = call RsBoundsGrow();
 goto Done if $tmp is zero;
 RoomDone:
 
@@ -1770,8 +1802,9 @@ leaves |FIRST_RS_PHYS| alone, since it lies below the frame pool.
 
 The pages above, from |USER_RS_GROW_LO| to |USER_RS_GROW_HI|, are
 registered as zero-fill, so a chain of calls deep enough to spill past the
-first page has each new page backed by a zeroed frame on first touch
-(|VmZeroFillFault|). |VmZeroFillRegister| ignores a range it holds already.
+first page has each new page backed by a zeroed frame
+(|VmZeroFillFault|). The stack bounds in rC start as |RS_BOUNDS_INIT|, the
+first page alone ({\it Growing the user register stack\/}). |VmZeroFillRegister| ignores a range it holds already.
 These calls come before the |UNSAVE|, while calls are still safe. The
 frame is then copied to |FirstRsKernelAddr|, the kernel's view of the same
 physical page.
@@ -1780,6 +1813,9 @@ physical page.
 $tmp = call VmMapPage(USER_RS_VADDR, FIRST_RS_PHYS, PTE_PROT_RW_NOEXEC);
 
 $tmp = call VmZeroFillRegister(USER_RS_GROW_LO, USER_RS_GROW_HI);
+
+$tmp = RS_BOUNDS_INIT;
+$rC = $tmp;
 
 @<Copy the bootstrap frame into it@>=
 $src = ExecFrameAddr;
@@ -2499,14 +2535,15 @@ privilege. It has its parent's weight and nice level too, for niceness is
 inherited across a fork, as in POSIX. The child of a pledged parent is as
 restricted as its parent, so the pledge mask is copied. The child joins its
 parent's process group and session, which |setpgid| or |setsid| can change
-later.
+later. Its register stack is a copy of its parent's, mapped as far, so it
+has its parent's stack bounds.
 
 @<Kernel data@>=
 loc ForkFieldListsAddr;
 octa ForkCopiedFields PCB_CWD_INUM_OFF, PCB_BRK_OFF, PCB_MMAP_NEXT_OFF,
      PCB_BSS_LO_OFF, PCB_BSS_HI_OFF, PCB_UID_OFF, PCB_GID_OFF,
      PCB_SCHED_WEIGHT_OFF, PCB_NICE_OFF, PCB_PLEDGE_MASK_OFF,
-     PCB_PGID_OFF, PCB_SID_OFF;
+     PCB_PGID_OFF, PCB_SID_OFF, PCB_RS_BOUNDS_OFF;
 
 @ |ForkClearedFields| lists the fields set to zero, each of which a former
 owner of the slot may have left behind. The child waits for nothing, and has

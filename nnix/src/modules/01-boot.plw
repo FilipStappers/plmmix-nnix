@@ -61,6 +61,9 @@ const BOOT_INTERVAL = #40000000;
   $t = BOOT_RV;
   $rV = $t;
 
+  $t = RS_BOUNDS_INIT;
+  $rC = $t;
+
   $t = DYN_TRAP_VECTOR;
   $rTT = $t;
 

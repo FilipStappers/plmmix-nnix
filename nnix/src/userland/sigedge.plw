@@ -1,0 +1,142 @@
+@* sigedge --- a handler entered just below the stack ceiling.
+
+The |signal-stack-edge| smoke's program. A signal handler starts on a
+register stack of its own, just above the window that the timer interrupt
+saved, and so higher than the program it interrupted. When that program was
+spinning just below the ceiling of its stack bounds, the handler starts above
+the ceiling, unless the kernel grows the bounds first ({\it Signals\/}). The
+handler's very first instruction may be interrupted in turn, so it must find
+rO at least 2160 bytes below the top of its bounds, like any user code.
+
+The program installs a handler and arms an alarm for ten ticks, long
+enough for the climb. Then it climbs: |Climb| calls itself until rO is less
+than |EDGE_ROOM| bytes below the ceiling, which each level checks before it
+calls again. A call that
+would pass the ceiling is stopped, the kernel grows the stack and the climb
+goes on in the next page; since each level raises rO by much less than
+|EDGE_ROOM|, the climb always ends in that last stretch below a ceiling.
+There it spins on a word only the handler sets. The handler's first act is
+to read rO and rC and record whether $\rm rO+2160$ stays within $u$, the top
+of the bounds. Back in |ProgramMain| the program prints |edge ok| and exits
+with status~0 when it does, |edge bad| and status~1 when it does not, and
+|edge early| and status~2 when the alarm came before the climb had ended.
+
+@<Program@>=
+@<Declare sigedge constants@>
+data $DataBase:
+  @<Reserve sigedge static data@>
+end
+main:
+  call ProgramMain();
+  trap 0, SE_SIM_HALT, 0;
+end
+include "lib/stdlib-core.plw";
+include "lib/stdlib-proc.plw";
+@<Define sigedge procedures@>
+
+@ @<Declare sigedge constants@>=
+const SE_SIM_HALT  = 0;
+const SYS_ALARM    = 53;
+const SE_TICKS     = 10;
+const STACK_RESERVE = 2160;
+const BOUNDS_COUNT_MASK = #1FFF;
+const EDGE_ROOM    = 64;
+const SE_FAR       = 1;
+const SE_NEAR      = 2;
+const SE_EARLY     = 3;
+
+@<Reserve sigedge static data@>=
+octa SeVerdict 0;
+octa SeSpinning 0;
+byte SeOk "edge ok", 10, 0;
+byte SeBad "edge bad", 10, 0;
+byte SeEarly "edge early", 10, 0;
+
+@ The handler reads rO and rC before it does anything else, then records
+its verdict: |SE_FAR| when $\rm rO+2160\le u$, |SE_NEAR| when not, and
+|SE_EARLY| when the climb had not ended yet.
+
+@<Define sigedge procedures@>=
+def SeHandler():
+  register $o, $u, $mask, $tmp;
+  $o = $rO;
+  $u = $rC;
+  $mask = BOUNDS_COUNT_MASK;
+  $u = $u andn $mask;
+  $o = $o + STACK_RESERVE;
+  $tmp = $o cmp $u;
+  $o = SE_FAR;
+  goto Judged if $tmp is nonpos;
+  $o = SE_NEAR;
+  Judged:
+  $tmp = [&SeSpinning].o;
+  goto Record if $tmp is nonzero;
+  $o = SE_EARLY;
+  Record:
+  [&SeVerdict].o = $o;
+  call StdlibProc_SigReturn();
+  return;
+end
+
+@ The alarm is a trap, and a trap is made from a procedure of its own.
+
+@<Define sigedge procedures@>=
+def SeAlarm($ticks) -> $left:
+  $left = syscall SYS_ALARM($ticks);
+  return $left;
+end
+
+@ |Climb| measures the room left below the ceiling, $u-2160-{\rm rO}$, and
+calls itself while that is at least |EDGE_ROOM|. The last level spins until
+the handler has run.
+
+@<Define sigedge procedures@>=
+def Climb():
+  register $room, $mask;
+  $room = $rC;
+  $mask = BOUNDS_COUNT_MASK;
+  $room = $room andn $mask;
+  $room = $room - STACK_RESERVE;
+  $mask = $rO;
+  $room = $room - $mask;
+  $room = $room cmp EDGE_ROOM;
+  goto Spin if $room is neg;
+  call Climb();
+  return;
+  Spin:
+  $room = 1;
+  [&SeSpinning].o = $room;
+  Again:
+  $room = [&SeVerdict].o;
+  goto Again if $room is zero;
+  return;
+end
+
+@ @<Define sigedge procedures@>=
+def ProgramMain():
+  register $tmp;
+
+  $tmp = call StdlibProc_Signal(&SeHandler);
+  $tmp = call SeAlarm(SE_TICKS);
+  call Climb();
+
+  $tmp = [&SeVerdict].o;
+  $tmp = $tmp cmp SE_FAR;
+  goto Bad if $tmp is nonzero;
+  call StdlibCore_Puts(&SeOk, len SeOk);
+  call StdlibCore_Exit(0);
+  return;
+
+  Bad:
+  $tmp = [&SeVerdict].o;
+  $tmp = $tmp cmp SE_EARLY;
+  goto Early if $tmp is zero;
+  call StdlibCore_Puts(&SeBad, len SeBad);
+  call StdlibCore_Exit(1);
+  return;
+
+  Early:
+  call StdlibCore_Puts(&SeEarly, len SeEarly);
+  call StdlibCore_Exit(2);
+  return;
+end

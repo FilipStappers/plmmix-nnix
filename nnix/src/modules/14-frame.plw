@@ -126,38 +126,9 @@ pool at all.
 with one holder, or zero when the pool is exhausted. It finds a bitmap word
 that is not all ones, finds the lowest free bit in that word, and claims it.
 
-The trap handler needs a frame at a moment when it may not call, as {\it
-Growing the user register stack\/} explains. So the work is done by
-|FrameTake|, which is not a procedure but a stretch of code that serves the
-trap handler as well as |FrameAlloc|. It is entered with |GO|, the machine's
-plain jump-and-link, which leaves the return address in |$255| and touches no
-register window. |FrameTake| works in |$1| to |$9| of whoever enters it and
-leaves the frame's address, or zero, in |$1|. It moves its return address to
-|$9| at once, since the compiler uses |$255| as scratch. |FrameAlloc| only
-enters it and returns what it leaves.
-
 @<Procedures@>=
-def FrameAlloc() -> $phys:
-  register $take = $1;
-  $take = &FrameTake;
-  goto [$take];
-  $phys = $take;
-  return $phys;
-end
-
-code:
-  register $frame = $1;
-  register $nWords = $2;
-  register $addr = $3;
-  register $bits = $4;
-  register $tmp = $5;
-  register $mask = $6;
-  register $word = $7;
-  register $seen = $8;
-  register $link = $9;
-
-  FrameTake:
-  $link = $255;
+def FrameAlloc() -> $frame:
+  register $nWords, $addr, $bits, $tmp, $mask, $word, $seen;
   @<Scan the bitmap from the next-fit cursor for a word with a free bit@>
   @<Find the lowest free bit of the word without a loop@>
   @<Claim the frame with one holder and return its address@>
@@ -224,8 +195,8 @@ have bits past the end of the pool. If the lowest free bit lies there, every
 bit of the pool below it is taken, so we treat the word as full and move on.
 With 131072 frames the test never succeeds. Otherwise we set the bit, leave
 the cursor on this word so that the next request resumes here, give the frame
-one holder, and turn its index into an address. |FrameTake| cannot call, so it
-finds the count by the shift that |FrameRefAddr| makes.
+one holder, and turn its index into an address. The count's address comes
+from the same shift that |FrameRefAddr| makes.
 
 @<Claim the frame with one holder and return its address@>=
   $tmp = USER_FRAME_POOL_COUNT;
@@ -243,14 +214,14 @@ finds the count by the shift that |FrameRefAddr| makes.
   $frame = $frame << PAGE_BITS;
   $tmp = USER_FRAME_POOL_PHYS_BASE;
   $frame = $frame + $tmp;
-  goto [$link];
+  return $frame;
 
 @ An exhausted pool answers zero, the no-frame value.
 
 @<Report an exhausted pool@>=
 frameTakeNone:
   $frame = 0;
-  goto [$link];
+  return $frame;
 
 @ The machine expects the top-level tables of all segments to lie one after
 another, in segment order, starting at the frame named in |rV|; that is how

@@ -2,9 +2,9 @@
 
 |rsoverflow| shows the far end of register-stack growth. |Deep| calls
 itself without a base case, so its register stack grows page by page through
-the window from |USER_RS_GROW_LO| to |USER_RS_GROW_HI|, and the first spill
-above the window ends the process with the status of an illegal access
-({\it Step one: growing the user register stack\/}). Since |Deep| has no base
+the window from |USER_RS_GROW_LO| to |USER_RS_GROW_HI|, and the first ceiling
+trap that would need a page above the window ends the process with the
+status of an illegal access ({\it Growing the user register stack\/}). Since |Deep| has no base
 case, no recursive frame reaches its return.
 
 Like |rsgrow|, the image is one page of code with no global registers.

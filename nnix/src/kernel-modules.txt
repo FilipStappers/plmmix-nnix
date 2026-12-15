@@ -47,3 +47,4 @@ generated/write-blob.plw
 generated/malloc-test-blob.plw
 generated/asm-blob.plw
 generated/tangle-blob.plw
+generated/rsunsave-blob.plw
